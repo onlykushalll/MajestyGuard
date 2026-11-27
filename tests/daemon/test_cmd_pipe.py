@@ -76,3 +76,48 @@ def test_cmd_server_fails_closed_without_owned_ui_pid():
     server = CMDServer(lambda *_: None)
 
     assert server._is_expected_client(4242) is False
+
+
+def test_cmd_server_rejects_child_created_before_parent_ppid_reuse(monkeypatch):
+    import psutil
+
+    server = CMDServer(lambda *_: None, expected_client_pid=lambda: 1000)
+    monkeypatch.setattr(CMDServer, "_client_pid_is_stable", staticmethod(lambda _pid: True))
+
+    class FakeProc:
+        def __init__(self, pid):
+            self.pid = pid
+
+        def ppid(self):
+            return 1000
+
+        def create_time(self):
+            return 50.0 if self.pid == 2000 else 100.0
+
+    monkeypatch.setattr(psutil, "Process", FakeProc)
+    assert server._is_expected_client(2000) is False
+
+
+def test_cmd_server_accepts_child_created_after_parent_and_rejects_sid_mismatch(monkeypatch):
+    import psutil
+    import pipe_security
+
+    server = CMDServer(lambda *_: None, expected_client_pid=lambda: 1000)
+
+    class FakeProc:
+        def __init__(self, pid):
+            self.pid = pid
+
+        def ppid(self):
+            return 1000
+
+        def create_time(self):
+            return 150.0 if self.pid == 2000 else 100.0
+
+    monkeypatch.setattr(psutil, "Process", FakeProc)
+    monkeypatch.setattr(pipe_security, "current_user_sid_str", lambda: "S-1-5-21-1-2-3-1000")
+    monkeypatch.setattr(pipe_security, "process_user_sid_str", lambda _pid: "S-1-5-21-1-2-3-1000")
+    assert server._is_expected_client(2000) is True
+
+    monkeypatch.setattr(pipe_security, "process_user_sid_str", lambda _pid: "S-1-5-21-1-2-3-9999")
+    assert server._is_expected_client(2000) is False

@@ -140,7 +140,14 @@ def test_service_ipc_server_writes_detection_result_to_connected_pipe():
     thread.start()
     assert created.wait(2.0)
 
-    server = ServiceIPCServer(pipe_name=pipe_name, connect_timeout_ms=100, reconnect_backoff_s=0.05)
+    from pipe_security import current_user_sid_str
+
+    server = ServiceIPCServer(
+        pipe_name=pipe_name,
+        connect_timeout_ms=100,
+        reconnect_backoff_s=0.05,
+        allowed_server_sids=(current_user_sid_str(),),
+    )
     server.start()
     try:
         assert connected.wait(3.0)
@@ -155,3 +162,52 @@ def test_service_ipc_server_writes_detection_result_to_connected_pipe():
     assert payload["MessageType"] == "DetectionResult"
     assert payload["RecognitionScore"] == 0.75
     assert validate_detection_result_payload(payload) == []
+
+
+def test_service_ipc_server_rejects_non_system_or_admin_pipe_server_by_default():
+    pipe_name = rf"\\.\pipe\MajestyGuard_CV_untrusted_{uuid.uuid4().hex}"
+    created = threading.Event()
+    stop = threading.Event()
+    handle = None
+
+    def rogue_pipe_server():
+        nonlocal handle
+        handle = win32pipe.CreateNamedPipe(
+            pipe_name,
+            win32pipe.PIPE_ACCESS_INBOUND,
+            win32pipe.PIPE_TYPE_BYTE | win32pipe.PIPE_WAIT,
+            1,
+            4096,
+            4096,
+            0,
+            None,
+        )
+        created.set()
+        try:
+            try:
+                win32pipe.ConnectNamedPipe(handle, None)
+            except pywintypes.error:
+                pass
+            stop.wait(1.0)
+        finally:
+            try:
+                win32pipe.DisconnectNamedPipe(handle)
+            except pywintypes.error:
+                pass
+            win32file.CloseHandle(handle)
+
+    thread = threading.Thread(target=rogue_pipe_server, daemon=True)
+    thread.start()
+    assert created.wait(2.0)
+
+    server = ServiceIPCServer(pipe_name=pipe_name, connect_timeout_ms=100, reconnect_backoff_s=0.05)
+    server.start()
+    try:
+        # Must never trust a same-user non-SYSTEM/non-BA pipe server
+        import time
+        time.sleep(0.25)
+        assert server._pipe is None
+    finally:
+        stop.set()
+        server.stop()
+        thread.join(timeout=2.0)

@@ -8,7 +8,7 @@ The UI client connects, reads one JSON line, disconnects.
 The daemon calls broadcast_state() whenever state changes.
 
 State JSON schema:
-  {"state": "active",   "confidence": 0.91, "liveness": 0.87}
+  {"state": "active",   "confidence": 0.91, "liveness": 0.87, "seq": 1}
   {"state": "scanning"}
   {"state": "stranger"}
   {"state": "locked"}
@@ -28,20 +28,32 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import threading
 import time
-from typing import Callable, Mapping, Optional
+from typing import Callable, Iterable, Mapping, Optional
 
 import pywintypes   # type: ignore
 import win32file    # type: ignore
 import win32pipe    # type: ignore
 import win32security  # type: ignore
 
+from pipe_security import (
+    build_user_pipe_security_attributes,
+    is_expected_pipe_client,
+    process_user_sid_str,
+    verify_client_identity,
+)
+
 log = logging.getLogger(__name__)
 
 PIPE_NAME = r"\\.\pipe\MajestyGuard_UI"
 SERVICE_PIPE_NAME = r"\\.\pipe\MajestyGuard_CV"
 _PIPE_REJECT_REMOTE_CLIENTS = getattr(win32pipe, "PIPE_REJECT_REMOTE_CLIENTS", 0x00000008)
+_FILE_FLAG_FIRST_PIPE_INSTANCE = getattr(win32file, "FILE_FLAG_FIRST_PIPE_INSTANCE", 0x00080000)
+_ERROR_PIPE_CONNECTED = 535
+_ERROR_NO_DATA = 232
+_DEFAULT_SERVICE_SIDS = frozenset({"S-1-5-18", "S-1-5-32-544"})
 VALID_STATES = frozenset({
     "active",
     "scanning",
@@ -62,20 +74,20 @@ VALID_STATES = frozenset({
 })
 
 
-# ---------------------------------------------------------------------------
-# Security descriptor — allow only active user to read/write
-# ---------------------------------------------------------------------------
-from pipe_security import build_user_pipe_sddl
-
 def _build_sa() -> win32security.SECURITY_ATTRIBUTES:
-    sddl = build_user_pipe_sddl()
-    sd_compiled = win32security.ConvertStringSecurityDescriptorToSecurityDescriptor(
-        sddl, win32security.SDDL_REVISION_1
-    )
-    sa = win32security.SECURITY_ATTRIBUTES()
-    sa.SECURITY_DESCRIPTOR = sd_compiled
-    sa.bInheritHandle = 0
-    return sa
+    return build_user_pipe_security_attributes()
+
+
+def _sanitize_metric(value: Optional[float]) -> Optional[float]:
+    if value is None:
+        return None
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(numeric):
+        return None
+    return round(numeric, 4)
 
 
 # ---------------------------------------------------------------------------
@@ -92,7 +104,8 @@ class IPCServer:
     """
 
     def __init__(self, expected_client_pid: Optional[Callable[[], Optional[int]]] = None):
-        self._state: dict = {"state": "idle"}
+        self._state: dict = {"state": "idle", "seq": 0}
+        self._seq: int = 0
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -106,54 +119,18 @@ class IPCServer:
         return self._client_connected.wait(timeout=max(0.0, float(timeout)))
 
     def _is_expected_client(self, client_pid: int) -> bool:
-        """Same PID-authentication logic as CMDServer: rejects any client
-        that isn't the owned UI process or a direct child of it. Previously
-        this pipe accepted any connection that cleared the SDDL ACL (any
-        process running as the same Windows user) - unlike CMDServer, which
-        already had this check. Broadcasts live recognition/liveness scores
-        and state transitions, which a same-user process could otherwise
-        watch in real time as feedback while attempting a physical spoof."""
-        if client_pid <= 0 or self._expected_client_pid is None:
-            return False
-        try:
-            expected_pid = self._expected_client_pid()
-        except Exception:
-            log.exception("IPCServer failed to resolve owned UI PID")
-            return False
-        if not expected_pid:
-            return False
-        if client_pid == expected_pid:
-            return self._client_pid_is_stable(client_pid)
-        try:
-            import psutil
-            proc = psutil.Process(client_pid)
-            if proc.ppid() == expected_pid:
-                return self._client_pid_is_stable(client_pid)
-        except Exception:
-            pass
-        return False
+        """Reject any client that isn't the owned UI process or a valid child."""
+        return is_expected_pipe_client(
+            client_pid,
+            self._expected_client_pid,
+            self._client_pid_is_stable,
+            label="IPCServer",
+        )
 
     @staticmethod
     def _client_pid_is_stable(client_pid: int) -> bool:
-        """PID-reuse TOCTOU guard (MG-B-07 hardening): capture the client
-        process's create_time immediately before the accept decision and
-        re-read it right after. If the PID was recycled between the pipe
-        handshake and this check, the two reads disagree (or the process is
-        gone) and we fail closed. Any error (e.g. psutil unavailable) also
-        fails closed, matching the existing reject-on-error style."""
-        try:
-            import psutil
-            first_create_time = psutil.Process(client_pid).create_time()
-            if psutil.Process(client_pid).create_time() != first_create_time:
-                log.warning(
-                    "IPCServer PID %d identity changed between checks - rejecting (PID reuse?)",
-                    client_pid,
-                )
-                return False
-        except Exception:
-            log.warning("IPCServer failed to verify PID %d stability - rejecting", client_pid)
-            return False
-        return True
+        """PID-reuse & user-SID TOCTOU guard (fails closed on any error)."""
+        return verify_client_identity(client_pid, label="IPCServer")
 
     # ------------------------------------------------------------------
     # Public API (called from daemon main loop)
@@ -168,25 +145,30 @@ class IPCServer:
         quality: Optional[float] = None,
         face_position: Optional[float] = None,
         detail: Optional[str] = None,
+        generation: Optional[int] = None,
     ) -> None:
         """Update the current state. Next UI poll will receive this."""
         if state not in VALID_STATES:
             log.warning("IPCServer: unknown state '%s' — ignoring", state)
             return
         payload: dict = {"state": state}
-        if confidence is not None:
-            payload["confidence"] = round(confidence, 4)
-        if liveness is not None:
-            payload["liveness"] = round(liveness, 4)
-        if progress is not None:
-            payload["progress"] = round(progress, 4)
-        if quality is not None:
-            payload["quality"] = round(quality, 4)
-        if face_position is not None:
-            payload["face_position"] = round(face_position, 4)
+        for key, raw_value in (
+            ("confidence", confidence),
+            ("liveness", liveness),
+            ("progress", progress),
+            ("quality", quality),
+            ("face_position", face_position),
+        ):
+            clean = _sanitize_metric(raw_value)
+            if clean is not None:
+                payload[key] = clean
         if detail:
             payload["detail"] = detail
+        if generation is not None:
+            payload["generation"] = int(generation)
         with self._lock:
+            self._seq += 1
+            payload["seq"] = self._seq
             self._state = payload
         self._has_new_state.set()
         log.debug("IPCServer: state → %s", payload)
@@ -230,91 +212,132 @@ class IPCServer:
     # Internal pipe loop
     # ------------------------------------------------------------------
 
-    def _loop(self, sa: win32security.SECURITY_ATTRIBUTES) -> None:
-        while not self._stop.is_set():
-            handle = None
+    @staticmethod
+    def _create_pipe(sa: win32security.SECURITY_ATTRIBUTES):
+        return win32pipe.CreateNamedPipe(
+            PIPE_NAME,
+            win32pipe.PIPE_ACCESS_DUPLEX | _FILE_FLAG_FIRST_PIPE_INSTANCE,
+            win32pipe.PIPE_TYPE_MESSAGE
+            | win32pipe.PIPE_READMODE_MESSAGE
+            | win32pipe.PIPE_WAIT
+            | _PIPE_REJECT_REMOTE_CLIENTS,
+            1,
+            4096, 4096, 0, sa,
+        )
+
+    @staticmethod
+    def _close_handle(handle) -> None:
+        if handle is None:
+            return
+        try:
+            win32pipe.DisconnectNamedPipe(handle)
+        except pywintypes.error:
+            pass
+        try:
+            win32file.CloseHandle(handle)
+        except pywintypes.error:
+            pass
+
+    def _loop(self, sa: Optional[win32security.SECURITY_ATTRIBUTES] = None) -> None:
+        if sa is None:
             try:
-                handle = win32pipe.CreateNamedPipe(
-                    PIPE_NAME,
-                    win32pipe.PIPE_ACCESS_DUPLEX,
-                    win32pipe.PIPE_TYPE_MESSAGE
-                    | win32pipe.PIPE_READMODE_MESSAGE
-                    | win32pipe.PIPE_WAIT
-                    | _PIPE_REJECT_REMOTE_CLIENTS,
-                    2,
-                    4096, 4096, 0, sa,
-                )
-                # Block until UI client connects (or stop() unblocks us)
-                win32pipe.ConnectNamedPipe(handle, None)
+                sa = _build_sa()
+            except Exception:
+                log.error("IPCServer cannot start without user-bound pipe security; failing closed")
+                return
 
-                if self._stop.is_set():
-                    break
-
-                if self._expected_client_pid is not None:
-                    try:
-                        client_pid = int(win32pipe.GetNamedPipeClientProcessId(handle))
-                    except (TypeError, ValueError, pywintypes.error):
-                        log.warning("IPCServer rejected client with unknown PID")
-                        continue
-                    if not self._is_expected_client(client_pid):
-                        log.warning("IPCServer rejected unowned client PID %d", client_pid)
-                        continue
-
-                with self._lock:
-                    self._client_handle = handle
-                    self._client_connected.set()
-                    payload = json.dumps(self._state) + "\n"
-                # Pipe I/O happens OUTSIDE the lock: a stalled UI client fills the
-                # pipe buffer and blocks WriteFile, and broadcast_state() (called
-                # from the camera/state loop) needs this same lock.
-                win32file.WriteFile(handle, payload.encode("utf-8"))
+        handle = None
+        try:
+            while not self._stop.is_set():
                 try:
-                    win32file.FlushFileBuffers(handle)
-                except pywintypes.error:
-                    pass
+                    if handle is None:
+                        handle = self._create_pipe(sa)
+                    # Block until UI client connects (or stop() unblocks us)
+                    try:
+                        win32pipe.ConnectNamedPipe(handle, None)
+                    except pywintypes.error as exc:
+                        winerr = getattr(exc, "winerror", None)
+                        if winerr == _ERROR_PIPE_CONNECTED:
+                            pass
+                        elif winerr == _ERROR_NO_DATA:
+                            try:
+                                win32pipe.DisconnectNamedPipe(handle)
+                            except pywintypes.error:
+                                pass
+                            continue
+                        else:
+                            raise
 
-                # Keep connection open and push new states
-                self._has_new_state.clear()
-                while not self._stop.is_set():
-                    signaled = self._has_new_state.wait(timeout=0.2)
                     if self._stop.is_set():
                         break
-                    if signaled:
-                        self._has_new_state.clear()
-                        with self._lock:
-                            payload = json.dumps(self._state) + "\n"
-                        try:
-                            win32file.WriteFile(handle, payload.encode("utf-8"))
-                            win32file.FlushFileBuffers(handle)
-                        except pywintypes.error:
-                            # Client disconnected
-                            break
-                    else:
-                        # Periodically check if client disconnected
-                        try:
-                            win32pipe.GetNamedPipeHandleState(handle)
-                        except pywintypes.error:
-                            break
 
-            except pywintypes.error as e:
-                if not self._stop.is_set():
-                    log.warning("IPCServer pipe error: %s", e)
-                    time.sleep(0.2)
-            except Exception:
-                log.exception("IPCServer unexpected error")
-                time.sleep(0.5)
-            finally:
-                with self._lock:
-                    self._client_handle = None
-                if handle is not None:
+                    if self._expected_client_pid is not None:
+                        try:
+                            client_pid = int(win32pipe.GetNamedPipeClientProcessId(handle))
+                        except (TypeError, ValueError, pywintypes.error):
+                            log.warning("IPCServer rejected client with unknown PID")
+                            continue
+                        if not self._is_expected_client(client_pid):
+                            log.warning("IPCServer rejected unowned client PID %d", client_pid)
+                            continue
+
+                    with self._lock:
+                        self._client_handle = handle
+                        self._client_connected.set()
+                        payload = json.dumps(self._state, allow_nan=False) + "\n"
+                    # Pipe I/O happens OUTSIDE the lock: a stalled UI client fills the
+                    # pipe buffer and blocks WriteFile, and broadcast_state() (called
+                    # from the camera/state loop) needs this same lock.
+                    win32file.WriteFile(handle, payload.encode("utf-8"))
                     try:
-                        win32pipe.DisconnectNamedPipe(handle)
+                        win32file.FlushFileBuffers(handle)
                     except pywintypes.error:
                         pass
-                    try:
-                        win32file.CloseHandle(handle)
-                    except pywintypes.error:
-                        pass
+
+                    # Keep connection open and push new states
+                    self._has_new_state.clear()
+                    while not self._stop.is_set():
+                        signaled = self._has_new_state.wait(timeout=0.2)
+                        if self._stop.is_set():
+                            break
+                        if signaled:
+                            self._has_new_state.clear()
+                            with self._lock:
+                                payload = json.dumps(self._state, allow_nan=False) + "\n"
+                            try:
+                                win32file.WriteFile(handle, payload.encode("utf-8"))
+                                win32file.FlushFileBuffers(handle)
+                            except pywintypes.error:
+                                # Client disconnected
+                                break
+                        else:
+                            # Periodically check if client disconnected
+                            try:
+                                win32pipe.GetNamedPipeHandleState(handle)
+                            except pywintypes.error:
+                                break
+
+                except pywintypes.error as e:
+                    if not self._stop.is_set():
+                        log.warning("IPCServer pipe error: %s", e)
+                        self._close_handle(handle)
+                        handle = None
+                        time.sleep(0.2)
+                except Exception:
+                    log.exception("IPCServer unexpected error")
+                    self._close_handle(handle)
+                    handle = None
+                    time.sleep(0.5)
+                finally:
+                    with self._lock:
+                        self._client_handle = None
+                    if handle is not None:
+                        try:
+                            win32pipe.DisconnectNamedPipe(handle)
+                        except pywintypes.error:
+                            pass
+        finally:
+            self._close_handle(handle)
 
 
 def service_ipc_enabled(env: Optional[Mapping[str, str]] = None) -> bool:
@@ -399,10 +422,16 @@ class ServiceIPCServer:
         *,
         connect_timeout_ms: int = 250,
         reconnect_backoff_s: float = 1.0,
+        allowed_server_sids: Optional[Iterable[str]] = None,
     ):
         self.pipe_name = pipe_name
         self.connect_timeout_ms = max(1, int(connect_timeout_ms))
         self.reconnect_backoff_s = max(0.1, float(reconnect_backoff_s))
+        self._allowed_server_sids = (
+            frozenset(allowed_server_sids)
+            if allowed_server_sids is not None
+            else _DEFAULT_SERVICE_SIDS
+        )
         self._pipe = None
         self._running = False
         self._reconnecting = False
@@ -431,6 +460,35 @@ class ServiceIPCServer:
             return
         self._send(json.dumps(payload, separators=(",", ":")) + "\n")
 
+    def _verify_server_identity(self, handle) -> bool:
+        """Ensure the pipe server is SYSTEM or Built-in Administrators (fail closed)."""
+        try:
+            server_pid = int(win32pipe.GetNamedPipeServerProcessId(handle))
+            if server_pid <= 0:
+                return False
+            sd = win32security.GetSecurityInfo(
+                handle,
+                win32security.SE_KERNEL_OBJECT,
+                win32security.OWNER_SECURITY_INFORMATION,
+            )
+            owner_sid = win32security.ConvertSidToStringSid(sd.GetSecurityDescriptorOwner())
+            if owner_sid in self._allowed_server_sids:
+                return True
+            proc_sid = process_user_sid_str(server_pid)
+            if proc_sid and proc_sid in self._allowed_server_sids:
+                return True
+            log.warning(
+                "ServiceIPCServer rejected untrusted server on %s (pid=%d, owner=%r, proc_sid=%r)",
+                self.pipe_name,
+                server_pid,
+                owner_sid,
+                proc_sid,
+            )
+            return False
+        except Exception as exc:
+            log.warning("ServiceIPCServer failed to verify pipe server identity: %s", exc)
+            return False
+
     def _send(self, line: str) -> None:
         with self._lock:
             pipe = self._pipe
@@ -457,6 +515,7 @@ class ServiceIPCServer:
     def _reconnect_loop(self) -> None:
         try:
             while self._running and self._pipe is None:
+                handle = None
                 try:
                     win32pipe.WaitNamedPipe(self.pipe_name, self.connect_timeout_ms)
                     handle = win32file.CreateFile(
@@ -468,11 +527,26 @@ class ServiceIPCServer:
                         0,
                         None,
                     )
+                    if not self._verify_server_identity(handle):
+                        win32file.CloseHandle(handle)
+                        handle = None
+                        time.sleep(self.reconnect_backoff_s)
+                        continue
                     with self._lock:
+                        if not self._running:
+                            win32file.CloseHandle(handle)
+                            handle = None
+                            return
                         self._pipe = handle
+                        handle = None
                     log.info("ServiceIPCServer connected to %s", self.pipe_name)
                     return
                 except pywintypes.error:
+                    if handle is not None:
+                        try:
+                            win32file.CloseHandle(handle)
+                        except pywintypes.error:
+                            pass
                     time.sleep(self.reconnect_backoff_s)
         finally:
             with self._lock:

@@ -1,0 +1,94 @@
+"""Hardening tests for IPCServer and CMDServer persistent handles and monotonic seq."""
+import inspect
+import uuid
+
+import pywintypes
+import win32file
+import win32pipe
+
+from cmd_server import CMDServer
+from ipc_server import IPCServer
+
+
+def test_ipc_server_broadcast_state_adds_monotonic_seq_and_optional_generation():
+    server = IPCServer()
+    server.broadcast_state("locked_passive", detail="Press Space to verify", generation=2)
+    first = server.get_state()
+    server.broadcast_state("verifying_lock")
+    second = server.get_state()
+    server.broadcast_state("locked_passive", detail="Press Space to verify", generation=3)
+    third = server.get_state()
+
+    assert first["seq"] < second["seq"] < third["seq"]
+    assert first["generation"] == 2
+    assert "generation" not in second
+    assert third["generation"] == 3
+    assert third["state"] == "locked_passive"
+
+
+def test_ipc_and_cmd_servers_use_first_pipe_instance_and_handle_error_535():
+    ipc_src = inspect.getsource(IPCServer)
+    cmd_src = inspect.getsource(CMDServer)
+    assert "_FILE_FLAG_FIRST_PIPE_INSTANCE" in ipc_src
+    assert "_FILE_FLAG_FIRST_PIPE_INSTANCE" in cmd_src
+    assert "_ERROR_PIPE_CONNECTED" in ipc_src
+    assert "_ERROR_PIPE_CONNECTED" in cmd_src
+
+
+def test_cmd_server_reuses_persistent_handle_across_connections(monkeypatch):
+    pipe_name = rf"\\.\pipe\MajestyGuard_CMD_test_{uuid.uuid4().hex}"
+    commands = []
+    server = CMDServer(lambda cmd, src: commands.append((cmd, src)), pipe_name=pipe_name)
+    monkeypatch.setattr(server, "_is_expected_client", lambda _pid: True)
+    server.start()
+    try:
+        for _idx in range(2):
+            for _ in range(20):
+                try:
+                    win32pipe.WaitNamedPipe(pipe_name, 100)
+                    h = win32file.CreateFile(
+                        pipe_name,
+                        win32file.GENERIC_WRITE,
+                        0,
+                        None,
+                        win32file.OPEN_EXISTING,
+                        0,
+                        None,
+                    )
+                    try:
+                        win32file.WriteFile(h, b'{"cmd":"verify_requested","source":"test"}\n')
+                    finally:
+                        win32file.CloseHandle(h)
+                    break
+                except pywintypes.error:
+                    import time
+                    time.sleep(0.05)
+        import time
+        deadline = time.monotonic() + 2.0
+        while len(commands) < 2 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert commands == [("verify_requested", "test"), ("verify_requested", "test")]
+    finally:
+        server.stop()
+
+
+def test_ipc_server_drops_non_finite_metrics():
+    import json
+
+    server = IPCServer()
+    server.broadcast_state(
+        "active",
+        confidence=float("nan"),
+        liveness=float("inf"),
+        progress=-float("inf"),
+        quality=0.88,
+        face_position=float("nan"),
+    )
+    state = server.get_state()
+    assert state["state"] == "active"
+    assert state["quality"] == 0.88
+    assert "confidence" not in state
+    assert "liveness" not in state
+    assert "progress" not in state
+    assert "face_position" not in state
+    json.dumps(state, allow_nan=False)

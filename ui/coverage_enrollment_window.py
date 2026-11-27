@@ -11,6 +11,7 @@ Thread model: the camera worker emits ``preview_signal`` / ``feedback_signal`` /
 """
 from __future__ import annotations
 
+import logging
 import math
 import os
 import time
@@ -19,6 +20,8 @@ from typing import Optional
 from PyQt6.QtCore import QPointF, QRectF, QSettings, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen
 from PyQt6.QtWidgets import QApplication, QPushButton, QStackedWidget, QVBoxLayout, QLabel, QWidget
+
+log = logging.getLogger("MajestyGuard.UI")
 
 try:
     from ui.brand import BrandTrace, brand_icon
@@ -30,10 +33,13 @@ try:
 except Exception:  # pragma: no cover
     _ui_font = None
 
+_COVERAGE_LOAD_ERROR: Optional[str] = None
 try:
     from enrollment_coverage import SECTOR_ANGLE
-except Exception:  # pragma: no cover
+except Exception as exc:  # pragma: no cover
     SECTOR_ANGLE = {}
+    _COVERAGE_LOAD_ERROR = str(exc) or exc.__class__.__name__
+    log.error("Failed to load enrollment coverage geometry (SECTOR_ANGLE): %s", _COVERAGE_LOAD_ERROR)
 
 CUE_TEXT = {
     "center": "Look straight at the camera",
@@ -220,6 +226,15 @@ class CoverageRing(QWidget):
         return r * (0.80 if layer == 0 else 0.90)
 
     def _paint_arcs(self, p: QPainter, cx: float, cy: float, r: float) -> None:
+        if not SECTOR_ANGLE:
+            p.setPen(QColor(255, 160, 140))
+            p.setFont(_font(11, 500))
+            p.drawText(
+                QRectF(cx - r * 0.7, cy - 20.0, r * 1.4, 40.0),
+                int(Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap),
+                "Coverage map unavailable",
+            )
+            return
         done = self._state == "complete"
         for bucket, (angle, layer) in SECTOR_ANGLE.items():
             if layer == 2:
@@ -281,6 +296,8 @@ class CoverageEnrollmentWindow(QWidget):
         self.setMinimumWidth(320)
         self.setStyleSheet("background:#0E1116;")
         self.finished = False
+        self._cancelling = False
+        self.coverage_load_error = _COVERAGE_LOAD_ERROR
         self.last_feedback = None
 
         self.ring = CoverageRing(self)
@@ -314,6 +331,7 @@ class CoverageEnrollmentWindow(QWidget):
             "border-radius:16px;padding:8px 26px;}"
             "QPushButton:hover{background:rgba(255,255,255,0.12);}"
             "QPushButton:pressed{background:rgba(255,255,255,0.18);}"
+            "QPushButton:disabled{color:#7F8CA0;background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.08);}"
         )
         self.cancel_button.clicked.connect(self._on_cancel)
 
@@ -334,6 +352,11 @@ class CoverageEnrollmentWindow(QWidget):
         self.preview_signal.connect(self.set_preview)
         self.feedback_signal.connect(self.apply_feedback)
         self.result_signal.connect(self.show_result)
+
+        if self.coverage_load_error is not None or not SECTOR_ANGLE:
+            detail = self.coverage_load_error or "coverage sector geometry is empty"
+            self.show_result(False, f"Enrollment cannot start: coverage geometry failed to load ({detail}).")
+            self.title.setText("Enrollment unavailable")
 
     # ---- slots ----------------------------------------------------------------
 
@@ -369,18 +392,28 @@ class CoverageEnrollmentWindow(QWidget):
 
     def show_result(self, ok: bool, message: str) -> None:
         self.finished = True
+        self._cancelling = False
         self.set_loading(False)
         self.ring.set_preview(None)
         self.title.setText("Face enrolled" if ok else "Enrollment not saved")
         self.hint.setText(message)
         self.percent.setText("100%" if ok else "")
         self.cancel_button.setText("Close")
+        self.cancel_button.setEnabled(True)
+        self.cancel_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.ring.set_feedback(_ResultFeedback(ok))
 
     def _on_cancel(self) -> None:
         if self.finished:
             self.close()
             return
+        if self._cancelling:
+            return
+        self._cancelling = True
+        self.cancel_button.setEnabled(False)
+        self.cancel_button.setText("Canceling...")
+        self.cancel_button.setCursor(Qt.CursorShape.ArrowCursor)
+        self.hint.setText("Stopping enrollment...")
         self.cancel_requested.emit()
 
     def keyPressEvent(self, event) -> None:  # type: ignore[override]
@@ -390,7 +423,7 @@ class CoverageEnrollmentWindow(QWidget):
         super().keyPressEvent(event)
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
-        if not self.finished:
+        if not self.finished and not self._cancelling:
             self.cancel_requested.emit()
         super().closeEvent(event)
 

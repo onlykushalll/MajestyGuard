@@ -1,0 +1,151 @@
+"""Regression tests for Phase 3 ui/states.py and ui/island.py hardening."""
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "ui"))
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PyQt6.QtCore import QPointF, QRect, Qt  # noqa: E402
+from PyQt6.QtGui import QImage, QMouseEvent, QPainter  # noqa: E402
+from PyQt6.QtWidgets import QApplication  # noqa: E402
+
+import island  # noqa: E402
+from states import get_state  # noqa: E402
+
+
+@pytest.fixture(scope="module")
+def qapp():
+    return QApplication.instance() or QApplication(sys.argv)
+
+
+def test_get_state_drops_non_finite_metrics_instead_of_clamping_to_one():
+    state = get_state(
+        "active",
+        confidence=float("nan"),
+        liveness=float("inf"),
+        progress=float("-inf"),
+        quality=0.65,
+        face_position=float("nan"),
+    )
+    assert state.confidence is None
+    assert state.liveness is None
+    assert state.progress is None
+    assert state.quality == pytest.approx(0.65)
+    assert state.face_position is None
+
+
+@pytest.mark.parametrize("lock_name", ["hostile_lock", "camera_fault", "verify_failed"])
+def test_stranger_shake_defers_extended_lock_states(qapp, lock_name):
+    w = island.IslandWidget()
+    try:
+        w._state = get_state("stranger")
+        w._anim_shake_active = True
+        w.apply_state(get_state(lock_name))
+        assert w._deferred_lock_state is not None
+        assert w._deferred_lock_state.name == lock_name
+    finally:
+        w.close()
+
+
+def test_mouse_press_triggers_verify_only_on_left_click(qapp):
+    requested = []
+    w = island.IslandWidget(on_verify_requested=requested.append)
+    try:
+        w.apply_state(get_state("locked_passive"))
+        for button in (Qt.MouseButton.RightButton, Qt.MouseButton.MiddleButton):
+            ev = QMouseEvent(
+                QMouseEvent.Type.MouseButtonPress,
+                QPointF(10, 10),
+                QPointF(10, 10),
+                button,
+                button,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            w.mousePressEvent(ev)
+        assert requested == []
+
+        left_ev = QMouseEvent(
+            QMouseEvent.Type.MouseButtonPress,
+            QPointF(10, 10),
+            QPointF(10, 10),
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        w.mousePressEvent(left_ev)
+        assert requested == ["island_click"]
+    finally:
+        w.apply_state(get_state("idle"))
+        w.close()
+
+
+def test_primary_screen_changed_signal_repositions_island(qapp):
+    w = island.IslandWidget()
+    called = []
+    w._reposition = lambda: called.append(True)
+    try:
+        qapp.primaryScreenChanged.emit(qapp.primaryScreen())
+        assert called == [True]
+    finally:
+        w.close()
+
+
+def test_paint_shield_renders_state_detail_and_guards_zero_width(qapp):
+    w = island.IslandWidget()
+    img = QImage(360, 80, QImage.Format.Format_ARGB32_Premultiplied)
+    try:
+        zero_state = get_state("social_lock")
+        zero_state.width = 0
+        p = QPainter(img)
+        w._paint_shield(p, QRect(0, 0, 320, 66), zero_state)
+        p.end()
+
+        seen_hints = []
+        orig_lock_line = w._paint_lock_line
+
+        def spy_lock_line(painter, rect, state, symbol, title, hint, key):
+            seen_hints.append(hint)
+            return orig_lock_line(painter, rect, state, symbol, title, hint, key)
+
+        w._paint_lock_line = spy_lock_line
+        detail_state = get_state("camera_fault", detail="Check camera privacy shutter")
+        p = QPainter(img)
+        w._paint_shield(p, QRect(0, 0, detail_state.width, detail_state.height), detail_state)
+        p.end()
+        assert seen_hints == ["Check camera privacy shutter"]
+    finally:
+        w.close()
+
+
+def test_fixed_pill_text_uses_pixel_sized_fonts(qapp):
+    w = island.IslandWidget()
+    img = QImage(500, 120, QImage.Format.Format_ARGB32_Premultiplied)
+    seen_pixel_sizes = []
+    orig_font_px = island._font_px
+
+    def spy_font_px(size, *args, **kwargs):
+        f = orig_font_px(size, *args, **kwargs)
+        seen_pixel_sizes.append(f.pixelSize())
+        return f
+
+    try:
+        with patch.object(island, "_font_px", side_effect=spy_font_px):
+            p = QPainter(img)
+            w._checkmark_progress = 1.0
+            w._paint_verified(p, QRect(0, 0, 140, 40), get_state("active"))
+            w._paint_welcome(p, QRect(0, 0, 192, 38), get_state("welcome"))
+            w._paint_shield(p, QRect(0, 0, 286, 66), get_state("social_lock"))
+            w._draw_score_chip(p, 10, 10, "LIVE", 0.9, "#32D74B")
+            w._draw_text(p, QRect(10, 10, 120, 24), "Checking", "#FFFFFF", 10)
+            p.end()
+        assert len(seen_pixel_sizes) >= 6
+        assert all(px > 0 for px in seen_pixel_sizes)
+    finally:
+        w.close()

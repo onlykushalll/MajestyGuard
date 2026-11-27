@@ -1387,6 +1387,13 @@ class ControlCenter(QMainWindow):
             return
         self._quick.hide()
         self.refresh()
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is not None:
+            available = screen.availableGeometry()
+            if available.isValid() and not available.contains(self.geometry()):
+                target_x = min(max(self.x(), available.x()), max(available.x(), available.right() - self.width() + 1))
+                target_y = min(max(self.y(), available.y()), max(available.y(), available.bottom() - self.height() + 1))
+                self.move(target_x, target_y)
         self.show()
         self.raise_()
         self.activateWindow()

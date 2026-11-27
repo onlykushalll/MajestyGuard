@@ -113,17 +113,31 @@ def test_calibration_copy_and_no_percent(win):
     assert "Hold still" in win.hint.text()
 
 
-def test_escape_button_and_close_request_cancel(win):
+def test_escape_button_and_close_request_cancel(qapp):
     from PyQt6.QtCore import Qt
     from PyQt6.QtGui import QKeyEvent
     from PyQt6.QtCore import QEvent
+    import coverage_enrollment_window as cew
 
-    hits = []
-    win.cancel_requested.connect(lambda: hits.append(1))
-    win.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier))
-    win.cancel_button.click()
-    win.close()
-    assert len(hits) == 3
+    # Escape disables Cancel and emits cancel_requested once (ignores repeats)
+    w1 = cew.CoverageEnrollmentWindow()
+    hits1 = []
+    w1.cancel_requested.connect(lambda: hits1.append(1))
+    w1.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier))
+    w1.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier))
+    w1.cancel_button.click()
+    assert len(hits1) == 1
+    assert w1.cancel_button.isEnabled() is False
+    assert "cancel" in w1.cancel_button.text().lower()
+    w1.finished = True
+    w1.close()
+
+    # Window close before cancel emits cancel_requested
+    w2 = cew.CoverageEnrollmentWindow()
+    hits2 = []
+    w2.cancel_requested.connect(lambda: hits2.append(1))
+    w2.close()
+    assert len(hits2) == 1
 
 
 def test_finished_window_ignores_updates_and_close_does_not_cancel(win):
@@ -196,3 +210,43 @@ def test_hidden_ring_and_reduced_motion_do_not_keep_a_timer(win, monkeypatch):
     win.apply_feedback(fb(target="center", cue="center", accepted=True))
     assert not win.ring._timer.isActive()
     assert win.ring._flash == 0.0
+
+
+def test_cancel_button_disables_on_click_and_reenables_on_result(win):
+    hits = []
+    win.cancel_requested.connect(lambda: hits.append(1))
+    assert win.cancel_button.isEnabled() is True
+
+    win.cancel_button.click()
+    assert win.cancel_button.isEnabled() is False
+    assert "cancel" in win.cancel_button.text().lower()
+    win.cancel_button.click()
+    assert len(hits) == 1
+
+    win.show_result(False, "Canceled")
+    assert win.cancel_button.isEnabled() is True
+    assert win.cancel_button.text() == "Close"
+
+
+def test_missing_sector_angle_fails_cleanly_and_visibly(qapp, monkeypatch):
+    import importlib.util
+
+    monkeypatch.setitem(sys.modules, "enrollment_coverage", None)
+    spec = importlib.util.spec_from_file_location(
+        "coverage_enrollment_window_broken",
+        ROOT / "ui" / "coverage_enrollment_window.py",
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    broken = mod.CoverageEnrollmentWindow()
+    try:
+        assert broken.finished is True
+        assert broken.coverage_load_error is not None
+        assert "unavailable" in broken.title.text().lower()
+        assert "failed to load" in broken.hint.text().lower()
+        assert broken.cancel_button.text() == "Close"
+        assert broken.cancel_button.isEnabled() is True
+        assert not broken.grab().isNull()
+    finally:
+        broken.close()

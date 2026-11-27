@@ -27,6 +27,11 @@ try:
 except Exception:  # pragma: no cover
     _ui_font = None
 
+try:
+    from fonts import ui_font_px as _ui_font_px
+except Exception:  # pragma: no cover
+    _ui_font_px = None
+
 
 def _font(size, weight=QFont.Weight.Medium) -> QFont:
     """Segoe UI Variable via fonts.ui_font; plain Segoe UI if that is unavailable."""
@@ -36,6 +41,21 @@ def _font(size, weight=QFont.Weight.Medium) -> QFont:
         except Exception:
             pass
     return QFont("Segoe UI", int(size), weight)
+
+
+def _font_px(size, weight=QFont.Weight.Medium) -> QFont:
+    """Pixel-sized font for DPI-independent pill text. Falls back to _font."""
+    if _ui_font_px is not None:
+        try:
+            return _ui_font_px(size, weight)
+        except Exception:
+            pass
+    font = _font(size, weight)
+    try:
+        font.setPixelSize(max(6, int(round(float(size) * 96.0 / 72.0))))
+    except Exception:
+        pass
+    return font
 
 log = logging.getLogger("MajestyGuard.Island")
 
@@ -168,11 +188,26 @@ class IslandWidget(QWidget):
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setCursor(Qt.CursorShape.ArrowCursor)
 
+        self._connected_screens: set = set()
         app = QApplication.instance()
         if app is not None:
-            primary = QApplication.primaryScreen()
-            if primary is not None:
-                primary.geometryChanged.connect(lambda *_: self._reposition())
+            self._attach_screen_listener(QApplication.primaryScreen())
+            # Reposition when the primary screen itself changes (e.g. monitor
+            # plug/unplug or display arrangement change).
+            app.primaryScreenChanged.connect(self._on_primary_screen_changed)
+
+    def _attach_screen_listener(self, screen) -> None:
+        if screen is None or screen in self._connected_screens:
+            return
+        self._connected_screens.add(screen)
+        try:
+            screen.geometryChanged.connect(lambda *_: self._reposition())
+        except Exception:
+            pass
+
+    def _on_primary_screen_changed(self, screen) -> None:
+        self._attach_screen_listener(screen)
+        self._reposition()
 
     def _route_pointer(self, state_name):
         interactive = state_name in _VERIFY_REQUEST_STATES and self._on_verify_requested is not None
@@ -232,7 +267,7 @@ class IslandWidget(QWidget):
             self._abort_exit_sequence()
 
         # If the stranger shake is running, defer applying any locked states until the shake completes
-        if self._anim_shake_active and state.name in {"locked_passive", "soft_locked", "social_lock", "locked"}:
+        if self._anim_shake_active and state.name in {"locked_passive", "soft_locked", "social_lock", "hostile_lock", "camera_fault", "verify_failed", "locked"}:
             self._deferred_lock_state = state
             return
 
@@ -730,7 +765,7 @@ class IslandWidget(QWidget):
         super().leaveEvent(event)
 
     def mousePressEvent(self, event) -> None:  # type: ignore[override]
-        if self._state.name in _VERIFY_REQUEST_STATES:
+        if event.button() == Qt.MouseButton.LeftButton and self._state.name in _VERIFY_REQUEST_STATES:
             if self._on_verify_requested is not None:
                 self._on_verify_requested("island_click")
         event.accept()
@@ -1140,7 +1175,7 @@ class IslandWidget(QWidget):
         if progress <= 0.0:
             return
 
-        painter.setFont(_font(10, QFont.Weight.DemiBold))
+        painter.setFont(_font_px(10, QFont.Weight.DemiBold))
         title_width = painter.fontMetrics().horizontalAdvance("Verified")
         cx = rect.center().x() - (title_width + 13) / 2
         cy = float(rect.center().y())
@@ -1240,7 +1275,7 @@ class IslandWidget(QWidget):
 
         reveal = 1 - (1 - min(1., t/.48))**3
         painter.setOpacity(painter.opacity() * (.15 + .85*reveal))
-        painter.setFont(_font(12, QFont.Weight.DemiBold))
+        painter.setFont(_font_px(12, QFont.Weight.DemiBold))
         painter.setPen(QColor(state.label_color))
         tx = cx + 30 + 6*(1-reveal)
         painter.drawText(QRectF(tx, rect.top(), rect.right()-tx-6, rect.height()),
@@ -1490,14 +1525,19 @@ class IslandWidget(QWidget):
         self._paint_lock_line(painter, rect, state, "reject", title, hint, "")
 
     def _paint_shield(self, painter: QPainter, rect: QRect, state: IslandState) -> None:
+        if state.width <= 0:
+            return
         symbol, hint, key = {
             "social_lock": ("shield", "Owner verification required", "Space"),
             "hostile_lock": ("hold", "Use Windows sign-in", "Tab"),
             "camera_fault": ("camera", "Retry camera check", "Space"),
         }.get(state.name, ("latch", "Verify to resume", "Space"))
-        self._paint_lock_line(painter, rect, state, symbol, state.label, hint, key)
+        display_hint = state.detail if state.detail else hint
+        self._paint_lock_line(painter, rect, state, symbol, state.label, display_hint, key)
 
     def _paint_lock_line(self, p, rect, state, symbol, title, hint, key):
+        if state.width <= 0:
+            return
         # One anchored layout through the morph. Reveal once it has room;
         # don't squeeze a long label into the preceding narrow pill.
         aperture = min(1.0, max(0.0, (rect.width() / state.width - .66) / .34))
@@ -1552,7 +1592,7 @@ class IslandWidget(QWidget):
         tx = int(cx + 24)
         right = rect.right() - 16
         if key:
-            p.setFont(_font(8, QFont.Weight.DemiBold))
+            p.setFont(_font_px(8, QFont.Weight.DemiBold))
             kw = p.fontMetrics().horizontalAdvance(key) + 16
             cap = QRectF(right - kw, cy - 10, kw, 20)
             p.setBrush(QColor(255, 255, 255, 12))
@@ -1566,7 +1606,7 @@ class IslandWidget(QWidget):
             (title, 11, QFont.Weight.DemiBold, "#F4F5F5", -18, 22),
             (hint, 8, QFont.Weight.Normal, "#B2B7BA", 3, 16),
         ):
-            p.setFont(_font(px, weight))
+            p.setFont(_font_px(px, weight))
             p.setPen(QColor(color))
             p.drawText(QRect(tx, int(cy + top), width, height), align,
                        p.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, width))
@@ -1633,7 +1673,7 @@ class IslandWidget(QWidget):
         painter.drawRoundedRect(chip, 5, 5)
 
         painter.setPen(text)
-        painter.setFont(_font(6.5, QFont.Weight.Medium))
+        painter.setFont(_font_px(6.5, QFont.Weight.Medium))
         painter.drawText(QRect(int(x + 6), int(y - 1), 32, 12), Qt.AlignmentFlag.AlignVCenter, label)
 
         if missing:
@@ -1649,7 +1689,7 @@ class IslandWidget(QWidget):
         tc = QColor(color)
         tc.setAlphaF(self._alpha * self._content_alpha)
         painter.setPen(tc)
-        font = _font(size, QFont.Weight.Medium)
+        font = _font_px(size, QFont.Weight.Medium)
         font.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
         painter.setFont(font)
         # Never clip mid-glyph: a label wider than its slot gets an ellipsis.

@@ -16,12 +16,91 @@ def test_process_probe_only_reports_exit_for_a_signaled_handle(monkeypatch, wait
     kernel32 = SimpleNamespace(
         OpenProcess=lambda *_: 42,
         WaitForSingleObject=lambda *_: wait_result,
-        CloseHandle=lambda handle: closed.append(handle.value),
+        CloseHandle=lambda handle: closed.append(handle.value if hasattr(handle, "value") else handle),
+        GetProcessTimes=lambda *_: 0,
     )
-    monkeypatch.setattr(parent_watch.ctypes, "windll", SimpleNamespace(kernel32=kernel32), raising=False)
+    monkeypatch.setattr(parent_watch, "_k32", kernel32)
 
     assert parent_watch.process_alive(1234) is expected_alive
     assert closed == [42]
+
+
+def test_private_kernel32_bindings_do_not_mutate_global_windll():
+    import ctypes
+    from ctypes import wintypes
+
+    assert parent_watch._k32 is not ctypes.windll.kernel32
+    assert parent_watch._k32.OpenProcess.restype is wintypes.HANDLE
+    assert parent_watch._k32.WaitForSingleObject.restype is wintypes.DWORD
+    assert parent_watch._k32.CloseHandle.restype is wintypes.BOOL
+    assert parent_watch._k32.GetProcessTimes.restype is wintypes.BOOL
+
+
+def test_process_alive_rejects_reused_pid_with_mismatched_create_time(monkeypatch):
+    def fake_get_times(_h, c_ptr, _e, _k, _u):
+        ft = ctypes_obj(c_ptr)
+        ft.dwHighDateTime = 0x1111
+        ft.dwLowDateTime = 0x2222
+        return 1
+
+    import ctypes
+
+    def ctypes_obj(ptr):
+        return ctypes.cast(ptr, ctypes.POINTER(ctypes.wintypes.FILETIME)).contents
+
+    closed = []
+    kernel32 = SimpleNamespace(
+        OpenProcess=lambda *_: 77,
+        WaitForSingleObject=lambda *_: 0x102,
+        CloseHandle=lambda handle: closed.append(handle),
+        GetProcessTimes=fake_get_times,
+    )
+    monkeypatch.setattr(parent_watch, "_k32", kernel32)
+
+    expected = (0x1111 << 32) | 0x2222
+    assert parent_watch.process_alive(1234, expected_create_time=expected) is True
+    assert parent_watch.process_alive(1234, expected_create_time=expected + 1) is False
+    assert closed == [77, 77]
+
+
+def test_openprocess_error_codes_distinguish_gone_from_access_denied(monkeypatch):
+    err = {"code": 87}
+    kernel32 = SimpleNamespace(
+        OpenProcess=lambda *_: 0,
+        WaitForSingleObject=lambda *_: 0x102,
+        CloseHandle=lambda *_: 1,
+        GetProcessTimes=lambda *_: 0,
+    )
+    monkeypatch.setattr(parent_watch, "_k32", kernel32)
+    monkeypatch.setattr(parent_watch.ctypes, "get_last_error", lambda: err["code"])
+
+    assert parent_watch.process_alive(1234) is False
+    err["code"] = 5  # ERROR_ACCESS_DENIED
+    assert parent_watch.process_alive(1234) is True
+
+
+def test_orphan_guard_detects_pid_reuse_when_bound_to_create_time(monkeypatch):
+    def fake_get_times(_h, c_ptr, _e, _k, _u):
+        import ctypes
+        ft = ctypes.cast(c_ptr, ctypes.POINTER(ctypes.wintypes.FILETIME)).contents
+        ft.dwHighDateTime = 1
+        ft.dwLowDateTime = 999
+        return 1
+
+    kernel32 = SimpleNamespace(
+        OpenProcess=lambda *_: 88,
+        WaitForSingleObject=lambda *_: 0x102,
+        CloseHandle=lambda *_: 1,
+        GetProcessTimes=fake_get_times,
+    )
+    monkeypatch.setattr(parent_watch, "_k32", kernel32)
+
+    expected = (1 << 32) | 100
+    assert parent_watch.configured_daemon_create_time({"MG_DAEMON_CREATE_TIME": str(expected)}) == expected
+    assert parent_watch.configured_daemon_create_time({"MG_DAEMON_CREATE_TIME": "bad"}) is None
+
+    guard = OrphanGuard(1234, strikes_needed=1, create_time=expected)
+    assert guard.should_exit(False) is True
 
 
 def test_standalone_ui_never_exits():

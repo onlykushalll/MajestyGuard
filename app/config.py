@@ -57,9 +57,16 @@ def save_settings(path: Path, settings: RuntimeSettings) -> None:
     """Atomically persist settings after applying the same validation as reads."""
     normalized = _validated_settings(asdict(settings))
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary_path = path.with_suffix(path.suffix + ".tmp")
-    temporary_path.write_text(
-        json.dumps(asdict(normalized), sort_keys=True, separators=(",", ":")),
-        encoding="utf-8",
-    )
-    os.replace(temporary_path, path)
+    temporary_path = path.with_name(f"{path.name}.tmp.{os.getpid()}")
+    try:
+        temporary_path.write_text(
+            json.dumps(asdict(normalized), sort_keys=True, separators=(",", ":")),
+            encoding="utf-8",
+        )
+        os.replace(temporary_path, path)
+    except Exception:
+        try:
+            temporary_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise

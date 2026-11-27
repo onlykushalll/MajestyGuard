@@ -66,7 +66,12 @@ AMBER_HEX = _tok.hex_of(_tok.AMBER)
 CYAN_HEX = _tok.hex_of(_tok.CYAN)
 
 _AUTO_DWELL_SECONDS = 0.55
-_RING_TICKS = 64
+
+
+def _zero_array(arr: object) -> None:
+    """Zero a numpy buffer in-place when writable."""
+    if isinstance(arr, np.ndarray) and arr.flags.writeable:
+        arr.fill(0)
 
 
 class _CaptureSignals(QObject):
@@ -108,37 +113,6 @@ class _LiveAnalysisTask(QRunnable):
             self.signals.finished.emit(self._frame, result, None)
         except Exception as exc:
             self.signals.finished.emit(self._frame, None, exc)
-
-
-def _project_3d_sphere_point(
-    lat_rad: float,
-    lon_rad: float,
-    yaw_rad: float,
-    pitch_rad: float,
-    roll_rad: float,
-) -> tuple[float, float, float]:
-    """Rotate a unit-sphere point (lat, lon) by (yaw, pitch, roll) and return (x, y, z)."""
-    x0 = math.cos(lat_rad) * math.sin(lon_rad)
-    y0 = math.sin(lat_rad)
-    z0 = math.cos(lat_rad) * math.cos(lon_rad)
-
-    # Yaw around Y-axis
-    cy, sy = math.cos(yaw_rad), math.sin(yaw_rad)
-    x1 = x0 * cy + z0 * sy
-    y1 = y0
-    z1 = -x0 * sy + z0 * cy
-
-    # Pitch around X-axis
-    cp, sp = math.cos(pitch_rad), math.sin(pitch_rad)
-    x2 = x1
-    y2 = y1 * cp - z1 * sp
-    z2 = y1 * sp + z1 * cp
-
-    # Roll around Z-axis
-    cr, sr = math.cos(roll_rad), math.sin(roll_rad)
-    x3 = x2 * cr - y2 * sr
-    y3 = x2 * sr + y2 * cr
-    return x3, y3, z2
 
 
 class FaceIdRingCanvas(QWidget):
@@ -188,6 +162,15 @@ class FaceIdRingCanvas(QWidget):
         self._has_face = False
         self._dwell_progress = 0.0
         self._dwell_started_at = None
+        self.update()
+
+    def clear_preview(self) -> None:
+        """Zero buffered QImage pixel memory and clear frame references."""
+        if self._frame_image is not None:
+            if not self._frame_image.isNull():
+                self._frame_image.fill(0)
+            self._frame_image = None
+        self._kps = None
         self.update()
 
     def set_frame_state(
@@ -250,9 +233,9 @@ class FaceIdRingCanvas(QWidget):
                     rgb.data, w, h, ch * w, QImage.Format.Format_RGB888
                 ).copy()
             finally:
-                rgb[:] = 0
+                _zero_array(rgb)
         finally:
-            mirrored[:] = 0
+            _zero_array(mirrored)
         self._yaw += (self._observed_yaw - self._yaw) * 0.28
         self._pitch += (self._observed_pitch - self._pitch) * 0.28
         self._roll_deg += (self._observed_roll - self._roll_deg) * 0.28
@@ -263,241 +246,6 @@ class FaceIdRingCanvas(QWidget):
                 max(0.0, (time.monotonic() - self._dwell_started_at) / _AUTO_DWELL_SECONDS),
             )
         self.update()
-
-    def _paint_legacy(self, _event) -> None:
-        painter = QPainter(self)
-        painter.setRenderHint(
-            QPainter.RenderHint.Antialiasing | QPainter.RenderHint.TextAntialiasing
-        )
-
-        w = float(self.width())
-        h = float(self.height())
-        cx = w * 0.5
-        cy = h * 0.5
-        outer_r = min(w, h) * 0.44
-        viewport_r = outer_r - 24.0
-
-        # 1. Ambient radial aura behind the ring
-        aura = QRadialGradient(QPointF(cx, cy), outer_r * 1.18)
-        if self._capture_flash > 0.05:
-            aura.setColorAt(0.0, QColor(52, 199, 89, int(85 * self._capture_flash)))
-        elif self._ready and self._aligned:
-            aura.setColorAt(0.0, QColor(52, 199, 89, 38))
-        else:
-            aura.setColorAt(0.0, QColor(100, 210, 255, 24))
-        aura.setColorAt(1.0, QColor(8, 10, 15, 0))
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(aura)
-        painter.drawEllipse(QPointF(cx, cy), outer_r * 1.18, outer_r * 1.18)
-
-        # 2. Circular clipped camera viewport
-        clip_path = QPainterPath()
-        clip_path.addEllipse(QPointF(cx, cy), viewport_r, viewport_r)
-        painter.save()
-        painter.setClipPath(clip_path)
-
-        scale = 1.0
-        target_rect = QRectF(cx - viewport_r, cy - viewport_r, viewport_r * 2.0, viewport_r * 2.0)
-        if self._frame_image is not None and not self._frame_image.isNull():
-            img = self._frame_image
-            iw, ih = float(img.width()), float(img.height())
-            scale = max((viewport_r * 2.0) / max(1.0, iw), (viewport_r * 2.0) / max(1.0, ih))
-            dw, dh = iw * scale, ih * scale
-            target_rect = QRectF(cx - dw * 0.5, cy - dh * 0.5, dw, dh)
-            painter.drawImage(target_rect, img)
-        else:
-            painter.fillRect(target_rect, QColor("#0D121B"))
-
-        # Subtle inner vignette for optical depth
-        vignette = QRadialGradient(QPointF(cx, cy), viewport_r)
-        vignette.setColorAt(0.0, QColor(0, 0, 0, 0))
-        vignette.setColorAt(0.76, QColor(0, 0, 0, 32))
-        vignette.setColorAt(1.0, QColor(4, 6, 10, 155))
-        painter.setBrush(vignette)
-        painter.drawEllipse(QPointF(cx, cy), viewport_r, viewport_r)
-
-        # 3. 3D Geodesic Pose Sphere + 5-Point Facial Constellation
-        self._paint_geodesic_sphere(painter, cx, cy, viewport_r * 0.82)
-        self._paint_landmark_constellation(painter, target_rect, scale)
-        self._paint_pose_reticle(painter, cx, cy, viewport_r)
-
-        # Brief emerald flash wash on burst completion
-        if self._capture_flash > 0.02:
-            painter.fillRect(
-                QRectF(cx - viewport_r, cy - viewport_r, viewport_r * 2.0, viewport_r * 2.0),
-                QColor(52, 199, 89, int(55 * self._capture_flash)),
-            )
-        painter.restore()
-
-        # 4. Optical glass rim around camera circle
-        rim_color = (
-            QColor(GREEN_HEX)
-            if (self._ready and self._aligned) or self._capture_flash > 0.1
-            else QColor(255, 255, 255, 58)
-        )
-        painter.setPen(QPen(rim_color, 1.8))
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawEllipse(QPointF(cx, cy), viewport_r, viewport_r)
-
-        # 5. Auto-dwell capture arc when aligned & ready
-        if self._dwell_progress > 0.02:
-            arc_rect = QRectF(
-                cx - viewport_r - 4.0,
-                cy - viewport_r - 4.0,
-                (viewport_r + 4.0) * 2.0,
-                (viewport_r + 4.0) * 2.0,
-            )
-            pen = QPen(QColor(GREEN_HEX), 3.0)
-            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-            painter.setPen(pen)
-            painter.drawArc(arc_rect, 90 * 16, int(-360 * 16 * self._dwell_progress))
-
-        # 6. 64-Tick Apple Face ID Radial Ring
-        self._paint_radial_ticks(painter, cx, cy, viewport_r + 10.0)
-        painter.end()
-
-    def _paint_geodesic_sphere(self, painter: QPainter, cx: float, cy: float, sphere_r: float) -> None:
-        """Render a 3D perspective-projected latitude/longitude geodesic wireframe globe."""
-        yaw_rad = self._yaw * 0.68
-        pitch_rad = self._pitch * 0.68
-        roll_rad = math.radians(self._roll_deg * 0.5)
-
-        wire_color = QColor(GREEN_HEX) if (self._ready and self._aligned) else QColor(CYAN_HEX)
-        wire_color.setAlpha(36 if (self._ready and self._aligned) else 26)
-        painter.setPen(QPen(wire_color, 1.0))
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-
-        # Latitude rings (-40, 0, +40 deg) and Longitude meridians (-50, 0, +50 deg)
-        for lat_deg in (-38, 0, 38):
-            lat = math.radians(lat_deg)
-            path = QPainterPath()
-            started = False
-            for step in range(25):
-                lon = -math.pi * 0.48 + (step / 24.0) * (math.pi * 0.96)
-                x3, y3, z3 = _project_3d_sphere_point(lat, lon, yaw_rad, pitch_rad, roll_rad)
-                if z3 < 0.05:
-                    started = False
-                    continue
-                px = cx + x3 * sphere_r
-                py = cy + y3 * sphere_r
-                if not started:
-                    path.moveTo(px, py)
-                    started = True
-                else:
-                    path.lineTo(px, py)
-            painter.drawPath(path)
-
-        for lon_deg in (-42, 0, 42):
-            lon = math.radians(lon_deg)
-            path = QPainterPath()
-            started = False
-            for step in range(25):
-                lat = -math.pi * 0.45 + (step / 24.0) * (math.pi * 0.90)
-                x3, y3, z3 = _project_3d_sphere_point(lat, lon, yaw_rad, pitch_rad, roll_rad)
-                if z3 < 0.05:
-                    started = False
-                    continue
-                px = cx + x3 * sphere_r
-                py = cy + y3 * sphere_r
-                if not started:
-                    path.moveTo(px, py)
-                    started = True
-                else:
-                    path.lineTo(px, py)
-            painter.drawPath(path)
-
-    def _paint_landmark_constellation(
-        self, painter: QPainter, target_rect: QRectF, scale: float
-    ) -> None:
-        """Render a delicate biometric constellation over the 5 detected facial keypoints."""
-        if self._kps is None or self._frame_w <= 0:
-            return
-        pts: list[QPointF] = []
-        for kx, ky in self._kps:
-            # Mirror X to match the flipped selfie preview
-            mx = (float(self._frame_w) - float(kx)) * scale + target_rect.left()
-            my = float(ky) * scale + target_rect.top()
-            pts.append(QPointF(mx, my))
-        if len(pts) != 5:
-            return
-
-        line_color = QColor(GREEN_HEX) if (self._ready and self._aligned) else QColor(CYAN_HEX)
-        line_color.setAlpha(95)
-        painter.setPen(QPen(line_color, 1.1))
-        # Connect left_eye(0)-right_eye(1), eyes to nose(2), nose to mouth corners(3,4), mouth(3)-mouth(4)
-        for a, b in ((0, 1), (0, 2), (1, 2), (2, 3), (2, 4), (3, 4)):
-            painter.drawLine(pts[a], pts[b])
-
-        dot_color = QColor("#F2F4F8")
-        dot_color.setAlpha(210)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(dot_color)
-        for pt in pts:
-            painter.drawEllipse(pt, 2.3, 2.3)
-
-    def _paint_pose_reticle(self, painter: QPainter, cx: float, cy: float, radius: float) -> None:
-        tx = cx + self._target_yaw * (radius * 0.52)
-        ty = cy + self._target_pitch * (radius * 0.52)
-        hx = cx + self._yaw * (radius * 0.52)
-        hy = cy + self._pitch * (radius * 0.52)
-
-        guide_pen = QPen(QColor(255, 179, 64, 150), 1.6, Qt.PenStyle.DashLine)
-        painter.setPen(guide_pen)
-        painter.drawLine(QPointF(hx, hy), QPointF(tx, ty))
-
-        # Directional arrowhead along vector from live head pose to target pose
-        dx, dy = tx - hx, ty - hy
-        dist = math.hypot(dx, dy)
-        if dist > 16.0 and not self._aligned:
-            ux, uy = dx / dist, dy / dist
-            ax, ay = tx - ux * 14.0, ty - uy * 14.0
-            px, py = -uy * 5.0, ux * 5.0
-            arrow = QPainterPath()
-            arrow.moveTo(ax, ay)
-            arrow.lineTo(ax - ux * 8.0 + px, ay - uy * 8.0 + py)
-            arrow.lineTo(ax - ux * 8.0 - px, ay - uy * 8.0 - py)
-            arrow.closeSubpath()
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(255, 179, 64, 210))
-            painter.drawPath(arrow)
-
-        target_color = QColor(GREEN_HEX) if (self._ready and self._aligned) else QColor(AMBER_HEX)
-        painter.setPen(QPen(target_color, 2.0))
-        painter.setBrush(QColor(target_color.red(), target_color.green(), target_color.blue(), 42))
-        painter.drawEllipse(QPointF(tx, ty), 12.5, 12.5)
-
-        cursor_color = QColor(GREEN_HEX) if (self._ready and self._aligned) else QColor(CYAN_HEX)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(cursor_color)
-        painter.drawEllipse(QPointF(hx, hy), 5.5, 5.5)
-
-    def _paint_radial_ticks(self, painter: QPainter, cx: float, cy: float, inner_r: float) -> None:
-        for idx in range(_RING_TICKS):
-            angle = (idx / _RING_TICKS) * math.tau - math.pi * 0.5
-            level = self._tick_levels[idx]
-            completed = idx in self._completed_ticks
-            tick_len = 8.0 + level * 8.5
-
-            if completed:
-                color = QColor(GREEN_HEX)
-                width = 2.8
-            elif level > 0.35:
-                color = QColor(AMBER_HEX)
-                color.setAlpha(int(140 + 115 * min(1.0, level)))
-                width = 2.4
-            else:
-                color = QColor(242, 244, 248, 52)
-                width = 2.0
-
-            pen = QPen(color, width)
-            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-            painter.setPen(pen)
-
-            x1 = cx + math.cos(angle) * inner_r
-            y1 = cy + math.sin(angle) * inner_r
-            x2 = cx + math.cos(angle) * (inner_r + tick_len)
-            y2 = cy + math.sin(angle) * (inner_r + tick_len)
-            painter.drawLine(QPointF(x1, y1), QPointF(x2, y2))
 
     def paintEvent(self, _event) -> None:  # type: ignore[override]
         painter = QPainter(self)
@@ -915,13 +663,12 @@ class EnrollmentStudioWindow(QMainWindow):
 
     def update_preview_frame(self, frame: np.ndarray) -> None:
         if self._completed or self._aborted or self._burst_in_progress:
-            if isinstance(frame, np.ndarray):
-                frame.fill(0)
+            _zero_array(frame)
             return
         try:
             self.canvas.set_preview_frame(frame)
         finally:
-            frame.fill(0)
+            _zero_array(frame)
 
     def trigger_capture(self) -> None:
         if self._completed or self._aborted or self._abort_requested or self._burst_in_progress:
@@ -955,10 +702,10 @@ class EnrollmentStudioWindow(QMainWindow):
         analyzer: Callable[[np.ndarray], tuple],
     ) -> None:
         if self._completed or self._aborted or self._abort_requested or self._burst_in_progress:
-            frame.fill(0)
+            _zero_array(frame)
             return
         if self._analysis_in_progress:
-            frame.fill(0)
+            _zero_array(frame)
             return
 
         self._analysis_in_progress = True
@@ -1008,10 +755,9 @@ class EnrollmentStudioWindow(QMainWindow):
         except (TypeError, ValueError):
             self._status_chip.setText("Camera check hiccup. Keeping the camera preview live.")
         finally:
-            frame.fill(0)
+            _zero_array(frame)
             embedding = getattr(face, "normed_embedding", None) if face is not None else None
-            if isinstance(embedding, np.ndarray):
-                embedding.fill(0)
+            _zero_array(embedding)
 
     def _finish_capture_burst(self, burst: object, error: object, status: object = "") -> None:
         self._burst_in_progress = False
@@ -1058,8 +804,7 @@ class EnrollmentStudioWindow(QMainWindow):
     def _zero_sample_embeddings(samples: list) -> None:
         for sample in samples:
             embedding = getattr(sample, "embedding", None)
-            if isinstance(embedding, np.ndarray):
-                embedding.fill(0)
+            _zero_array(embedding)
 
     def _discard_captured_samples(self) -> None:
         self._zero_sample_embeddings(self._captured_samples)
@@ -1072,6 +817,7 @@ class EnrollmentStudioWindow(QMainWindow):
         if self._abort_reason is None:
             self._abort_reason = reason
         self._capture_requested = False
+        self.canvas.clear_preview()
         if self._burst_in_progress or self._analysis_in_progress:
             self._abort_requested = True
             self._status_chip.setText("Finishing capture safely…")
@@ -1099,8 +845,12 @@ class EnrollmentStudioWindow(QMainWindow):
     def closeEvent(self, event) -> None:  # type: ignore[override]
         if self._burst_in_progress or self._analysis_in_progress:
             self.abort("window_closed")
+            self._worker_pool.waitForDone(5000)
+            self.canvas.clear_preview()
             event.ignore()
             return
+        self._worker_pool.waitForDone(5000)
+        self.canvas.clear_preview()
         if not self._completed:
             if self._abort_reason is None:
                 self._abort_reason = "window_closed"

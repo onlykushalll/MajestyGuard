@@ -97,9 +97,10 @@ def load_choice(path: Path) -> Theme:
 
 def save_choice(path: Path, theme: Theme) -> bool:
     try:
+        import os as _os
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(path.name + ".tmp")
+        tmp = path.with_name(f"{path.name}.{_os.getpid()}.tmp")
         tmp.write_text(json.dumps({"theme": theme.key}), encoding="utf-8")
         tmp.replace(path)
         return True

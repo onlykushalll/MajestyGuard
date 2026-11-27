@@ -10,6 +10,10 @@ import math
 import os
 import ctypes
 import atexit
+import json
+import logging
+from pathlib import Path
+import threading
 import time
 
 from PyQt6.QtCore import QAbstractAnimation, QEasingCurve, QEvent, QPointF, QPropertyAnimation, QRect, QRectF, Qt, QTimer, pyqtProperty, pyqtSignal
@@ -161,6 +165,9 @@ _kb_callback_ref = None
 _mouse_callback_ref = None
 _hook_thread = None
 _hook_thread_stop = False
+_hook_lock = threading.RLock()
+_retired_hook_callbacks: list = []
+_held_allowlist_keys: set[int] = set()
 _overlay_locked = False
 _mouse_locked = False
 _hooks_ready = None
@@ -182,8 +189,14 @@ def _any_modifier_held() -> bool:
 def _keyboard_ll_callback(nCode, wParam, lParam):
     if nCode >= 0 and _overlay_locked:
         kb = ctypes.cast(lParam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
+        vk = int(kb.vkCode)
         if wParam in (WM_KEYDOWN, WM_SYSKEYDOWN):
             if kb.vkCode in (VK_TAB, VK_SPACE) and not _any_modifier_held():
+                if vk in _held_allowlist_keys:
+                    # Suppress OS auto-repeat while held so holding Tab cannot
+                    # bypass TabConfirmGate or spam verification requests.
+                    return 1
+                _held_allowlist_keys.add(vk)
                 # Consume here rather than forwarding via CallNextHookEx --
                 # forwarding would let the key reach whatever window
                 # currently has OS focus, which could be a background app
@@ -197,7 +210,11 @@ def _keyboard_ll_callback(nCode, wParam, lParam):
                         overlay.hook_space_pressed.emit()
                     else:
                         overlay.hook_tab_pressed.emit()
+            elif kb.vkCode in (VK_TAB, VK_SPACE):
+                _held_allowlist_keys.discard(vk)
             return 1
+        if wParam in (WM_KEYUP, WM_SYSKEYUP):
+            _held_allowlist_keys.discard(vk)
         # WM_KEYUP / WM_SYSKEYUP: always pass through. Releasing a key cannot
         # trigger any bypass action, and swallowing it leaves the OS thinking
         # the key is still held — only KEYDOWN needs to be gated.
@@ -285,40 +302,137 @@ _saved_togglekeys: "_TOGGLEKEYS | None" = None
 _saved_filterkeys: "_FILTERKEYS | None" = None
 
 
+def _accessibility_restore_path() -> Path:
+    base = os.environ.get("LOCALAPPDATA") or os.environ.get("ProgramData") or r"C:\ProgramData"
+    return Path(base) / "MajestyGuard" / "accessibility_restore.json"
+
+
+def _read_accessibility_backup() -> dict:
+    try:
+        raw = json.loads(_accessibility_restore_path().read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_accessibility_backup(data: dict) -> None:
+    path = _accessibility_restore_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(json.dumps(data), encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _remove_accessibility_backup() -> None:
+    try:
+        _accessibility_restore_path().unlink()
+    except OSError:
+        pass
+
+
+def _serialize_accessibility_state() -> dict:
+    payload: dict = {}
+    if _saved_stickykeys is not None:
+        payload["sticky"] = {
+            "cbSize": int(_saved_stickykeys.cbSize),
+            "dwFlags": int(_saved_stickykeys.dwFlags),
+        }
+    if _saved_togglekeys is not None:
+        payload["toggle"] = {
+            "cbSize": int(_saved_togglekeys.cbSize),
+            "dwFlags": int(_saved_togglekeys.dwFlags),
+        }
+    if _saved_filterkeys is not None:
+        payload["filter"] = {
+            "cbSize": int(_saved_filterkeys.cbSize),
+            "dwFlags": int(_saved_filterkeys.dwFlags),
+            "iWaitMSec": int(_saved_filterkeys.iWaitMSec),
+            "iDelayMSec": int(_saved_filterkeys.iDelayMSec),
+            "iRepeatMSec": int(_saved_filterkeys.iRepeatMSec),
+            "iBounceMSec": int(_saved_filterkeys.iBounceMSec),
+        }
+    return payload
+
+
+def _load_accessibility_backup_into_memory() -> None:
+    global _saved_stickykeys, _saved_togglekeys, _saved_filterkeys
+    backup = _read_accessibility_backup()
+    if not backup:
+        return
+    if _saved_stickykeys is None and isinstance(backup.get("sticky"), dict):
+        s = backup["sticky"]
+        _saved_stickykeys = _STICKYKEYS(
+            cbSize=int(s.get("cbSize", ctypes.sizeof(_STICKYKEYS))),
+            dwFlags=int(s["dwFlags"]),
+        )
+    if _saved_togglekeys is None and isinstance(backup.get("toggle"), dict):
+        t = backup["toggle"]
+        _saved_togglekeys = _TOGGLEKEYS(
+            cbSize=int(t.get("cbSize", ctypes.sizeof(_TOGGLEKEYS))),
+            dwFlags=int(t["dwFlags"]),
+        )
+    if _saved_filterkeys is None and isinstance(backup.get("filter"), dict):
+        f = backup["filter"]
+        _saved_filterkeys = _FILTERKEYS(
+            cbSize=int(f.get("cbSize", ctypes.sizeof(_FILTERKEYS))),
+            dwFlags=int(f["dwFlags"]),
+            iWaitMSec=int(f.get("iWaitMSec", 0)),
+            iDelayMSec=int(f.get("iDelayMSec", 0)),
+            iRepeatMSec=int(f.get("iRepeatMSec", 0)),
+            iBounceMSec=int(f.get("iBounceMSec", 0)),
+        )
+
+
 def _disable_accessibility_shortcuts() -> None:
     global _saved_stickykeys, _saved_togglekeys, _saved_filterkeys
     user32 = ctypes.windll.user32
+    log = logging.getLogger("MajestyGuard.UI")
     try:
-        # Save the user's ORIGINAL state only once per lock. A repeat call
-        # (lock re-engaged while hooks are still up) would otherwise read the
-        # already-disabled values and save those, so unlock could never
-        # restore the real settings.
+        # Recover any leftover originals from a prior crash before reading live state.
+        _load_accessibility_backup_into_memory()
+
         sk = _STICKYKEYS(cbSize=ctypes.sizeof(_STICKYKEYS))
-        user32.SystemParametersInfoW(SPI_GETSTICKYKEYS, ctypes.sizeof(sk), ctypes.byref(sk), 0)
-        if _saved_stickykeys is None:
+        sk_ok = bool(user32.SystemParametersInfoW(SPI_GETSTICKYKEYS, ctypes.sizeof(sk), ctypes.byref(sk), 0))
+        if sk_ok and _saved_stickykeys is None:
             _saved_stickykeys = _STICKYKEYS(cbSize=sk.cbSize, dwFlags=sk.dwFlags)
-        sk.dwFlags &= ~_HOTKEYACTIVE_BIT
-        user32.SystemParametersInfoW(SPI_SETSTICKYKEYS, ctypes.sizeof(sk), ctypes.byref(sk), _SPIF_SENDCHANGE)
+        elif not sk_ok:
+            log.warning("SPI_GETSTICKYKEYS failed; leaving StickyKeys unmodified.")
 
         tk = _TOGGLEKEYS(cbSize=ctypes.sizeof(_TOGGLEKEYS))
-        user32.SystemParametersInfoW(SPI_GETTOGGLEKEYS, ctypes.sizeof(tk), ctypes.byref(tk), 0)
-        if _saved_togglekeys is None:
+        tk_ok = bool(user32.SystemParametersInfoW(SPI_GETTOGGLEKEYS, ctypes.sizeof(tk), ctypes.byref(tk), 0))
+        if tk_ok and _saved_togglekeys is None:
             _saved_togglekeys = _TOGGLEKEYS(cbSize=tk.cbSize, dwFlags=tk.dwFlags)
-        tk.dwFlags &= ~_HOTKEYACTIVE_BIT
-        user32.SystemParametersInfoW(SPI_SETTOGGLEKEYS, ctypes.sizeof(tk), ctypes.byref(tk), _SPIF_SENDCHANGE)
+        elif not tk_ok:
+            log.warning("SPI_GETTOGGLEKEYS failed; leaving ToggleKeys unmodified.")
 
         fk = _FILTERKEYS(cbSize=ctypes.sizeof(_FILTERKEYS))
-        user32.SystemParametersInfoW(SPI_GETFILTERKEYS, ctypes.sizeof(fk), ctypes.byref(fk), 0)
-        if _saved_filterkeys is None:
+        fk_ok = bool(user32.SystemParametersInfoW(SPI_GETFILTERKEYS, ctypes.sizeof(fk), ctypes.byref(fk), 0))
+        if fk_ok and _saved_filterkeys is None:
             _saved_filterkeys = _FILTERKEYS(
                 cbSize=fk.cbSize, dwFlags=fk.dwFlags, iWaitMSec=fk.iWaitMSec,
                 iDelayMSec=fk.iDelayMSec, iRepeatMSec=fk.iRepeatMSec, iBounceMSec=fk.iBounceMSec,
             )
-        fk.dwFlags &= ~_HOTKEYACTIVE_BIT
-        user32.SystemParametersInfoW(SPI_SETFILTERKEYS, ctypes.sizeof(fk), ctypes.byref(fk), _SPIF_SENDCHANGE)
+        elif not fk_ok:
+            log.warning("SPI_GETFILTERKEYS failed; leaving FilterKeys unmodified.")
+
+        payload = _serialize_accessibility_state()
+        if payload:
+            _write_accessibility_backup(payload)
+
+        if sk_ok:
+            sk.dwFlags &= ~_HOTKEYACTIVE_BIT
+            user32.SystemParametersInfoW(SPI_SETSTICKYKEYS, ctypes.sizeof(sk), ctypes.byref(sk), _SPIF_SENDCHANGE)
+        if tk_ok:
+            tk.dwFlags &= ~_HOTKEYACTIVE_BIT
+            user32.SystemParametersInfoW(SPI_SETTOGGLEKEYS, ctypes.sizeof(tk), ctypes.byref(tk), _SPIF_SENDCHANGE)
+        if fk_ok:
+            fk.dwFlags &= ~_HOTKEYACTIVE_BIT
+            user32.SystemParametersInfoW(SPI_SETFILTERKEYS, ctypes.sizeof(fk), ctypes.byref(fk), _SPIF_SENDCHANGE)
     except Exception:
-        import logging
-        logging.getLogger("MajestyGuard.UI").warning(
+        log.warning(
             "Disabling accessibility-shortcut hotkeys (Sticky/Toggle/Filter "
             "Keys) failed - proceeding with the lock anyway since the "
             "primary lockdown (overlay, cursor clip, input hooks) does not "
@@ -330,119 +444,144 @@ def _disable_accessibility_shortcuts() -> None:
 def _restore_accessibility_shortcuts() -> None:
     global _saved_stickykeys, _saved_togglekeys, _saved_filterkeys
     user32 = ctypes.windll.user32
+    log = logging.getLogger("MajestyGuard.UI")
+    all_ok = True
     try:
+        _load_accessibility_backup_into_memory()
         if _saved_stickykeys is not None:
-            user32.SystemParametersInfoW(SPI_SETSTICKYKEYS, ctypes.sizeof(_saved_stickykeys), ctypes.byref(_saved_stickykeys), _SPIF_SENDCHANGE)
+            if not user32.SystemParametersInfoW(SPI_SETSTICKYKEYS, ctypes.sizeof(_saved_stickykeys), ctypes.byref(_saved_stickykeys), _SPIF_SENDCHANGE):
+                all_ok = False
         if _saved_togglekeys is not None:
-            user32.SystemParametersInfoW(SPI_SETTOGGLEKEYS, ctypes.sizeof(_saved_togglekeys), ctypes.byref(_saved_togglekeys), _SPIF_SENDCHANGE)
+            if not user32.SystemParametersInfoW(SPI_SETTOGGLEKEYS, ctypes.sizeof(_saved_togglekeys), ctypes.byref(_saved_togglekeys), _SPIF_SENDCHANGE):
+                all_ok = False
         if _saved_filterkeys is not None:
-            user32.SystemParametersInfoW(SPI_SETFILTERKEYS, ctypes.sizeof(_saved_filterkeys), ctypes.byref(_saved_filterkeys), _SPIF_SENDCHANGE)
+            if not user32.SystemParametersInfoW(SPI_SETFILTERKEYS, ctypes.sizeof(_saved_filterkeys), ctypes.byref(_saved_filterkeys), _SPIF_SENDCHANGE):
+                all_ok = False
+        if not all_ok:
+            log.warning("Restoring one or more accessibility-shortcut flags returned FALSE.")
     except Exception:
-        import logging
-        logging.getLogger("MajestyGuard.UI").warning(
+        all_ok = False
+        log.warning(
             "Restoring accessibility-shortcut hotkeys after unlock failed - "
             "Sticky/Toggle/Filter Keys shortcuts may remain suppressed "
             "until next login or a manual toggle in Windows Settings.",
             exc_info=True,
         )
     finally:
-        _saved_stickykeys = _saved_togglekeys = _saved_filterkeys = None
+        if all_ok:
+            _saved_stickykeys = _saved_togglekeys = _saved_filterkeys = None
+            _remove_accessibility_backup()
+
+
+def recover_accessibility_after_crash() -> None:
+    """UI start-up: restore accessibility hotkey flags if a previous lock crashed."""
+    if _read_accessibility_backup():
+        _restore_accessibility_shortcuts()
 
 
 def _hook_thread_func():
     global _kb_hook_id, _kb_callback_ref, _mouse_hook_id, _mouse_callback_ref, _hook_thread_stop
     import time as _time
-    import logging
     log = logging.getLogger("MajestyGuard.UI")
-    _kb_callback_ref = HOOKPROC(_keyboard_ll_callback)
-    _kb_hook_id = ctypes.windll.user32.SetWindowsHookExW(
-        WH_KEYBOARD_LL, _kb_callback_ref, None, 0
-    )
-
-    if not _kb_hook_id:
-        _kb_err = ctypes.windll.kernel32.GetLastError()
-        log.error(
-            "Keyboard hook install FAILED - SetWindowsHookExW(WH_KEYBOARD_LL) "
-            "returned NULL (GetLastError=%d). Keyboard input will NOT be "
-            "blocked while locked.", _kb_err,
+    with _hook_lock:
+        if _hook_thread_stop:
+            if _hooks_ready is not None:
+                _hooks_ready.set()
+            return
+        _kb_callback_ref = HOOKPROC(_keyboard_ll_callback)
+        _kb_hook_id = ctypes.windll.user32.SetWindowsHookExW(
+            WH_KEYBOARD_LL, _kb_callback_ref, None, 0
         )
 
-    _mouse_callback_ref = HOOKPROC(_mouse_ll_callback)
-    _mouse_hook_id = ctypes.windll.user32.SetWindowsHookExW(
-        WH_MOUSE_LL, _mouse_callback_ref, None, 0
-    )
-    if not _mouse_hook_id:
-        _mouse_err = ctypes.windll.kernel32.GetLastError()
-        log.error(
-            "Mouse hook install FAILED - SetWindowsHookExW(WH_MOUSE_LL) "
-            "returned NULL (GetLastError=%d). Mouse-click blocking will NOT "
-            "be active (cursor-position clamp via ClipCursor is separate "
-            "and unaffected).", _mouse_err,
+        if not _kb_hook_id:
+            _kb_err = ctypes.windll.kernel32.GetLastError()
+            log.error(
+                "Keyboard hook install FAILED - SetWindowsHookExW(WH_KEYBOARD_LL) "
+                "returned NULL (GetLastError=%d). Keyboard input will NOT be "
+                "blocked while locked.", _kb_err,
+            )
+
+        _mouse_callback_ref = HOOKPROC(_mouse_ll_callback)
+        _mouse_hook_id = ctypes.windll.user32.SetWindowsHookExW(
+            WH_MOUSE_LL, _mouse_callback_ref, None, 0
         )
+        if not _mouse_hook_id:
+            _mouse_err = ctypes.windll.kernel32.GetLastError()
+            log.error(
+                "Mouse hook install FAILED - SetWindowsHookExW(WH_MOUSE_LL) "
+                "returned NULL (GetLastError=%d). Mouse-click blocking will NOT "
+                "be active (cursor-position clamp via ClipCursor is separate "
+                "and unaffected).", _mouse_err,
+            )
 
     if _hooks_ready is not None:
         _hooks_ready.set()
 
     msg = ctypes.wintypes.MSG()
-    follower = None
-    try:
-        from vdesktop_guard import DesktopFollower
-        follower = DesktopFollower.create()
-    except Exception:
-        follower = None
-    _last_desktop_check = 0.0
     _last_taskmgr_check = 0.0
     _last_hook_refresh = _time.monotonic()
-    while not _hook_thread_stop:
-        if ctypes.windll.user32.PeekMessageW(
-            ctypes.byref(msg), None, 0, 0, 1
-        ):
-            ctypes.windll.user32.TranslateMessage(ctypes.byref(msg))
-            ctypes.windll.user32.DispatchMessageW(ctypes.byref(msg))
-        else:
-            _time.sleep(0.01)
-        # Throttled, off-main-thread Task Manager close. Was previously a
-        # synchronous FindWindowW/PostMessageW call inside the 60fps UI tick —
-        # moved here so a slow window enumeration can never stall the overlay
-        # animation.
-        now = _time.monotonic()
-        if _overlay_locked and (now - _last_taskmgr_check) >= 0.4:
-            _last_taskmgr_check = now
-            try:
-                hwnd_taskmgr = ctypes.windll.user32.FindWindowW("TaskManagerWindow", None)
-                if hwnd_taskmgr:
-                    ctypes.windll.user32.PostMessageW(hwnd_taskmgr, WM_CLOSE, 0, 0)
-            except Exception:
-                pass
+    try:
+        while not _hook_thread_stop:
+            if ctypes.windll.user32.PeekMessageW(
+                ctypes.byref(msg), None, 0, 0, 1
+            ):
+                ctypes.windll.user32.TranslateMessage(ctypes.byref(msg))
+                ctypes.windll.user32.DispatchMessageW(ctypes.byref(msg))
+            else:
+                _time.sleep(0.01)
+            now = _time.monotonic()
+            if _overlay_locked and (now - _last_taskmgr_check) >= 0.4:
+                _last_taskmgr_check = now
+                try:
+                    hwnd_taskmgr = ctypes.windll.user32.FindWindowW("TaskManagerWindow", None)
+                    if hwnd_taskmgr:
+                        ctypes.windll.user32.PostMessageW(hwnd_taskmgr, WM_CLOSE, 0, 0)
+                except Exception:
+                    pass
 
-        if follower is not None and _overlay_locked and _overlay_hwnd and (now - _last_desktop_check) >= 0.2:
-            _last_desktop_check = now
-            try:
-                follower.follow(_overlay_hwnd)
-            except Exception:
-                pass
-
-        if _overlay_locked and (now - _last_hook_refresh) >= 5.0:
-            _last_hook_refresh = now
-            try:
-                new_kb = ctypes.windll.user32.SetWindowsHookExW(
-                    WH_KEYBOARD_LL, _kb_callback_ref, None, 0
-                )
-                if new_kb:
-                    old_kb = _kb_hook_id
-                    _kb_hook_id = new_kb
-                    if old_kb:
-                        ctypes.windll.user32.UnhookWindowsHookEx(old_kb)
-                new_mouse = ctypes.windll.user32.SetWindowsHookExW(
-                    WH_MOUSE_LL, _mouse_callback_ref, None, 0
-                )
-                if new_mouse:
-                    old_mouse = _mouse_hook_id
-                    _mouse_hook_id = new_mouse
-                    if old_mouse:
-                        ctypes.windll.user32.UnhookWindowsHookEx(old_mouse)
-            except Exception:
-                pass
+            if _overlay_locked and not _hook_thread_stop and (now - _last_hook_refresh) >= 5.0:
+                _last_hook_refresh = now
+                with _hook_lock:
+                    if _hook_thread_stop or not _overlay_locked:
+                        continue
+                    try:
+                        kb_cb = _kb_callback_ref
+                        if kb_cb is not None:
+                            new_kb = ctypes.windll.user32.SetWindowsHookExW(
+                                WH_KEYBOARD_LL, kb_cb, None, 0
+                            )
+                            if new_kb:
+                                old_kb = _kb_hook_id
+                                _kb_hook_id = new_kb
+                                if old_kb:
+                                    ctypes.windll.user32.UnhookWindowsHookEx(old_kb)
+                        mouse_cb = _mouse_callback_ref
+                        if mouse_cb is not None:
+                            new_mouse = ctypes.windll.user32.SetWindowsHookExW(
+                                WH_MOUSE_LL, mouse_cb, None, 0
+                            )
+                            if new_mouse:
+                                old_mouse = _mouse_hook_id
+                                _mouse_hook_id = new_mouse
+                                if old_mouse:
+                                    ctypes.windll.user32.UnhookWindowsHookEx(old_mouse)
+                    except Exception:
+                        pass
+    finally:
+        with _hook_lock:
+            if _hook_thread_stop:
+                if _kb_hook_id:
+                    try:
+                        ctypes.windll.user32.UnhookWindowsHookEx(_kb_hook_id)
+                    except Exception:
+                        pass
+                    _kb_hook_id = None
+                if _mouse_hook_id:
+                    try:
+                        ctypes.windll.user32.UnhookWindowsHookEx(_mouse_hook_id)
+                    except Exception:
+                        pass
+                    _mouse_hook_id = None
 
 
 _gesture_guard = None
@@ -495,27 +634,17 @@ def _install_hooks(overlay=None) -> None:
     _overlay_locked = True
     _mouse_locked = True
     _active_overlay = overlay
+    _held_allowlist_keys.clear()
     _engage_cursor_lock()
     _disable_accessibility_shortcuts()
     _engage_gestures(overlay)
-    if _kb_hook_id is not None:
-        return
-    _hook_thread_stop = False
-    import threading
-    import logging
-    _hooks_ready = threading.Event()
-    _hook_thread = threading.Thread(target=_hook_thread_func, name="mg-input-hook", daemon=True)
-    _hook_thread.start()
-    # Block briefly until the hook thread has actually attempted
-    # installation and reported success/failure. Previously this function
-    # returned the instant the thread was merely *scheduled* to run, not
-    # once hooks were actually active -- leaving a real, OS-scheduling-
-    # dependent race window where ClipCursor (synchronous, above) had
-    # already engaged but the keyboard/mouse hooks had not, so keystrokes
-    # or clicks could pass through unblocked for however long the OS took
-    # to actually run the new thread. 1s is far more than SetWindowsHookExW
-    # itself ever needs; hitting this timeout means something is wrong and
-    # should be visible, not silent.
+    with _hook_lock:
+        if _kb_hook_id is not None and _hook_thread is not None and _hook_thread.is_alive():
+            return
+        _hook_thread_stop = False
+        _hooks_ready = threading.Event()
+        _hook_thread = threading.Thread(target=_hook_thread_func, name="mg-input-hook", daemon=True)
+        _hook_thread.start()
     if not _hooks_ready.wait(timeout=1.0):
         logging.getLogger("MajestyGuard.UI").error(
             "Input hook thread did not confirm installation within 1s - "
@@ -530,37 +659,52 @@ def _uninstall_hooks() -> None:
     _overlay_locked = False
     _mouse_locked = False
     _active_overlay = None
+    _held_allowlist_keys.clear()
     _release_cursor_lock()
     _restore_accessibility_shortcuts()
     _restore_gestures()
     _hook_thread_stop = True
 
-    # Unhook Windows hook handles first while Python callback references remain strongly held
-    if _kb_hook_id is not None:
-        try:
-            ctypes.windll.user32.UnhookWindowsHookEx(_kb_hook_id)
-        except Exception:
-            pass
+    with _hook_lock:
+        kb_id = _kb_hook_id
         _kb_hook_id = None
-    if _mouse_hook_id is not None:
+        mouse_id = _mouse_hook_id
+        _mouse_hook_id = None
+        t = _hook_thread
+
+    # Unhook Windows hook handles first while Python callback references remain strongly held
+    if kb_id is not None:
         try:
-            ctypes.windll.user32.UnhookWindowsHookEx(_mouse_hook_id)
+            ctypes.windll.user32.UnhookWindowsHookEx(kb_id)
         except Exception:
             pass
-        _mouse_hook_id = None
+    if mouse_id is not None:
+        try:
+            ctypes.windll.user32.UnhookWindowsHookEx(mouse_id)
+        except Exception:
+            pass
 
     # Join hook message pump thread to guarantee no incoming events are processed
-    t = _hook_thread
     if t is not None and t.is_alive():
         try:
             t.join(timeout=1.0)
         except Exception:
             pass
-    _hook_thread = None
 
-    # Safely release GC references to callback wrappers only after thread is dead
-    _kb_callback_ref = None
-    _mouse_callback_ref = None
+    with _hook_lock:
+        _retired_hook_callbacks[:] = [
+            entry for entry in _retired_hook_callbacks if entry[0] is not None and entry[0].is_alive()
+        ]
+        if t is not None and t.is_alive():
+            logging.getLogger("MajestyGuard.UI").warning(
+                "Hook thread did not exit within 1s; keeping callback references alive to prevent UAF."
+            )
+            _retired_hook_callbacks.append((t, _kb_callback_ref, _mouse_callback_ref))
+        else:
+            _hook_thread = None
+            # Safely release GC references to callback wrappers only after thread is dead
+            _kb_callback_ref = None
+            _mouse_callback_ref = None
 
 
 
@@ -632,6 +776,11 @@ class SoftLockOverlay(QWidget):
         self._key_flash: dict = {}
         self._state_changed_at = time.monotonic()
         self._layout_cache = None
+        self._desktop_follower = None
+        self._desktop_follower_init_attempted = False
+        self._last_desktop_check = 0.0
+        self._last_reduced_paint_sec = -1
+        self._connected_screens: set[int] = set()
 
         self._setup_window()
         self._setup_motion()
@@ -641,13 +790,28 @@ class SoftLockOverlay(QWidget):
         if app is not None:
             app.screenAdded.connect(self._on_screen_changed)
             app.screenRemoved.connect(self._on_screen_changed)
-            primary = QGuiApplication.primaryScreen()
-            if primary is not None:
-                primary.geometryChanged.connect(self._on_screen_changed)
-                primary.virtualGeometryChanged.connect(self._on_screen_changed)
+            app.primaryScreenChanged.connect(self._on_screen_changed)
+            self._connect_screen_signals(QGuiApplication.primaryScreen())
 
-    def _on_screen_changed(self, *_args) -> None:
+    def _connect_screen_signals(self, screen) -> None:
+        if screen is None or id(screen) in self._connected_screens:
+            return
+        self._connected_screens.add(id(screen))
+        if hasattr(screen, "geometryChanged"):
+            screen.geometryChanged.connect(self._on_screen_changed)
+        if hasattr(screen, "virtualGeometryChanged"):
+            screen.virtualGeometryChanged.connect(self._on_screen_changed)
+
+    def _on_screen_changed(self, *args) -> None:
+        if args:
+            self._connect_screen_signals(args[0])
+        self._connect_screen_signals(QGuiApplication.primaryScreen())
         self._fit_virtual_screen()
+        self._layout_cache = None
+        self._lens_cache.clear()
+        if self.isVisible() and self._state.name in _LOCK_NAMES:
+            self._capture_background()
+            self.update()
 
     def _setup_window(self) -> None:
         self.setWindowFlags(
@@ -663,7 +827,7 @@ class SoftLockOverlay(QWidget):
 
     def _setup_motion(self) -> None:
         self._timer = QTimer(self)
-        self._timer.setInterval(33)
+        self._timer.setInterval(250 if self._reduce_motion else 33)
         self._timer.timeout.connect(self._tick)
 
         self._fade = QPropertyAnimation(self, b"overlayOpacity", self)
@@ -723,10 +887,53 @@ class SoftLockOverlay(QWidget):
         """Apply WDA_MONITOR while locked so external screen-capture / screen-share
         tools cannot record the desktop or lock overlay."""
         try:
+            user32 = ctypes.windll.user32
+            affinity_fn = user32.SetWindowDisplayAffinity
+            try:
+                affinity_fn.argtypes = [wintypes.HWND, wintypes.DWORD]
+                affinity_fn.restype = wintypes.BOOL
+            except AttributeError:
+                pass
+            hwnd = int(self.winId())
             affinity = WDA_MONITOR if enabled else WDA_NONE
-            ctypes.windll.user32.SetWindowDisplayAffinity(int(self.winId()), affinity)
+            ok = affinity_fn(hwnd, affinity)
+            if not ok:
+                app = QGuiApplication.instance()
+                if app is None or app.platformName() != "offscreen":
+                    logging.getLogger("MajestyGuard.UI").debug(
+                        "SetWindowDisplayAffinity(%s) returned FALSE", enabled
+                    )
         except Exception:
             pass
+
+    def _show_locked_surface(self) -> None:
+        screen = QGuiApplication.primaryScreen()
+        if screen is not None and screen.virtualGeometry() != screen.geometry():
+            self._fit_virtual_screen()
+            self.show()
+            self._fit_virtual_screen()
+        else:
+            self.showFullScreen()
+            self._fit_virtual_screen()
+
+    def _follow_current_virtual_desktop(self) -> None:
+        if self._desktop_follower is None:
+            app = QGuiApplication.instance()
+            if app is not None and app.platformName() == "offscreen":
+                return
+            if self._desktop_follower_init_attempted:
+                return
+            self._desktop_follower_init_attempted = True
+            try:
+                from vdesktop_guard import DesktopFollower
+                self._desktop_follower = DesktopFollower.create()
+            except Exception:
+                self._desktop_follower = None
+        if self._desktop_follower is not None:
+            try:
+                self._desktop_follower.follow(int(self.winId()))
+            except Exception:
+                pass
 
     def apply_state(self, state: IslandState) -> None:
         if state.name != self._state.name:
@@ -742,6 +949,7 @@ class SoftLockOverlay(QWidget):
             # input hooks, re-locking the desktop after a successful unlock.
             if state.name in _LOCK_NAMES:
                 self._resume_lock_state(new_lock=False)
+                self._set_capture_protection(True)
                 self._force_topmost()
                 self.raise_()
             return
@@ -760,7 +968,8 @@ class SoftLockOverlay(QWidget):
                 # fill on the very first lock) appears immediately, and the fresh
                 # screenshot capture is deferred one event-loop tick so it runs
                 # after the window has already painted and become visible.
-                self.showFullScreen()
+                self._show_locked_surface()
+                self._set_capture_protection(True)
                 self._force_topmost()
                 self.raise_()
                 self.activateWindow()
@@ -772,6 +981,7 @@ class SoftLockOverlay(QWidget):
                 self._lock_shown_at = time.monotonic()
                 self._state_changed_at = self._lock_shown_at
             else:
+                self._set_capture_protection(True)
                 self._force_topmost()
                 self.raise_()
                 self.activateWindow()
@@ -783,6 +993,7 @@ class SoftLockOverlay(QWidget):
             if self.isVisible():
                 self.dissolve()
             else:
+                self._set_capture_protection(False)
                 _uninstall_hooks()
                 _set_taskbar_visible(True)
 
@@ -799,6 +1010,8 @@ class SoftLockOverlay(QWidget):
         self._timer.start()
         _install_hooks(self)
         _set_taskbar_visible(False)
+        if self.isVisible():
+            self._set_capture_protection(True)
         if new_lock:
             _stop_background_media()
 
@@ -1025,11 +1238,22 @@ class SoftLockOverlay(QWidget):
         if _overlay_locked and due_win32:
             self._last_win32_reassert_at = now
             _set_taskbar_visible(False)
+            self._set_capture_protection(True)
             self._force_topmost()
             self.raise_()
             self.activateWindow()
 
+        if _overlay_locked and self.isVisible() and (now - getattr(self, "_last_desktop_check", 0.0)) >= 0.2:
+            self._last_desktop_check = now
+            self._follow_current_virtual_desktop()
+
         if self.isVisible():
+            if self._reduce_motion:
+                sec = int(time.time())
+                if self._opacity_value < 1.0 or sec != getattr(self, "_last_reduced_paint_sec", -1):
+                    self._last_reduced_paint_sec = sec
+                    self.update()
+                return
             # Only the animated HUD regions change between frames (clock, aura,
             # scan sweep, corner pills); repainting the whole virtual desktop
             # at 30 fps was pure waste. A full repaint every second is a safety
@@ -1083,6 +1307,7 @@ class SoftLockOverlay(QWidget):
             self.update()
             return
         # The Windows lock is engaging: only now tell the daemon and let go of the screen.
+        self._set_capture_protection(False)
         if self._on_windows_lock_used:
             self._on_windows_lock_used()
         self.hide()
@@ -1405,19 +1630,29 @@ class SoftLockOverlay(QWidget):
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
         if self._allow_close:
+            self._set_capture_protection(False)
+            if self._desktop_follower is not None:
+                try:
+                    close_follower = getattr(self._desktop_follower, "close", None)
+                    if callable(close_follower):
+                        close_follower()
+                finally:
+                    self._desktop_follower = None
             _uninstall_hooks()
             _set_taskbar_visible(True)
             event.accept()
         else:
             event.ignore()
-            self.showFullScreen()
+            self._show_locked_surface()
+            self._set_capture_protection(True)
             self._force_topmost()
             self.raise_()
 
     def changeEvent(self, event) -> None:  # type: ignore[override]
         if (self.isVisible() and self._state.name in _LOCK_NAMES
                 and event.type() == QEvent.Type.WindowStateChange and self.isMinimized()):
-            self.showFullScreen()
+            self._show_locked_surface()
+            self._set_capture_protection(True)
             self._force_topmost()
             self.raise_()
             self.activateWindow()

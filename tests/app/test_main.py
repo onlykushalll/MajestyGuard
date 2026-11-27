@@ -123,3 +123,19 @@ def test_default_daemon_executable_uses_packaged_sibling_layout(tmp_path):
     daemon.write_bytes(b"daemon")
 
     assert default_daemon_executable(tmp_path) == daemon
+
+
+def test_default_paths_handle_empty_localappdata(monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", "")
+    _root, settings_path = default_paths(Path("C:/installed/MajestyGuard"))
+    assert settings_path == Path.home() / "AppData" / "Local" / "MajestyGuard" / "settings.json"
+
+
+def test_main_exits_cleanly_when_single_instance_mutex_already_exists(monkeypatch):
+    from app import main as app_main
+
+    focused = []
+    monkeypatch.setattr(app_main, "_acquire_control_center_mutex", lambda: (None, 183))
+    monkeypatch.setattr(app_main, "_focus_existing_window", lambda: focused.append(True))
+    assert main([]) == 0
+    assert focused == [True]

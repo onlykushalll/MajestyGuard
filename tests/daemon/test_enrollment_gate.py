@@ -196,3 +196,19 @@ def test_leftovers_detects_backups_meta_and_legacy_store(tmp_path):
     assert not gate.leftovers_exist(g)
     (tmp_path / "embeddings_v2_meta.json").write_text("{}")
     assert gate.leftovers_exist(g)
+
+
+def test_restore_rejects_wrong_embedding_dimension_backups(tmp_path):
+    gallery, names = _make_backups(tmp_path, 2)
+    _save(gallery, _person(99), garbage=True)
+    # Newest backup has valid normalized shape (4, 32) but wrong width != 512
+    _save(names[1], np.ones((4, 32), dtype=np.float32))
+    used = gate.restore_latest_valid_backup(gallery, unprotect=ident)
+    assert used == names[0]
+    status, restored = gate.read_gallery(gallery, ident)
+    assert status == "ok" and restored.shape[1] == 512
+
+    # If live gallery is wrong width (e.g. (3, 32)) and no 512-dim backup exists, restore returns None
+    _save(gallery, np.ones((3, 32), dtype=np.float32))
+    _save(names[0], np.ones((4, 32), dtype=np.float32))
+    assert gate.restore_latest_valid_backup(gallery, unprotect=ident) is None

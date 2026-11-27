@@ -199,12 +199,109 @@ def test_verify_model_tofu_validates_against_shipped_reference_hashes(tmp_path, 
     assert _verify_model_tofu(str(fake_model)) is False
     assert not manifest_file.exists()
 
+    # Unlisted models must NOT silently TOFU-pin without explicit opt-in
     unlisted_model = tmp_path / "custom_unlisted_model.onnx"
     unlisted_model.write_bytes(b"safe-custom-content")
+    assert _verify_model_tofu(str(unlisted_model)) is False
+    assert not manifest_file.exists()
+
+    # Explicit opt-in permits TOFU-pinning an unlisted model
+    monkeypatch.setenv("MG_ALLOW_UNLISTED_MODELS", "1")
     assert _verify_model_tofu(str(unlisted_model)) is True
     assert manifest_file.exists()
     saved_manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
     assert any("custom_unlisted_model.onnx" in k for k in saved_manifest)
+
+
+def test_verify_model_tofu_fails_closed_when_reference_manifest_missing_or_corrupt(tmp_path, monkeypatch):
+    from face_engine import _verify_model_tofu, _TOFU_VERIFIED
+
+    _TOFU_VERIFIED.clear()
+    manifest_file = tmp_path / "model_hashes.json"
+    monkeypatch.setattr(face_engine, "_model_hashes_manifest_path", lambda: str(manifest_file))
+
+    model = tmp_path / "antispoof_minifasv2.onnx"
+    model.write_bytes(b"anything")
+
+    missing_ref = tmp_path / "missing_reference.json"
+    monkeypatch.setattr(face_engine, "_reference_manifest_path", lambda: str(missing_ref))
+    assert _verify_model_tofu(str(model)) is False
+    assert not manifest_file.exists()
+
+    corrupt_ref = tmp_path / "corrupt_reference.json"
+    corrupt_ref.write_text("{not valid json", encoding="utf-8")
+    monkeypatch.setattr(face_engine, "_reference_manifest_path", lambda: str(corrupt_ref))
+    assert _verify_model_tofu(str(model)) is False
+    assert not manifest_file.exists()
+
+
+def test_face_engine_verifies_aux_models_before_constructing_liveness_detector(tmp_path, monkeypatch):
+    from face_engine import _TOFU_VERIFIED
+
+    _TOFU_VERIFIED.clear()
+    monkeypatch.setattr(face_engine, "_model_hashes_manifest_path", lambda: str(tmp_path / "model_hashes.json"))
+    aux_dir = tmp_path / "aux"
+    aux_dir.mkdir()
+    tampered = aux_dir / "antispoof_minifasv2.onnx"
+    tampered.write_bytes(b"tampered-weights")
+
+    liveness_calls = []
+
+    class RecordingLiveness:
+        def __init__(self, model_dir="", defer_heavy_models=False):
+            liveness_calls.append(model_dir)
+
+    monkeypatch.setattr(face_engine, "LivenessDetector", RecordingLiveness)
+    eng = FaceEngine(model_dir=str(tmp_path / "primary"), liveness_model_dir=str(aux_dir), open_camera=False)
+
+    assert eng._aux_models_verified is False
+    assert liveness_calls == [""]
+    assert eng.initialize() is False
+
+
+def test_face_engine_initialize_refuses_missing_primary_model_dir(tmp_path, monkeypatch):
+    from face_engine import _TOFU_VERIFIED
+
+    _TOFU_VERIFIED.clear()
+    monkeypatch.setattr(face_engine, "_model_hashes_manifest_path", lambda: str(tmp_path / "model_hashes.json"))
+    monkeypatch.setattr(face_engine, "INSIGHTFACE_AVAILABLE", True)
+    eng = FaceEngine(model_dir=str(tmp_path / "empty_models"), open_camera=False)
+    assert eng.initialize() is False
+
+
+def test_face_engine_shutdown_and_process_frame_zero_buffers_on_obstruction_and_error(monkeypatch):
+    engine = FaceEngine.__new__(FaceEngine)
+    engine._cap = None
+    engine._liveness = SimpleNamespace(close=lambda: None, replay_flagged_this_session=lambda: False)
+    engine._owner_kalman = None
+    engine._enrolled_embeddings = [np.ones(512, dtype=np.float32)]
+    engine._enrolled_matrix = np.ones((1, 512), dtype=np.float32)
+    engine._is_virtual_camera = lambda: False
+    engine._reset_recognition_smoother = lambda: None
+    engine._clahe = None
+
+    # Obstructed frame must be zeroed in-place on early return
+    dark = np.full((32, 32, 3), 2, dtype=np.uint8)
+    res = engine.process_frame(dark)
+    assert res.camera_obstructed is True
+    assert not np.any(dark)
+
+    # Exception inside pipeline must still zero input frame in finally
+    engine._app = SimpleNamespace(get=lambda _f: (_ for _ in ()).throw(RuntimeError("detector boom")))
+    engine._enhance_frame = lambda f: f
+    bright = np.full((32, 32, 3), 120, dtype=np.uint8)
+    with pytest.raises(RuntimeError, match="detector boom"):
+        engine.process_frame(bright)
+    assert not np.any(bright)
+
+    # Shutdown zeroes enrolled matrix and vectors
+    matrix_ref = engine._enrolled_matrix
+    vec_ref = engine._enrolled_embeddings[0]
+    engine.shutdown()
+    assert not np.any(matrix_ref)
+    assert not np.any(vec_ref)
+    assert engine._enrolled_matrix is None
+    assert engine._enrolled_embeddings == []
 
 
 def test_face_engine_single_face_quality_and_embedding_caching():

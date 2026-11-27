@@ -39,15 +39,19 @@ def resolve_resource_dir(subdir: str) -> Path:
     return repo_root / subdir
 
 
-def load_embeddings_array(path: Path) -> np.ndarray:
-    """Load an embeddings .npy file, transparently decrypting DPAPI if encrypted."""
+def load_embeddings_array(path: Path, *, allow_plaintext: bool = False) -> np.ndarray:
+    """Load an embeddings .npy file, failing closed on plaintext unless opted in."""
     raw = Path(path).read_bytes()
     try:
         import win32crypt  # type: ignore
 
-        decrypted = win32crypt.CryptUnprotectData(raw, None, None, None, 0)[1]
+        decrypted = win32crypt.CryptUnprotectData(raw, None, None, None, 0x1)[1]
         return np.load(io.BytesIO(decrypted), allow_pickle=False)
-    except Exception:
+    except Exception as exc:
+        if not allow_plaintext:
+            raise ValueError(
+                f"Refusing to load unencrypted or unreadable biometric gallery {path}: {exc}"
+            ) from exc
         return np.load(io.BytesIO(raw), allow_pickle=False)
 
 

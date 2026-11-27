@@ -62,7 +62,8 @@ class AuditLog:
                 }
                 digest = _digest(self._prev, body)
                 line = json.dumps({**body, "prev": self._prev, "hash": digest},
-                                  sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+                                  sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+                                  allow_nan=False)
                 self.path.parent.mkdir(parents=True, exist_ok=True)
                 self._rotate_if_needed()
                 with open(self.path, "a", encoding="utf-8", newline="\n") as handle:
@@ -77,14 +78,25 @@ class AuditLog:
         try:
             with open(self.path, "rb") as handle:
                 handle.seek(0, os.SEEK_END)
-                handle.seek(max(0, handle.tell() - 4096))
-                lines = [ln for ln in handle.read().decode("utf-8", "replace").splitlines() if ln.strip()]
-            for raw in reversed(lines):
-                try:
-                    rec = json.loads(raw)
-                    return str(rec["hash"]), int(rec["seq"])
-                except Exception:
-                    continue
+                file_size = handle.tell()
+                # Try growing chunks so a >4KB record does not truncate the tail.
+                for chunk_size in (4096, 16384, 65536, file_size):
+                    if chunk_size <= 0:
+                        break
+                    offset = max(0, file_size - chunk_size)
+                    handle.seek(offset)
+                    data = handle.read().decode("utf-8", "replace")
+                    lines = [ln for ln in data.splitlines() if ln.strip()]
+                    if offset > 0:
+                        lines = lines[1:]
+                    for raw in reversed(lines):
+                        try:
+                            rec = json.loads(raw)
+                            return str(rec["hash"]), int(rec["seq"])
+                        except Exception:
+                            continue
+                    if offset == 0:
+                        break
         except OSError:
             pass
         return GENESIS, 0
@@ -93,8 +105,12 @@ class AuditLog:
         try:
             if self.path.exists() and self.path.stat().st_size >= self.max_bytes:
                 backup = self.path.with_suffix(self.path.suffix + ".1")
-                if backup.exists():
-                    backup.unlink()
+                try:
+                    if backup.exists():
+                        backup.unlink()
+                except PermissionError:
+                    # Control Center may hold the rotated file open; retry next write.
+                    return
                 os.replace(self.path, backup)
                 # The new file's first record links to the rotated file's last
                 # hash (self._prev), so the chain continues across the rotation.
@@ -109,6 +125,7 @@ def verify_chain(path: Path, *, expected_first_prev: str | None = None) -> tuple
     rotated file, whose first record legitimately links to a file that moved.
     """
     prev: str | None = None
+    last_seq: int | None = None
     count = 0
     try:
         with open(path, "r", encoding="utf-8") as handle:
@@ -131,10 +148,19 @@ def verify_chain(path: Path, *, expected_first_prev: str | None = None) -> tuple
                     return False, count, f"line {number}: link to the previous record is broken"
                 if computed != claimed_hash:
                     return False, count, f"line {number}: record was altered"
+                if "seq" in rec:
+                    seq = rec.get("seq")
+                    if type(seq) is not int or seq < 1:
+                        return False, count, f"line {number}: invalid seq ({seq!r})"
+                    if last_seq is not None and seq != last_seq + 1:
+                        return False, count, f"line {number}: seq gap ({last_seq} -> {seq})"
+                    last_seq = seq
                 prev = claimed_hash
                 count += 1
     except (OSError, UnicodeError) as exc:
         return False, count, f"cannot read log: {exc}"
+    if count == 0 and expected_first_prev is not None:
+        return False, 0, "log contains no records"
     return True, count, "chain intact"
 
 

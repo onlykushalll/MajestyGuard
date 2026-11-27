@@ -261,6 +261,7 @@ def finish(
 def _build_analyzer(config: CoverageConfig):
     import cv2  # noqa: F401
     from diagnostic_common import enhance_frame, resolve_resource_dir
+    from face_engine import _verify_model_pack_tofu
     from face_quality import measure_face_quality
     from import_speedups import skip_unused_insightface_modules
     skip_unused_insightface_modules()
@@ -269,12 +270,16 @@ def _build_analyzer(config: CoverageConfig):
 
     models = resolve_resource_dir("models_insightface")
     live_dir = resolve_resource_dir("models")
+    if not _verify_model_pack_tofu(str(models), require_models=True):
+        raise RuntimeError(f"Model pack integrity check failed for {models}")
+    if not _verify_model_pack_tofu(str(live_dir), require_models=True):
+        raise RuntimeError(f"Auxiliary model pack integrity check failed for {live_dir}")
     log.info("Loading face model")
     app = FaceAnalysis(name="buffalo_l", root=str(models), providers=["CPUExecutionProvider"],
                        allowed_modules=["detection", "recognition"])
     app.prepare(ctx_id=0, det_size=(320, 320))
     log.info("Loading liveness model")
-    liveness = LivenessDetector(model_dir=str(live_dir))
+    liveness = LivenessDetector(model_dir=str(live_dir), defer_heavy_models=True)
     liveness.reset_session()
     analyzer = Analyzer(
         detect=app.get, measure_quality=measure_face_quality,
@@ -295,16 +300,38 @@ def _load_window():
 
 def self_test() -> int:
     """Exercise native imports and model initialization without capture or UI."""
+    from types import SimpleNamespace
+
     _load_window()
-    analyzer, liveness = _build_analyzer(CoverageConfig())
+    liveness = None
+    synthetic_frame = None
     try:
         from scipy import signal
 
         signal.butter(2, (0.1, 0.4), btype="band")
-        analyzer.detect(np.full((480, 640, 3), 128, dtype=np.uint8))
+        analyzer, liveness = _build_analyzer(CoverageConfig())
+        synthetic_frame = np.full((480, 640, 3), 128, dtype=np.uint8)
+        synthetic_frame[200:400, 220:420:2] = 180
+        synthetic_face = SimpleNamespace(
+            bbox=np.array([220.0, 200.0, 420.0, 400.0], dtype=np.float32),
+            kps=np.array(
+                [[280.0, 260.0], [360.0, 260.0], [320.0, 300.0], [290.0, 345.0], [350.0, 345.0]],
+                dtype=np.float32,
+            ),
+            det_score=0.95,
+        )
+        detected = analyzer.detect(synthetic_frame)
+        if not isinstance(detected, list):
+            raise RuntimeError("FaceAnalysis detect() returned invalid result")
+        score = float(analyzer.liveness_score(synthetic_frame, synthetic_face))
+        if not (0.0 <= score <= 1.0):
+            raise RuntimeError(f"Invalid liveness score from self-test: {score}")
         return 0
     finally:
-        liveness.close()
+        if isinstance(synthetic_frame, np.ndarray) and synthetic_frame.flags.writeable:
+            synthetic_frame.fill(0)
+        if liveness is not None and hasattr(liveness, "close"):
+            liveness.close()
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -344,7 +371,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     status = {"code": 1}
 
     def make_preview(raw: np.ndarray) -> np.ndarray:
-        small = cv2.resize(raw, (360, int(raw.shape[0] * 360 / raw.shape[1])))
+        if raw is None or raw.ndim < 2 or raw.shape[0] <= 0 or raw.shape[1] <= 0:
+            return np.zeros((1, 1, 3), dtype=np.uint8)
+        small = cv2.resize(raw, (360, max(1, int(raw.shape[0] * 360 / raw.shape[1]))))
         return cv2.flip(small, 1)           # mirror: user's left is the screen's left
 
     def emit_preview(arr: np.ndarray) -> None:

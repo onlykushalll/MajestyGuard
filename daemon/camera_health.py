@@ -93,28 +93,84 @@ BACKEND_ANY = "any"
 BACKEND_MSMF = "msmf"
 
 
-def windows_camera_privacy_blocked() -> Optional[bool]:
+_WEBCAM_CONSENT_SUBKEY = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\webcam"
+
+
+def _read_consent_value(winreg, hive, path: str) -> tuple[bool, bool]:
+    """Return (found, denied) for a Windows ConsentStore registry key."""
+    try:
+        with winreg.OpenKey(hive, path) as key:
+            value, _ = winreg.QueryValueEx(key, "Value")
+    except OSError:
+        return False, False
+    return True, str(value).strip().lower() == "deny"
+
+
+def _candidate_nonpackaged_names(executable: Optional[str]) -> set[str]:
+    target = executable or sys.executable
+    if not target:
+        return set()
+    names = {str(target).replace("\\", "#").lower()}
+    try:
+        resolved = str(Path(target).resolve()).replace("\\", "#").lower()
+        names.add(resolved)
+    except OSError:
+        pass
+    return names
+
+
+def windows_camera_privacy_blocked(executable: Optional[str] = None) -> Optional[bool]:
     """True when Windows' camera privacy toggle denies access; None if unknown."""
     try:
         import winreg  # type: ignore[import-not-found]
     except ImportError:
         return None
-    subkey = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\webcam"
-    desktop = subkey + r"\NonPackaged"
-    consent_keys = [subkey, desktop]
-    if sys.executable:
-        consent_keys.append(desktop + "\\" + sys.executable.replace("\\", "#"))
+    nonpackaged_key = rf"{_WEBCAM_CONSENT_SUBKEY}\NonPackaged"
+    candidate_names = _candidate_nonpackaged_names(executable)
     answered = False
+    enum_key = getattr(winreg, "EnumKey", None)
     for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
-        for path in consent_keys:
-            try:
-                with winreg.OpenKey(hive, path) as key:
-                    value, _ = winreg.QueryValueEx(key, "Value")
-            except OSError:
-                continue
-            answered = True
-            if str(value).strip().lower() == "deny":
-                return True
+        for path in (_WEBCAM_CONSENT_SUBKEY, nonpackaged_key):
+            found, denied = _read_consent_value(winreg, hive, path)
+            if found:
+                answered = True
+                if denied:
+                    return True
+        if not candidate_names:
+            continue
+        if enum_key is None:
+            target = executable or sys.executable
+            direct_names = set(candidate_names)
+            if target:
+                direct_names.add(str(target).replace("\\", "#"))
+            for direct in direct_names:
+                found, denied = _read_consent_value(
+                    winreg, hive, rf"{nonpackaged_key}\{direct}"
+                )
+                if found:
+                    answered = True
+                    if denied:
+                        return True
+            continue
+        try:
+            with winreg.OpenKey(hive, nonpackaged_key) as np_key:
+                idx = 0
+                while True:
+                    try:
+                        subname = enum_key(np_key, idx)
+                    except OSError:
+                        break
+                    idx += 1
+                    if subname.lower() in candidate_names:
+                        found, denied = _read_consent_value(
+                            winreg, hive, rf"{nonpackaged_key}\{subname}"
+                        )
+                        if found:
+                            answered = True
+                            if denied:
+                                return True
+        except OSError:
+            continue
     return False if answered else None
 
 
@@ -196,10 +252,11 @@ class CameraHealth:
 
     def record_no_frames(self) -> CameraFault:
         """The camera opened but stopped producing frames (threshold reached)."""
+        self.consecutive_open_failures += 1
         self.consecutive_read_failures = 0
         self.fault = CameraFault.NO_FRAMES
         self._schedule_retry()
-        self._note("no frames from an open camera")
+        self._note(f"no frames from an open camera x{self.consecutive_open_failures}")
         return self.fault
 
     def observe_frame(self, brightness: Optional[float], signature: Optional[int]) -> CameraFault:
@@ -285,9 +342,9 @@ class CameraHealth:
 
     def write_snapshot(self, path: Path, *, capture_open: Optional[bool] = None) -> bool:
         """Atomically persist the snapshot; never raises."""
+        path = Path(path)
+        tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}")
         try:
-            path = Path(path)
-            tmp = path.with_name(path.name + ".tmp")
             snapshot = self.snapshot()
             if capture_open is not None:
                 snapshot["capture_open"] = capture_open
@@ -296,6 +353,8 @@ class CameraHealth:
             return True
         except OSError:
             return False
+        finally:
+            tmp.unlink(missing_ok=True)
 
     # ----------------------------------------------------------- internals
     def _schedule_retry(self) -> None:

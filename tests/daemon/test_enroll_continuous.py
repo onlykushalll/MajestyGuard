@@ -361,3 +361,63 @@ def test_cancelled_reset_stops_before_models_or_camera(tmp_path, monkeypatch):
     assert run.main(["--gallery", str(gallery)]) == 1
     assert gate.read_result(tmp_path)["outcome"] == "reset_not_authorized"
     assert gallery.read_bytes() == b"unreadable existing gallery"
+
+
+def test_self_test_exercises_pipeline_without_camera_or_ui_loop(monkeypatch):
+    seen = {"detect": 0, "liveness": 0, "closed": 0}
+
+    def fake_build_analyzer(config):
+        assert config.liveness_threshold == 0.70
+
+        class FakeLiveness:
+            def score_fast(self, frame, face):
+                seen["liveness"] += 1
+                assert frame.shape == (480, 640, 3)
+                assert getattr(face, "bbox", None) is not None
+                return 0.91
+
+            def close(self):
+                seen["closed"] += 1
+
+        liveness = FakeLiveness()
+        analyzer = run.Analyzer(
+            detect=lambda frame: seen.__setitem__("detect", seen["detect"] + 1) or [],
+            measure_quality=lambda *_a: None,
+            liveness_score=liveness.score_fast,
+            enhance=lambda f: f,
+            config=config,
+        )
+        return analyzer, liveness
+
+    import cv2
+    monkeypatch.setattr(cv2, "VideoCapture", lambda *a, **k: pytest.fail("camera opened in --self-test"))
+    monkeypatch.setattr(run, "_load_window", lambda: object)
+    monkeypatch.setattr(run, "_build_analyzer", fake_build_analyzer)
+
+    assert run.main(["--self-test"]) == 0
+    assert seen == {"detect": 1, "liveness": 1, "closed": 1}
+
+
+def test_build_analyzer_fails_closed_when_model_verification_fails(monkeypatch):
+    import face_engine
+
+    monkeypatch.setattr(face_engine, "_verify_model_pack_tofu", lambda *a, **k: False)
+    with pytest.raises(RuntimeError, match="integrity check failed"):
+        run._build_analyzer(ec.CoverageConfig())
+
+
+def test_build_analyzer_requires_models_for_both_packs(monkeypatch):
+    import face_engine
+
+    calls = []
+
+    def spy_verify(directory, **kwargs):
+        calls.append((directory, kwargs))
+        return len(calls) < 2  # pass first, fail second
+
+    monkeypatch.setattr(face_engine, "_verify_model_pack_tofu", spy_verify)
+    with pytest.raises(RuntimeError, match="Auxiliary model pack integrity check failed"):
+        run._build_analyzer(ec.CoverageConfig())
+
+    assert len(calls) == 2
+    assert all(kw.get("require_models") is True for _, kw in calls)

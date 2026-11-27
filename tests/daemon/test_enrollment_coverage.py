@@ -460,3 +460,23 @@ def test_candidate_embedding_buffer_is_copied_not_aliased(rig):
     assert fb.accepted
     e.fill(0)                      # the runner zeroes its own buffer after feed()
     assert float(np.abs(rig.collector.samples[0].embedding).sum()) > 0
+
+
+def test_default_liveness_threshold_and_nan_guards(rig):
+    import enrollment_pose as ep
+
+    assert ec.CoverageConfig().liveness_threshold == 0.70
+    assert rig.frame(0.0, 0.0, det=float("nan")).reason == "detection"
+    assert rig.frame(0.0, 0.0, quality=float("nan")).reason == "quality"
+    assert rig.frame(0.0, 0.0, live=float("nan")).reason == "liveness"
+    assert rig.frame(yaw=float("nan")).reason == "pose"
+    assert rig.frame(pitch=float("inf")).reason == "pose"
+
+    nan_kps = np.array([[float("nan"), 40], [70, 40], [50, 58], [34, 80], [66, 80]], dtype=np.float32)
+    assert ep.estimate_head_pose_5pt(nan_kps) == (0.0, 0.0, 0.0)
+    assert ep.check_pose_alignment(float("nan"), 0.0, "Left 10 degrees") == (False, 0.0)
+
+    _run_to_complete(rig)
+    rig.collector.samples[0].live_score = float("nan")
+    res = rig.collector.finalize()
+    assert not res.ok and res.reason == "liveness_failed"

@@ -146,5 +146,55 @@ def test_clear_wipes_memory_and_disk(tmp_path, rig):
     ident = lambda b: b            # noqa: E731
     s = A.AdaptiveTemplateStore(tmp_path / "a.bin", store._anchors, protect=ident, unprotect=ident, clock=clock)
     assert _offer(s, _near(base, 0.84, rng))
+    stored_vec = s._pool[0]
+    assert float(np.abs(stored_vec).sum()) > 0.0
     s.clear()
     assert s.size == 0 and not (tmp_path / "a.bin").exists()
+    assert float(np.abs(stored_vec).sum()) == 0.0
+
+
+def test_wall_clock_rewind_cannot_bypass_or_stall_monotonic_pacing(rig):
+    store, base, rng, clock = rig
+    mono_t = [100.0]
+
+    def mono():
+        return mono_t[0]
+
+    s = A.AdaptiveTemplateStore(None, store._anchors, clock=clock, monotonic=mono)
+    assert _offer(s, _near(base, 0.84, rng))
+
+    # Even if wall clock jumps forward, monotonic gap enforces MIN_GAP_S
+    clock.t += A.MIN_GAP_S + 10
+    assert _offer(s, _near(base, 0.83, rng)) is False
+
+    # Rewinding wall clock after monotonic gap elapsed does not stall additions
+    clock.t -= 5000.0
+    mono_t[0] += A.MIN_GAP_S + 1
+    assert _offer(s, _near(base, 0.83, rng)) is True
+
+
+def test_save_cleans_up_tmp_and_corrupt_utf8_fp_clears_file(tmp_path, rig):
+    import io
+
+    store, base, rng, clock = rig
+    ident = lambda b: b            # noqa: E731
+    target = tmp_path / "a.bin"
+
+    def fail_protect(_data):
+        raise RuntimeError("dpapi error")
+
+    s_err = A.AdaptiveTemplateStore(target, store._anchors, protect=fail_protect, unprotect=ident, clock=clock)
+    assert _offer(s_err, _near(base, 0.84, rng))
+    assert not list(tmp_path.glob("*.tmp"))
+
+    buf = io.BytesIO()
+    np.savez(
+        buf,
+        pool=np.stack([_near(base, 0.84, rng)]),
+        added=np.asarray([clock.t - 10]),
+        fp=np.frombuffer(b"\xff\xfe\xfd", dtype=np.uint8),
+    )
+    target.write_bytes(buf.getvalue())
+    s_bad = A.AdaptiveTemplateStore(target, store._anchors, protect=ident, unprotect=ident, clock=clock)
+    assert s_bad.size == 0
+    assert not target.exists()

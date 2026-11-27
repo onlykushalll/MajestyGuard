@@ -27,7 +27,8 @@ def test_installer_copies_user_config_for_localsystem_service_profile():
     for script in INSTALLERS:
         text = script.read_text(encoding="utf-8")
         assert "systemprofile\\AppData\\Roaming\\MajestyGuard\\config.json" in text
-        assert "Copy-Item -LiteralPath $userConfigPath" in text
+        assert "Copy-Item -LiteralPath $userConfigPath" not in text
+        assert "SecurityIdentifier" in text
         assert "EnrolledUserSid" in text
         assert "CvPythonPath" in text
         assert "ModelDirectory" in text
@@ -43,7 +44,31 @@ def test_installer_stops_runtime_before_copying_locked_files():
         assert "Get-CimInstance -ClassName Win32_Process" in text
         assert "MajestyGuard.Service.Host\\MajestyGuard.Service.dll" in text
         assert "Stop-Process -Id $proc.ProcessId -Force" in text
+        assert "TrimEnd('\\') + '\\'" in text
         assert text.find("Stop-InstalledMajestyGuardRuntime") < text.find('Copy-Item "$source\\*"')
+
+
+def test_installer_hardening_scopes_acls_rejects_tmp_python_and_locks_programdata_first():
+    for script in INSTALLERS:
+        text = script.read_text(encoding="utf-8")
+        assert "function Test-TrustedAdminPath" in text
+        assert '"C:\\tmp"' in text
+        assert "GetAccessRules($true, $true" in text
+        assert "FileSystemRights]::Modify" not in text
+        assert "FileSystemRights]::FullControl" not in text
+        assert "Rejected user-writable legacy dev venv" in text
+        assert "SCRNSAVE.EXE" not in text
+        assert "ScreenSaveActive" not in text
+        assert "$cpRootKey" not in text
+        assert "Administrators" in text
+        # Set-ExplicitProgramDataAcl is applied inside Install-ProgramDataCvRuntime BEFORE Copy-DirectoryContentsFiltered
+        fn_start = text.index("function Install-ProgramDataCvRuntime")
+        fn_body = text[fn_start:fn_start + 900]
+        assert fn_body.index("Set-ExplicitProgramDataAcl") < fn_body.index("Copy-DirectoryContentsFiltered")
+
+    runner = (ROOT / "scripts" / "run_phase3_admin.ps1").read_text(encoding="utf-8")
+    assert '$Root = "C:\\tmp\\MajestyGuard"' not in runner
+    assert "Test-SafeAdminStagePath" in runner
 
 
 def test_build_restages_core_project_after_dependent_publish_outputs():

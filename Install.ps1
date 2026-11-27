@@ -58,13 +58,135 @@ function Wait-ServiceDeleted {
     throw "Timed out waiting for Windows service '$Name' to be deleted."
 }
 
+function Test-TrustedAdminPath {
+    param(
+        [Parameter(Mandatory=$true)]
+        [string]$Path,
+        [switch]$MustExist,
+        [switch]$IncludeInstallDir
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        return $false
+    }
+    try {
+        $full = [System.IO.Path]::GetFullPath($Path).TrimEnd('\')
+    } catch {
+        return $false
+    }
+    if ($full.StartsWith('\\')) {
+        return $false
+    }
+
+    # Explicitly reject C:\tmp, Temp, user profiles, AppData, or dev checkouts in elevated flows.
+    $blockedRoots = @(
+        "C:\tmp",
+        $env:TEMP,
+        $env:TMP,
+        $env:LOCALAPPDATA,
+        $env:APPDATA,
+        $env:USERPROFILE
+    ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+
+    foreach ($blocked in $blockedRoots) {
+        try {
+            $blockedFull = [System.IO.Path]::GetFullPath($blocked).TrimEnd('\')
+            if ($full.Equals($blockedFull, [System.StringComparison]::OrdinalIgnoreCase) -or
+                $full.StartsWith("$blockedFull\", [System.StringComparison]::OrdinalIgnoreCase)) {
+                return $false
+            }
+        } catch {}
+    }
+
+    $programDataDirVal = Get-Variable -Name PROGRAMDATA_DIR -ValueOnly -ErrorAction SilentlyContinue
+    $installDirVal = if ($IncludeInstallDir) { Get-Variable -Name INSTALL_DIR -ValueOnly -ErrorAction SilentlyContinue } else { $null }
+    $trustedRoots = @(
+        $installDirVal,
+        $programDataDirVal,
+        $env:ProgramFiles,
+        ${env:ProgramFiles(x86)},
+        $env:WINDIR,
+        "$env:SystemDrive\Python311"
+    ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+
+    $underTrustedRoot = $false
+    foreach ($root in $trustedRoots) {
+        try {
+            $rootFull = [System.IO.Path]::GetFullPath($root).TrimEnd('\')
+            if ($full.Equals($rootFull, [System.StringComparison]::OrdinalIgnoreCase) -or
+                $full.StartsWith("$rootFull\", [System.StringComparison]::OrdinalIgnoreCase)) {
+                $underTrustedRoot = $true
+                break
+            }
+        } catch {}
+    }
+    if (-not $underTrustedRoot) {
+        return $false
+    }
+
+    # Reject reparse points / symlinks on the target or any existing ancestor.
+    $probe = $full
+    while ($probe) {
+        if (Test-Path -LiteralPath $probe) {
+            try {
+                $item = Get-Item -LiteralPath $probe -Force -ErrorAction Stop
+                if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    return $false
+                }
+            } catch {
+                return $false
+            }
+        }
+        $parent = Split-Path -Parent $probe
+        if ($parent -eq $probe) { break }
+        $probe = $parent
+    }
+
+    if ($MustExist -and -not (Test-Path -LiteralPath $full)) {
+        return $false
+    }
+
+    if (Test-Path -LiteralPath $full) {
+        try {
+            $acl = Get-Acl -LiteralPath $full
+            $userSid = [System.Security.Principal.SecurityIdentifier]"S-1-5-32-545"
+            $everyoneSid = [System.Security.Principal.SecurityIdentifier]"S-1-1-0"
+            $authUsersSid = [System.Security.Principal.SecurityIdentifier]"S-1-5-11"
+            # Pure write/tamper bits only (never composite Modify/FullControl, which include Read/Execute/Synchronize).
+            $writeMask = (
+                [int][System.Security.AccessControl.FileSystemRights]::Write -bor
+                [int][System.Security.AccessControl.FileSystemRights]::Delete -bor
+                [int][System.Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles -bor
+                [int][System.Security.AccessControl.FileSystemRights]::ChangePermissions -bor
+                [int][System.Security.AccessControl.FileSystemRights]::TakeOwnership -bor
+                0x40000000 -bor
+                0x10000000
+            )
+            foreach ($rule in $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
+                if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) {
+                    continue
+                }
+                $sid = $rule.IdentityReference
+                if (($sid -eq $userSid -or $sid -eq $everyoneSid -or $sid -eq $authUsersSid) -and
+                    ((([int]$rule.FileSystemRights) -band $writeMask) -ne 0)) {
+                    return $false
+                }
+            }
+        } catch {
+            return $false
+        }
+    }
+
+    return $true
+}
+
 function Test-CvPython311 {
     param(
         [Parameter(Mandatory=$true)]
         [string]$Path
     )
 
-    if (-not (Test-Path -LiteralPath $Path)) {
+    if (-not (Test-TrustedAdminPath -Path $Path -MustExist -IncludeInstallDir)) {
         return $false
     }
 
@@ -77,23 +199,17 @@ function Test-CvPython311 {
 }
 
 function Resolve-CvPythonPath {
-    # SECURITY (MG-C-01/MG-E-01): candidate ORDER matters. This installer runs
-    # elevated, and the interpreter chosen here is executed as Administrator
-    # (pip install, model download), embedded in the LocalSystem service config
-    # (CvPythonPath) and used for the outbound firewall rule. User-writable dev
-    # trees such as C:\tmp must therefore be a LAST resort, never the first
-    # choice. Preference order:
+    # SECURITY (MG-C-01/MG-E-01): this elevated installer MUST NEVER execute
+    # or configure LocalSystem CvPythonPath from user-writable dev paths such as
+    # C:\tmp\MajestyGuard\src\MajestyGuard.CVEngine\.venv\Scripts\python.exe or
+    # user profile directories. Only admin-protected machine locations pass
+    # Test-TrustedAdminPath:
     #   1. venv bundled with the staged install (Program Files / ProgramData)
     #   2. system-wide Python 3.11 installs and the all-users py.exe launcher
-    #   3. an interpreter discoverable on PATH (warned)
-    #   4. legacy user-writable dev venvs (C:\tmp\... or the repo checkout),
-    #      kept for existing dev machines but loudly warned
-    $knownGoodVenv = "C:\tmp\MajestyGuard\src\MajestyGuard.CVEngine\.venv\Scripts\python.exe"
+    #   3. PATH entries verified to reside under trusted admin-protected roots
+    $rejectedLegacyDevVenv = "C:\tmp\MajestyGuard\src\MajestyGuard.CVEngine\.venv\Scripts\python.exe"
 
-    $repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
-    $repoVenv = Join-Path $repoRoot "src\MajestyGuard.CVEngine\.venv\Scripts\python.exe"
-
-    # Admin-writable locations first: the staged install root, ProgramData,
+    # Admin-writable locations only: the staged install root, ProgramData,
     # then fixed machine-wide Python locations (never per-user installs).
     $candidates = @(
         (Join-Path $INSTALL_DIR "CVEngine\.venv\Scripts\python.exe"),
@@ -110,28 +226,20 @@ function Resolve-CvPythonPath {
         }
     }
 
-    # PATH lookup via Get-Command (applications only, never the current dir).
+    # PATH lookup via Get-Command (applications only, validated against trusted admin roots).
     foreach ($commandName in @("python", "python3", "py")) {
         foreach ($pathCommand in @(Get-Command -Name $commandName -CommandType Application -ErrorAction SilentlyContinue)) {
             if ($pathCommand.Source -and (Test-CvPython311 -Path $pathCommand.Source)) {
-                Write-Warning "CV Python resolved from PATH ('$($pathCommand.Source)'). Verify this is a machine-wide, admin-writable Python 3.11 install, not a user-writable shim (MG-C-01)."
                 return [string]$pathCommand.Source
             }
         }
     }
 
-    # Last resort: legacy user-writable dev venvs. Kept so existing dev machines
-    # keep working, but flagged loudly: anyone who can write to these trees can
-    # execute code as the LocalSystem service via CvPythonPath (MG-C-01/MG-E-01).
-    foreach ($candidate in (@($knownGoodVenv, $repoVenv) | Select-Object -Unique)) {
-        if (Test-CvPython311 -Path $candidate) {
-            Write-Warning "SECURITY (MG-C-01): using legacy user-writable dev venv '$candidate'."
-            Write-Warning "Any local process that can write to that tree can run code as the LocalSystem service. Prefer a venv staged under '$INSTALL_DIR' or '$PROGRAMDATA_CV_DIR'."
-            return [string]$candidate
-        }
+    if (Test-Path -LiteralPath $rejectedLegacyDevVenv) {
+        throw "Rejected user-writable legacy dev venv '$rejectedLegacyDevVenv' in elevated install (MG-C-01). Provision a trusted Python 3.11 under '$INSTALL_DIR', '$PROGRAMDATA_CV_DIR', or Program Files."
     }
 
-    throw "No Python 3.11 interpreter found. Expected a bundled venv under the install root or ProgramData, a system-wide Python 3.11 install, or the legacy dev venv at $knownGoodVenv"
+    throw "No trusted admin-writable Python 3.11 interpreter found under '$INSTALL_DIR', '$PROGRAMDATA_CV_DIR', or system-wide Program Files."
 }
 
 function Copy-DirectoryContentsFiltered {
@@ -244,6 +352,8 @@ function Clear-ProgramDataEfsEncryption {
 function Install-ProgramDataCvRuntime {
     $cvSource = Resolve-CvEngineSource
 
+    # Lock ProgramData ACLs BEFORE creating subdirectories or copying payloads.
+    Set-ExplicitProgramDataAcl
     New-Item -ItemType Directory -Force -Path $PROGRAMDATA_CV_DIR | Out-Null
     New-Item -ItemType Directory -Force -Path $PROGRAMDATA_MODEL_DIR | Out-Null
 
@@ -287,25 +397,58 @@ function Set-JsonProperty {
 }
 
 function Sync-ServiceProfileConfig {
+    $machineConfigPath = Join-Path $PROGRAMDATA_DIR "config.json"
     $userConfigPath = Join-Path $env:APPDATA "MajestyGuard\config.json"
     $serviceConfigPath = "$env:WINDIR\System32\config\systemprofile\AppData\Roaming\MajestyGuard\config.json"
 
-    if (-not (Test-Path -LiteralPath $userConfigPath)) {
-        Write-Warning "User config not found at $userConfigPath. Service may remain dormant until enrollment/config exists."
-        return
-    }
-
     $serviceConfigDir = [System.IO.Path]::GetDirectoryName($serviceConfigPath)
     New-Item -ItemType Directory -Force -Path $serviceConfigDir | Out-Null
-    Copy-Item -LiteralPath $userConfigPath -Destination $serviceConfigPath -Force
+    icacls $serviceConfigDir /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to harden service profile config ACL on $serviceConfigDir"
+    }
+
+    # Build a clean service config owned by LocalSystem rather than copying
+    # user-writable APPDATA JSON verbatim into LocalSystem.
+    $configJson = [pscustomobject]@{}
+    $validatedSid = $null
+
+    foreach ($candidateConfig in @($machineConfigPath, $userConfigPath)) {
+        if (-not (Test-Path -LiteralPath $candidateConfig -PathType Leaf)) {
+            continue
+        }
+        try {
+            $item = Get-Item -LiteralPath $candidateConfig -Force -ErrorAction Stop
+            if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                Write-Warning "Skipping reparse-point config at $candidateConfig"
+                continue
+            }
+            $parsed = Get-Content -LiteralPath $candidateConfig -Raw | ConvertFrom-Json
+            if ($parsed.PSObject.Properties.Name -contains "EnrolledUserSid") {
+                $rawSid = [string]$parsed.EnrolledUserSid
+                if (-not [string]::IsNullOrWhiteSpace($rawSid)) {
+                    $sidObj = [System.Security.Principal.SecurityIdentifier]::new($rawSid.Trim())
+                    $validatedSid = $sidObj.Value
+                    break
+                }
+            }
+        } catch {
+            Write-Warning "Ignoring invalid config '$candidateConfig': $($_.Exception.Message)"
+        }
+    }
+
+    if ($validatedSid) {
+        Set-JsonProperty -Target $configJson -Name "EnrolledUserSid" -Value $validatedSid
+    } else {
+        Write-Warning "No validated EnrolledUserSid found in machine or user config. Service may remain dormant until enrollment exists."
+    }
 
     try {
-        $configJson = Get-Content -LiteralPath $serviceConfigPath -Raw | ConvertFrom-Json
         $cvPythonPath = Resolve-CvPythonPath
         if (-not [string]::IsNullOrWhiteSpace($cvPythonPath)) {
             Set-JsonProperty -Target $configJson -Name "CvPythonPath" -Value $cvPythonPath
         } else {
-            Write-Warning "No Python executable found for LocalSystem CV launch. Service may log 'Python not found'."
+            Write-Warning "No trusted Python executable found for LocalSystem CV launch."
         }
 
         $cvScriptPath = Join-Path $PROGRAMDATA_CV_DIR "cv_server.py"
@@ -319,21 +462,19 @@ function Sync-ServiceProfileConfig {
             Set-JsonProperty -Target $configJson -Name "EnableOverlayLaunch" -Value $false
         }
 
-        $configJson | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $serviceConfigPath -Encoding UTF8
+        $tmpConfigPath = "$serviceConfigPath.tmp.$PID"
+        $configJson | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $tmpConfigPath -Encoding UTF8
+        Move-Item -LiteralPath $tmpConfigPath -Destination $serviceConfigPath -Force
 
-        $sid = $null
-        if ($configJson.PSObject.Properties.Name -contains "EnrolledUserSid") {
-            $sid = [string]$configJson.EnrolledUserSid
-        }
-        if (-not [string]::IsNullOrWhiteSpace($sid)) {
+        if (-not [string]::IsNullOrWhiteSpace($validatedSid)) {
             New-Item -Path "HKLM:\SOFTWARE\MajestyGuard" -Force | Out-Null
-            Set-ItemProperty -Path "HKLM:\SOFTWARE\MajestyGuard" -Name "EnrolledUserSid" -Value $sid -Force
+            Set-ItemProperty -Path "HKLM:\SOFTWARE\MajestyGuard" -Name "EnrolledUserSid" -Value $validatedSid -Force
         }
     } catch {
-        Write-Warning "Copied service config but could not mirror EnrolledUserSid to HKLM: $($_.Exception.Message)"
+        Write-Warning "Wrote service config but could not mirror EnrolledUserSid to HKLM: $($_.Exception.Message)"
     }
 
-    Write-Host "    Service profile config synced for LocalSystem" -ForegroundColor Gray
+    Write-Host "    Service profile config sanitized and synced for LocalSystem" -ForegroundColor Gray
 }
 
 function Get-MajestyGuardBinaries {
@@ -459,12 +600,12 @@ function Stop-InstalledMajestyGuardRuntime {
         Wait-ServiceDeleted -Name $SERVICE_NAME
     }
 
-    $installedRoot = [System.IO.Path]::GetFullPath($INSTALL_DIR).TrimEnd('\')
+    $installedRoot = [System.IO.Path]::GetFullPath($INSTALL_DIR).TrimEnd('\') + '\'
     $dotnetHostNeedle = "MajestyGuard.Service.Host\MajestyGuard.Service.dll"
     $processes = @(Get-CimInstance -ClassName Win32_Process -ErrorAction SilentlyContinue | Where-Object {
         $exePath = [string]$_.ExecutablePath
         $cmdLine = [string]$_.CommandLine
-        ($exePath -and $exePath.StartsWith($installedRoot, [System.StringComparison]::OrdinalIgnoreCase)) -or
+        ($exePath -and [System.IO.Path]::GetFullPath($exePath).StartsWith($installedRoot, [System.StringComparison]::OrdinalIgnoreCase)) -or
         ($cmdLine -and $cmdLine.IndexOf($dotnetHostNeedle, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)
     })
 
@@ -487,19 +628,23 @@ if (-not $CopyOnly -and -not (Test-IsAdministrator)) {
     throw "Machine-level install requires Administrator. For a no-machine-state check, use -CopyOnly -InstallDir <path>."
 }
 
+$PROGRAMDATA_DIR = Join-Path $env:ProgramData "MajestyGuard"
+$PROGRAMDATA_CV_DIR = Join-Path $PROGRAMDATA_DIR "CVEngine"
+$PROGRAMDATA_MODEL_DIR = Join-Path $PROGRAMDATA_DIR "models"
+
 $INSTALL_DIR  = if ([string]::IsNullOrWhiteSpace($InstallDir)) {
     "$env:ProgramFiles\MajestyGuard"
 } else {
     [System.IO.Path]::GetFullPath($InstallDir)
+}
+if (-not $CopyOnly -and -not (Test-TrustedAdminPath -Path $INSTALL_DIR)) {
+    throw "Refusing elevated install into untrusted or user-writable path '$INSTALL_DIR'. Use Program Files or -CopyOnly for non-privileged staging."
 }
 $SERVICE_NAME = "MajestyGuardService"
 $SERVICE_EXE  = "$INSTALL_DIR\MajestyGuard.Service.exe"
 $DOTNET_SERVICE_DLL = "$INSTALL_DIR\MajestyGuard.Service.Host\MajestyGuard.Service.dll"
 $CP_DLL       = "$INSTALL_DIR\MajestyGuard.CredentialProvider.dll"
 $PYTHON_DIR   = "$INSTALL_DIR\python"
-$PROGRAMDATA_DIR = Join-Path $env:ProgramData "MajestyGuard"
-$PROGRAMDATA_CV_DIR = Join-Path $PROGRAMDATA_DIR "CVEngine"
-$PROGRAMDATA_MODEL_DIR = Join-Path $PROGRAMDATA_DIR "models"
 $CV_DIR       = $PROGRAMDATA_CV_DIR
 $CP_CLSID     = "{A1B2C3D4-E5F6-7890-ABCD-EF1234567890}"
 $ROLLBACK_SRC = "$PSScriptRoot\Uninstall.ps1"
@@ -742,26 +887,31 @@ if (-not $InstallService) {
 }
 
 Write-Host "[12/13] Registry hardening and SafeBoot registration..." -ForegroundColor Yellow
+New-Item -Path "HKLM:\SOFTWARE\MajestyGuard" -Force | Out-Null
+Set-ItemProperty -Path "HKLM:\SOFTWARE\MajestyGuard" -Name "InstallPath" -Value $INSTALL_DIR -Force
+
 if ($EnableRegistryHardening) {
-    $cpRootKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers"
+    $mgRegistryTargets = @(
+        "HKLM:\SOFTWARE\MajestyGuard",
+        "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers\$CP_CLSID",
+        "HKLM:\SOFTWARE\Classes\CLSID\$CP_CLSID"
+    )
     try {
-        $acl = Get-Acl $cpRootKey
-        $acl.SetAccessRuleProtection($true, $false)
         $systemSid = [System.Security.Principal.SecurityIdentifier]"S-1-5-18"
         $adminSid  = [System.Security.Principal.SecurityIdentifier]"S-1-5-32-544"
         $userSid   = [System.Security.Principal.SecurityIdentifier]"S-1-5-32-545"
-        $acl.AddAccessRule((New-Object System.Security.AccessControl.RegistryAccessRule($systemSid, "FullControl", "ContainerInherit,ObjectInherit", "None", "Allow")))
-        $acl.AddAccessRule((New-Object System.Security.AccessControl.RegistryAccessRule($adminSid, "ReadKey", "ContainerInherit,ObjectInherit", "None", "Allow")))
-        $acl.AddAccessRule((New-Object System.Security.AccessControl.RegistryAccessRule($userSid, "ReadKey", "ContainerInherit,ObjectInherit", "None", "Allow")))
-        Set-Acl -Path $cpRootKey -AclObject $acl
-        Set-ItemProperty "HKCU:\Control Panel\Desktop" -Name "ScreenSaveActive" -Value "0" -ErrorAction SilentlyContinue
-        Set-ItemProperty "HKCU:\Control Panel\Desktop" -Name "SCRNSAVE.EXE" -Value "" -ErrorAction SilentlyContinue
-        $enrolledSid = (Get-ItemProperty -Path "HKLM:\SOFTWARE\MajestyGuard" -Name "EnrolledUserSid" -ErrorAction SilentlyContinue).EnrolledUserSid
-        if ($enrolledSid -and (Test-Path "Registry::HKEY_USERS\$enrolledSid")) {
-            Set-ItemProperty "Registry::HKEY_USERS\$enrolledSid\Control Panel\Desktop" -Name "ScreenSaveActive" -Value "0" -ErrorAction SilentlyContinue
-            Set-ItemProperty "Registry::HKEY_USERS\$enrolledSid\Control Panel\Desktop" -Name "SCRNSAVE.EXE" -Value "" -ErrorAction SilentlyContinue
+        foreach ($targetKey in $mgRegistryTargets) {
+            if (-not (Test-Path -LiteralPath $targetKey)) {
+                continue
+            }
+            $acl = Get-Acl -Path $targetKey
+            $acl.SetAccessRuleProtection($true, $false)
+            $acl.AddAccessRule((New-Object System.Security.AccessControl.RegistryAccessRule($systemSid, "FullControl", "ContainerInherit,ObjectInherit", "None", "Allow")))
+            $acl.AddAccessRule((New-Object System.Security.AccessControl.RegistryAccessRule($adminSid, "FullControl", "ContainerInherit,ObjectInherit", "None", "Allow")))
+            $acl.AddAccessRule((New-Object System.Security.AccessControl.RegistryAccessRule($userSid, "ReadKey", "ContainerInherit,ObjectInherit", "None", "Allow")))
+            Set-Acl -Path $targetKey -AclObject $acl
         }
-        Write-Host "    Registry hardening applied" -ForegroundColor Gray
+        Write-Host "    Registry hardening applied to MajestyGuard keys (SYSTEM + Administrators FullControl)" -ForegroundColor Gray
     } catch {
         Write-Warning "Registry ACL hardening failed: $_"
     }
@@ -782,9 +932,6 @@ if ($EnableSafeBoot) {
 } else {
     Write-Host "    SafeBoot registration skipped." -ForegroundColor DarkGray
 }
-
-New-Item -Path "HKLM:\SOFTWARE\MajestyGuard" -Force | Out-Null
-Set-ItemProperty -Path "HKLM:\SOFTWARE\MajestyGuard" -Name "InstallPath" -Value $INSTALL_DIR -Force
 
 Write-Host "[13/13] Starting service..." -ForegroundColor Yellow
 if (-not $StartServiceAfterInstall) {

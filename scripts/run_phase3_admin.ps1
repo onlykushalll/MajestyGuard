@@ -3,6 +3,7 @@
 
 [CmdletBinding()]
 param(
+    [string]$StagedRoot = "",
     [switch]$SkipLockScreenPrompts,
     [switch]$ServiceOnly,
     [switch]$UseDotnetServiceHost,
@@ -13,8 +14,48 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$Root = "C:\tmp\MajestyGuard"
+function Test-SafeAdminStagePath {
+    param(
+        [Parameter(Mandatory=$true)]
+        [string]$Path
+    )
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+    try {
+        $full = [System.IO.Path]::GetFullPath($Path).TrimEnd('\')
+    } catch {
+        return $false
+    }
+    if ($full.StartsWith('\\')) { return $false }
+    foreach ($blocked in @("C:\tmp", $env:TEMP, $env:TMP)) {
+        if (-not [string]::IsNullOrWhiteSpace($blocked)) {
+            $blockedFull = [System.IO.Path]::GetFullPath($blocked).TrimEnd('\')
+            if ($full.Equals($blockedFull, [System.StringComparison]::OrdinalIgnoreCase) -or
+                $full.StartsWith("$blockedFull\", [System.StringComparison]::OrdinalIgnoreCase)) {
+                return $false
+            }
+        }
+    }
+    if (Test-Path -LiteralPath $full) {
+        $item = Get-Item -LiteralPath $full -Force -ErrorAction Stop
+        if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            return $false
+        }
+    }
+    return $true
+}
+
+$Root = if ([string]::IsNullOrWhiteSpace($StagedRoot)) {
+    [System.IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
+} else {
+    [System.IO.Path]::GetFullPath($StagedRoot)
+}
+if (-not (Test-SafeAdminStagePath -Path $Root)) {
+    throw "Refusing elevated phase-3 runner execution from user-writable or reparse-point staging path '$Root'."
+}
 $Staged = Join-Path $Root "build\staged"
+if (-not (Test-SafeAdminStagePath -Path $Staged)) {
+    throw "Refusing elevated phase-3 runner execution from unsafe staged directory '$Staged'."
+}
 $InstallScript = Join-Path $Staged "Install.ps1"
 $UninstallScript = Join-Path $Staged "Uninstall.ps1"
 $ServiceExe = Join-Path $Staged "MajestyGuard.Service.exe"

@@ -67,19 +67,30 @@ def test_face_engine_process_frame_zeroes_buffers_before_return():
 
     assert process_frame_node is not None, "FaceEngine.process_frame not found in AST"
 
-    # Verify that _zero_frame is invoked inside process_frame
+    # Verify that _zero_frame and _zero_face_data execute in a finally block covering returns
+    # as well as on the pre-try obstructed early-return path.
+    try_finally_zero_frame = []
+    try_finally_zero_face = []
+    for node in ast.walk(process_frame_node):
+        if isinstance(node, ast.Try) and node.finalbody:
+            for final_stmt in node.finalbody:
+                for call in ast.walk(final_stmt):
+                    if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute):
+                        if call.func.attr == "_zero_frame":
+                            try_finally_zero_frame.append(call)
+                        elif call.func.attr == "_zero_face_data":
+                            try_finally_zero_face.append(call)
+
     zero_frame_calls = [
         node for node in ast.walk(process_frame_node)
         if isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
         and node.func.attr == "_zero_frame"
     ]
-    assert len(zero_frame_calls) >= 4, f"Expected at least 4 _zero_frame calls in process_frame, found {len(zero_frame_calls)}"
-
-    zero_face_calls = [
-        node for node in ast.walk(process_frame_node)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "_zero_face_data"
-    ]
-    assert len(zero_face_calls) >= 3, f"Expected at least 3 _zero_face_data calls in process_frame, found {len(zero_face_calls)}"
+    assert len(zero_frame_calls) >= 3, f"Expected at least 3 _zero_frame calls in process_frame, found {len(zero_frame_calls)}"
+    assert len(try_finally_zero_frame) >= 2, (
+        f"Expected process_frame finally block to zero enhanced and original frames, found {len(try_finally_zero_frame)}"
+    )
+    assert len(try_finally_zero_face) >= 1, (
+        f"Expected process_frame finally block to call _zero_face_data, found {len(try_finally_zero_face)}"
+    )

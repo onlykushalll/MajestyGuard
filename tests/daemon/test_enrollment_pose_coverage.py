@@ -233,8 +233,10 @@ def test_enrollment_artifact_audit_flags_bad_embedding_matrix():
 
 
 def test_check_enrollment_pose_coverage_main_success(tmp_path, monkeypatch):
+    import io
     import json
     import sys
+    from types import SimpleNamespace
     metadata = {
         "version": 5,
         "profile": "quick",
@@ -249,10 +251,23 @@ def test_check_enrollment_pose_coverage_main_success(tmp_path, monkeypatch):
     }
     meta_file = tmp_path / "meta.json"
     meta_file.write_text(json.dumps(metadata), encoding="utf-8")
-    
+
     matrix = np.eye(6, 512, dtype=np.float32)
+    buf = io.BytesIO()
+    np.save(buf, matrix, allow_pickle=False)
     matrix_file = tmp_path / "embeddings.npy"
-    np.save(matrix_file, matrix)
+    matrix_file.write_bytes(b"DPAPI:" + buf.getvalue())
+
+    def _fake_unprotect(data, *_args):
+        if not data.startswith(b"DPAPI:"):
+            raise ValueError("not dpapi")
+        return ("emb", data[6:])
+
+    monkeypatch.setitem(
+        sys.modules,
+        "win32crypt",
+        SimpleNamespace(CryptUnprotectData=_fake_unprotect),
+    )
 
     monkeypatch.setattr(sys, "argv", [
         "check_enrollment_pose_coverage.py",

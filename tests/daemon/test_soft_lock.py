@@ -5,6 +5,7 @@ import pytest
 import main as daemon_main
 from companion_ipc import FaceState
 from main import MajestyGuardDaemon, State
+from session_monitor import SessionEvent
 
 
 def test_cold_start_camera_time_excludes_idle_wait(monkeypatch):
@@ -646,24 +647,27 @@ def test_soft_lock_fast_owner_consensus_keeps_security_gates(monkeypatch):
     FaceState.clear()
 
 
-def test_windows_lock_request_cannot_release_lock_without_session_event(tmp_path, monkeypatch):
-    from session_monitor import SessionEvent
-    # Mock _MG_STATE_DIR in daemon_main
+def test_windows_lock_used_command_schedules_exit_only_once_the_lock_is_observed(tmp_path, monkeypatch):
+    import time
     mock_state_dir = tmp_path / "state"
     mock_state_dir.mkdir()
     monkeypatch.setattr(daemon_main, "_MG_STATE_DIR", mock_state_dir)
-    
+    monkeypatch.setattr(daemon_main, "windows_session_locked", lambda: False)
+    (mock_state_dir / "lock_state.txt").write_text("LOCKED\n", encoding="utf-8")
+
     daemon = _bare_daemon(State.SOFT_LOCK)
     daemon._exit_at = None
-    
-    lock_state_file = mock_state_dir / "lock_state.txt"
-    lock_state_file.write_text("LOCKED\n", encoding="utf-8")
+    # The request alone is not a lock: protection stays until Windows reports it.
     daemon._handle_ui_command("windows_lock_used", "ui")
-    assert daemon._exit_at is None and daemon.state is State.SOFT_LOCK
-    assert lock_state_file.read_text(encoding="utf-8").strip() == "LOCKED"
+    assert daemon._exit_at is None
+    assert (mock_state_dir / "lock_state.txt").read_text(encoding="utf-8").strip() == "LOCKED"
+
     daemon._handle_session_event(SessionEvent.SESSION_LOCK)
-    assert daemon.state is State.SYSTEM_LOCKED
-    assert daemon.ipc.states[-1][0] == "locked"
+
+    assert daemon._exit_at is not None
+    assert daemon._exit_at > time.monotonic()
+    # Windows now owns protection, so the soft-lock marker is released at that point (not before).
+    assert (mock_state_dir / "lock_state.txt").read_text(encoding="utf-8").strip() == "UNLOCKED"
 
 def test_repeated_stranger_strikes_while_locked_escalate_to_hostile_lock(monkeypatch):
     called = []

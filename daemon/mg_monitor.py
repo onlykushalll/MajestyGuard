@@ -22,6 +22,11 @@ import signal
 import pathlib
 import logging
 
+_ROOT_FOR_IMPORTS = str(pathlib.Path(__file__).resolve().parents[1])
+if _ROOT_FOR_IMPORTS not in sys.path:
+    sys.path.append(_ROOT_FOR_IMPORTS)
+from app import process_identity  # stdlib + ctypes only; keeps this process tiny
+
 log = logging.getLogger("majestyguard.monitor")
 logging.basicConfig(
     level=logging.INFO,
@@ -47,6 +52,7 @@ _MG_STATE_DIR = pathlib.Path(
 
 MONITOR_PID_FILE = _MG_STATE_DIR / "monitor.pid"
 DAEMON_PID_FILE = _MG_STATE_DIR / "daemon.pid"
+DAEMON_RECORD_FILE = _MG_STATE_DIR / process_identity.RECORD_NAME
 LOCK_STATE_FILE = _MG_STATE_DIR / "lock_state.txt"
 IDLE_CHECK_RESULT_FILE = _MG_STATE_DIR / "idle_check_result.txt"
 
@@ -175,6 +181,18 @@ def _is_pid_alive(pid: int) -> bool:
         return False
 
 
+def _daemon_identity_state() -> tuple[str, int]:
+    """(LIVE|STALE|UNKNOWN, pid) for the daemon recorded on disk.
+
+    Prefers daemon.proc (pid + creation time, immune to PID reuse); falls back to a legacy bare
+    daemon.pid. pid == 0 means nothing is recorded at all.
+    """
+    pid, created = process_identity.read_record(DAEMON_RECORD_FILE)
+    if pid <= 0:
+        pid, created = process_identity.read_record(DAEMON_PID_FILE)
+    return process_identity.classify(pid, created), pid
+
+
 def _read_lock_state() -> str:
     """Read lock_state.txt, return 'UNLOCKED' if missing."""
     try:
@@ -236,6 +254,12 @@ def _launch_full_daemon() -> subprocess.Popen:
 # ── Main monitor loop ─────────────────────────────────────────────────────
 
 _WATCHDOG_COOLDOWN_S = 10.0
+# A dead daemon is relaunched a bounded number of times. A daemon that keeps dying (bad driver,
+# corrupt install) gets fewer and slower attempts instead of a tight relaunch loop; the shield and
+# the LOCKED marker are never touched by giving up.
+_WATCHDOG_BACKOFF_S = (10.0, 30.0, 90.0)
+_WATCHDOG_WINDOW_S = 600.0
+_WATCHDOG_MAX_ATTEMPTS = 3
 _PRE_CAMERA_IDLE_PHASES = frozenset({"PREWARMING", "WAITING_FOR_IDLE"})
 
 
@@ -254,13 +278,19 @@ class MonitorDaemon:
     def run(self) -> None:
         _MG_STATE_DIR.mkdir(parents=True, exist_ok=True)
         
-        recorded_pid = _read_pid(DAEMON_PID_FILE)
-        if _is_pid_alive(recorded_pid):
+        recorded_state, recorded_pid = _daemon_identity_state()
+        # Keep state for a worker that is alive, or that we merely cannot query (not evidence it is
+        # dead). Clear it only for a worker that is positively gone (missing, or PID recycled) or when
+        # nothing was ever recorded. A PID that is merely "alive" is not enough: it may be a recycled one.
+        if recorded_state == process_identity.LIVE or (
+            recorded_state == process_identity.UNKNOWN and recorded_pid > 0
+        ):
             log.info("Preserving state for live worker PID %d on monitor startup", recorded_pid)
         else:
             try:
                 LOCK_STATE_FILE.write_text("UNLOCKED\n", encoding="utf-8")
                 DAEMON_PID_FILE.unlink(missing_ok=True)
+                DAEMON_RECORD_FILE.unlink(missing_ok=True)
             except OSError:
                 pass
             log.info("Cleared stale lock state on startup")
@@ -299,23 +329,26 @@ class MonitorDaemon:
 
         # A separately launched worker isn't ours to stop. A live PID is
         # enough to defer launching, not proof of identity or ownership.
-        daemon_pid = _read_pid(DAEMON_PID_FILE) if not daemon_running else 0
-        if _is_pid_alive(daemon_pid):
+        identity_state, daemon_pid = (process_identity.UNKNOWN, 0) if daemon_running else _daemon_identity_state()
+        if identity_state == process_identity.LIVE or (
+            identity_state == process_identity.UNKNOWN and daemon_pid > 0
+        ):
             return
 
         # ── Watchdog: relaunch daemon if it died while LOCKED ──────────
         if not daemon_running and _read_lock_state() == "LOCKED":
-            if daemon_pid > 0:
+            # Relaunch only on proof the recorded daemon is gone (missing process or recycled PID).
+            if daemon_pid > 0 and identity_state == process_identity.STALE:
                 now = time.monotonic()
-                elapsed = now - self._last_watchdog_launch
-                if elapsed < _WATCHDOG_COOLDOWN_S:
-                    log.debug(
-                        "[Watchdog] Daemon died while LOCKED — cooldown (%.0fs left)",
-                        _WATCHDOG_COOLDOWN_S - elapsed,
-                    )
+                wait_s = self._watchdog_wait_s(now)
+                if wait_s is None:
+                    return  # attempts exhausted for this window; shield and LOCKED marker untouched
+                if wait_s > 0:
+                    log.debug("[Watchdog] Daemon died while LOCKED — waiting %.0fs before relaunch", wait_s)
                     return
-                log.warning("[Watchdog] Daemon died while LOCKED — relaunching (cooldown %.0fs)", _WATCHDOG_COOLDOWN_S)
+                log.warning("[Watchdog] Daemon (PID %d) died while LOCKED — relaunching", daemon_pid)
                 self._last_watchdog_launch = now
+                self._relaunch_times.append(now)
                 self._daemon_proc = _launch_full_daemon()
                 return
 
@@ -376,6 +409,23 @@ class MonitorDaemon:
         self._presence_recheck_at = 0.0
 
 
+    def _watchdog_wait_s(self, now: float) -> float | None:
+        """Seconds until the next relaunch is allowed; None once this window's attempts are used up."""
+        self._relaunch_times = [t for t in self._relaunch_times if now - t < _WATCHDOG_WINDOW_S]
+        attempts = len(self._relaunch_times)
+        if attempts >= _WATCHDOG_MAX_ATTEMPTS:
+            if not getattr(self, "_gave_up_logged", False):
+                self._gave_up_logged = True
+                log.error(
+                    "[Watchdog] Daemon died %d times in %.0fs while LOCKED; not relaunching again "
+                    "until the window clears",
+                    attempts, _WATCHDOG_WINDOW_S,
+                )
+            return None
+        self._gave_up_logged = False
+        delay = _WATCHDOG_BACKOFF_S[min(attempts, len(_WATCHDOG_BACKOFF_S) - 1)] if attempts else 0.0
+        return max(0.0, self._last_watchdog_launch + delay - now) if attempts else 0.0
+
     def _is_daemon_running(self) -> bool:
         """Check if our launched daemon process is still running."""
         if self._daemon_proc is None:
@@ -396,8 +446,16 @@ class MonitorDaemon:
                 MONITOR_PID_FILE.unlink(missing_ok=True)
         except OSError:
             pass
-        # Kill daemon if we're exiting
+        # Only stop our worker after the persisted state explicitly confirms it is unlocked.
+        # Missing/corrupt/unreadable state is not proof that the shield can be removed.
         if self._daemon_proc is not None and self._daemon_proc.poll() is None:
+            try:
+                lock_state = LOCK_STATE_FILE.read_text(encoding="utf-8").strip()
+            except OSError:
+                lock_state = ""
+            if lock_state != "UNLOCKED":
+                log.warning("Leaving daemon running during monitor shutdown; lock state is %r", lock_state)
+                return
             log.info("Terminating full daemon on monitor exit")
             self._daemon_proc.terminate()
             try:

@@ -190,6 +190,11 @@ def test_monitor_startup_preserves_live_worker_even_if_unlocked(monkeypatch, tmp
     monitor.DAEMON_PID_FILE.write_text("42\n", encoding="utf-8")
     monitor.LOCK_STATE_FILE.write_text("UNLOCKED\n", encoding="utf-8")
     monkeypatch.setattr(monitor, "_is_pid_alive", lambda pid: pid == 42)
+    monkeypatch.setattr(
+        monitor,
+        "_daemon_identity_state",
+        lambda: (monitor.process_identity.LIVE, 42),
+    )
     monkeypatch.setattr(monitor, "_launch_full_daemon", lambda: pytest.fail("Duplicate launch"))
     monkeypatch.setattr(monitor, "get_idle_seconds", lambda: 999.)
     monkeypatch.setattr(monitor.signal, "signal", lambda *args: None)
@@ -296,3 +301,190 @@ def test_tick_does_not_trust_legacy_pending_as_a_pre_camera_boundary(monkeypatch
     watcher._tick()
 
     assert terminated["called"] is False
+
+
+# ── watchdog: identity-based, bounded ─────────────────────────────────────────────────────────────
+
+def _watchdog_monitor(monkeypatch, tmp_path, *, record, locked=True, probe=None, absent=True):
+    monitor = _load_monitor_module()
+    for name, value in (
+        ("_MG_STATE_DIR", tmp_path),
+        ("LOCK_STATE_FILE", tmp_path / "lock_state.txt"),
+        ("DAEMON_PID_FILE", tmp_path / "daemon.pid"),
+        ("DAEMON_RECORD_FILE", tmp_path / "daemon.proc"),
+        ("IDLE_CHECK_RESULT_FILE", tmp_path / "idle_check_result.txt"),
+    ):
+        monkeypatch.setattr(monitor, name, value)
+    (tmp_path / "lock_state.txt").write_text("LOCKED\n" if locked else "UNLOCKED\n", encoding="utf-8")
+    if record is not None:
+        (tmp_path / "daemon.proc").write_text(record, encoding="utf-8")
+    table = probe if probe is not None else {}
+    monkeypatch.setattr(monitor.process_identity, "creation_time", lambda pid: table.get(pid))
+    monkeypatch.setattr(monitor.process_identity, "_pid_absent", lambda pid: absent)
+    monkeypatch.setattr(monitor, "get_idle_seconds", lambda: 0.0)
+    return monitor
+
+
+def test_watchdog_relaunches_only_when_the_recorded_daemon_is_provably_gone(monkeypatch, tmp_path):
+    monitor = _watchdog_monitor(monkeypatch, tmp_path, record="500:111", probe={})
+    launches = []
+    monkeypatch.setattr(monitor, "_launch_full_daemon", lambda: launches.append(1) or object())
+
+    monitor.MonitorDaemon()._tick()
+
+    assert launches == [1]
+
+
+def test_watchdog_does_not_relaunch_when_the_pid_was_recycled_by_a_live_daemon(monkeypatch, tmp_path):
+    # the record's creation time matches the live process: it is still our daemon
+    monitor = _watchdog_monitor(monkeypatch, tmp_path, record="500:111", probe={500: 111})
+    launches = []
+    monkeypatch.setattr(monitor, "_launch_full_daemon", lambda: launches.append(1) or object())
+
+    monitor.MonitorDaemon()._tick()
+
+    assert launches == []
+
+
+def test_watchdog_treats_a_recycled_pid_as_a_dead_daemon(monkeypatch, tmp_path):
+    monitor = _watchdog_monitor(monkeypatch, tmp_path, record="500:111", probe={500: 999})
+    launches = []
+    monkeypatch.setattr(monitor, "_launch_full_daemon", lambda: launches.append(1) or object())
+
+    monitor.MonitorDaemon()._tick()
+
+    assert launches == [1]
+
+
+def test_watchdog_does_nothing_without_proof_of_death(monkeypatch, tmp_path):
+    for record, absent in ((None, True), ("500:111", False)):   # no record / process cannot be queried
+        monitor = _watchdog_monitor(monkeypatch, tmp_path, record=record, probe={}, absent=absent)
+        launches = []
+        monkeypatch.setattr(monitor, "_launch_full_daemon", lambda: launches.append(1) or object())
+
+        monitor.MonitorDaemon()._tick()
+
+        assert launches == []
+
+
+def test_watchdog_backs_off_then_stops_after_a_bounded_number_of_attempts(monkeypatch, tmp_path):
+    monitor = _watchdog_monitor(monkeypatch, tmp_path, record="500:111", probe={})
+    clock = [1000.0]
+    monkeypatch.setattr(monitor.time, "monotonic", lambda: clock[0])
+    launches = []
+    # the relaunched daemon dies instantly every time (its Popen reports exit)
+    dead = type("Dead", (), {"poll": lambda self: 1, "pid": 1})()
+    monkeypatch.setattr(monitor, "_launch_full_daemon", lambda: launches.append(clock[0]) or dead)
+    watcher = monitor.MonitorDaemon()
+
+    for step in range(0, 590, 5):            # inside one 600 s window
+        clock[0] = 1000.0 + step
+        watcher._tick()
+
+    assert len(launches) == monitor._WATCHDOG_MAX_ATTEMPTS == 3
+    gaps = [b - a for a, b in zip(launches, launches[1:])]
+    assert gaps[0] >= monitor._WATCHDOG_BACKOFF_S[0]
+    assert gaps[1] >= monitor._WATCHDOG_BACKOFF_S[1]
+    assert (tmp_path / "lock_state.txt").read_text(encoding="utf-8").strip() == "LOCKED"  # shield state untouched
+
+
+def test_watchdog_attempts_resume_once_the_window_clears(monkeypatch, tmp_path):
+    monitor = _watchdog_monitor(monkeypatch, tmp_path, record="500:111", probe={})
+    clock = [0.0]
+    monkeypatch.setattr(monitor.time, "monotonic", lambda: clock[0])
+    watcher = monitor.MonitorDaemon()
+    watcher._relaunch_times = [0.0, 10.0, 40.0]
+    watcher._last_watchdog_launch = 40.0
+
+    clock[0] = 100.0
+    assert watcher._watchdog_wait_s(clock[0]) is None
+    clock[0] = 40.0 + monitor._WATCHDOG_WINDOW_S + 1
+    assert watcher._watchdog_wait_s(clock[0]) == 0.0
+
+
+def test_startup_keeps_a_locked_marker_for_a_live_or_unqueryable_daemon_and_clears_a_dead_one(monkeypatch, tmp_path):
+    cases = (
+        ("500:111", {500: 111}, True, "LOCKED"),     # live: keep
+        ("500:111", {}, False, "LOCKED"),            # exists but cannot be queried: keep
+        ("500:111", {500: 999}, True, "UNLOCKED"),   # PID recycled: dead, clear
+        ("500:111", {}, True, "UNLOCKED"),           # gone: clear
+        (None, {}, True, "UNLOCKED"),                # nothing recorded (fresh logon): clear
+    )
+    for record, probe, absent, expected in cases:
+        monitor = _watchdog_monitor(monkeypatch, tmp_path, record=record, probe=probe, absent=absent)
+        if record is None:
+            (tmp_path / "daemon.proc").unlink(missing_ok=True)
+        watcher = monitor.MonitorDaemon()
+        monkeypatch.setattr(watcher, "_loop", lambda: None)
+        monkeypatch.setattr(watcher, "_cleanup", lambda: None)
+        monkeypatch.setattr(monitor.signal, "signal", lambda *a: None)
+
+        watcher.run()
+
+        assert (tmp_path / "lock_state.txt").read_text(encoding="utf-8").strip() == expected, (record, probe, absent)
+
+
+def test_tick_does_not_let_a_recycled_live_pid_defer_the_idle_launch(monkeypatch, tmp_path):
+    """Main's 'a live PID defers launching' must not mean any process that reuses the daemon's PID."""
+    monitor = _watchdog_monitor(monkeypatch, tmp_path, record="500:111", probe={500: 999}, locked=False)
+    monkeypatch.setattr(monitor, "get_idle_seconds", lambda: 9999.0)
+    monkeypatch.setattr(monitor, "_read_idle_check_result", lambda: "")
+    launches = []
+    monkeypatch.setattr(monitor, "_launch_full_daemon", lambda: launches.append(1) or object())
+    watcher = monitor.MonitorDaemon()
+    watcher._idle_timeout = 60.0
+
+    watcher._tick()
+
+    assert launches == [1]   # PID 500 is alive, but it is not the daemon we recorded
+
+
+def test_tick_defers_to_a_separately_launched_worker_whose_identity_matches(monkeypatch, tmp_path):
+    monitor = _watchdog_monitor(monkeypatch, tmp_path, record="500:111", probe={500: 111}, locked=False)
+    monkeypatch.setattr(monitor, "get_idle_seconds", lambda: 9999.0)
+    launches = []
+    monkeypatch.setattr(monitor, "_launch_full_daemon", lambda: launches.append(1) or object())
+    watcher = monitor.MonitorDaemon()
+    watcher._idle_timeout = 60.0
+
+    watcher._tick()
+
+    assert launches == []
+
+
+@pytest.mark.parametrize("lock_text", ["LOCKED\n", None, "corrupt\n"])
+def test_monitor_cleanup_preserves_worker_unless_unlock_is_confirmed(monkeypatch, tmp_path, lock_text):
+    monitor = _load_monitor_module()
+    monkeypatch.setattr(monitor, "LOCK_STATE_FILE", tmp_path / "lock_state.txt")
+    if lock_text is not None:
+        monitor.LOCK_STATE_FILE.write_text(lock_text, encoding="utf-8")
+    process = type("Worker", (), {
+        "pid": 501,
+        "poll": lambda self: None,
+        "terminate": lambda self: setattr(self, "terminated", True),
+        "wait": lambda self, timeout: 0,
+    })()
+    watcher = monitor.MonitorDaemon()
+    watcher._daemon_proc = process
+
+    watcher._cleanup()
+
+    assert not getattr(process, "terminated", False)
+
+
+def test_monitor_cleanup_stops_owned_worker_after_confirmed_unlock(monkeypatch, tmp_path):
+    monitor = _load_monitor_module()
+    monkeypatch.setattr(monitor, "LOCK_STATE_FILE", tmp_path / "lock_state.txt")
+    monitor.LOCK_STATE_FILE.write_text("UNLOCKED\n", encoding="utf-8")
+    process = type("Worker", (), {
+        "pid": 501,
+        "poll": lambda self: None,
+        "terminate": lambda self: setattr(self, "terminated", True),
+        "wait": lambda self, timeout: 0,
+    })()
+    watcher = monitor.MonitorDaemon()
+    watcher._daemon_proc = process
+
+    watcher._cleanup()
+
+    assert process.terminated is True

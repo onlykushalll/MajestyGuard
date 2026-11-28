@@ -677,3 +677,120 @@ def test_start_over_is_the_only_way_to_waive_identity_continuity(tmp_path, monke
     sup._enrollment_process = None
     assert sup.start_enrollment(start_over=True) is True
     assert seen == ["1", "0"]
+
+
+# ── daemons this Supervisor did not start (Control Center restarted, monitor relaunched) ──────────
+
+def _orphan_supervisor(tmp_path, *, locked, record, probe_table, monkeypatch=None):
+    (tmp_path / "lock_state.txt").write_text("LOCKED\n" if locked else "UNLOCKED\n", encoding="utf-8")
+    if record is not None:
+        (tmp_path / "daemon.proc").write_text(record, encoding="utf-8")
+    return Supervisor(
+        tmp_path, Path("python.exe"), tmp_path / "settings.json",
+        identity_probe=lambda pid: probe_table.get(pid),
+        local_app_data=tmp_path,
+    )
+
+
+def test_live_orphan_with_locked_marker_keeps_controls_locked(tmp_path):
+    supervisor = _orphan_supervisor(tmp_path, locked=True, record="500:111", probe_table={500: 111})
+
+    assert supervisor.controls_locked() is True
+    assert supervisor.status() is RuntimeStatus.RUNNING
+    assert supervisor.pause() is False
+
+
+def test_missing_record_never_releases_a_locked_marker(tmp_path):
+    supervisor = _orphan_supervisor(tmp_path, locked=True, record=None, probe_table={})
+
+    assert supervisor.controls_locked() is True
+    assert supervisor.pause() is False
+    assert (tmp_path / "lock_state.txt").read_text(encoding="utf-8").strip() == "LOCKED"
+
+
+def test_recycled_pid_does_not_pass_for_the_daemon_and_does_not_strand_controls(tmp_path):
+    # record says PID 500 started at 111; PID 500 is now a different, newer process
+    supervisor = _orphan_supervisor(tmp_path, locked=True, record="500:111", probe_table={500: 999})
+
+    assert supervisor.controls_locked() is False
+    assert supervisor.status() is not RuntimeStatus.RUNNING
+    assert supervisor.pause() is True
+
+
+def test_unqueryable_orphan_keeps_the_shield(tmp_path, monkeypatch):
+    from app import process_identity
+    monkeypatch.setattr(process_identity, "_pid_absent", lambda pid: False)
+    supervisor = _orphan_supervisor(tmp_path, locked=True, record="500:111", probe_table={})
+
+    assert supervisor.controls_locked() is True
+
+
+def test_adopted_orphan_is_never_presented_as_a_verified_start(tmp_path):
+    """No token from a launch we made => no report to check; the UI must not say 'Protection running'."""
+    supervisor = _orphan_supervisor(tmp_path, locked=False, record="500:111", probe_table={500: 111})
+    (tmp_path / "MajestyGuard").mkdir()
+    (tmp_path / "MajestyGuard" / "startup.status").write_text("0" * 32 + " ready", encoding="ascii")
+
+    assert supervisor.status() is RuntimeStatus.RUNNING
+    assert supervisor.startup_reading() == "unconfirmed"      # a stale/foreign "ready" report is not used
+
+
+def test_start_is_a_no_op_success_beside_a_live_orphan_and_never_spawns(tmp_path, monkeypatch):
+    supervisor = _orphan_supervisor(tmp_path, locked=False, record="500:111", probe_table={500: 111})
+    spawned = []
+    monkeypatch.setattr(supervisor, "_spawn", lambda *a: spawned.append(a) or FakeProcess())
+
+    assert supervisor.start() is True
+    assert spawned == []
+
+
+def test_own_launch_reading_is_unaffected_by_identity_records(tmp_path):
+    """A record left by an earlier daemon must not change what this launch's token says."""
+    (tmp_path / "daemon.proc").write_text("500:111", encoding="utf-8")
+    supervisor = Supervisor(tmp_path, Path("python.exe"), tmp_path / "settings.json",
+                            identity_probe=lambda pid: 111 if pid == 500 else None)
+    supervisor._process = FakeProcess()
+    supervisor._startup_token = "a" * 32
+
+    assert supervisor.startup_reading() == "loading"          # no report yet from THIS launch
+
+
+def test_stop_terminates_only_an_orphan_whose_identity_is_proven(tmp_path, monkeypatch):
+    from app import process_identity
+    killed = []
+    monkeypatch.setattr(process_identity, "_terminate_pid", lambda pid: killed.append(pid) or True)
+    supervisor = _orphan_supervisor(tmp_path, locked=False, record="500:111", probe_table={500: 111})
+
+    assert supervisor.stop() is True
+    assert killed == [500]
+    assert not (tmp_path / "daemon.proc").exists()
+
+
+def test_stop_refuses_to_kill_a_bare_legacy_pid(tmp_path, monkeypatch):
+    from app import process_identity
+    killed = []
+    monkeypatch.setattr(process_identity, "_terminate_pid", lambda pid: killed.append(pid) or True)
+    (tmp_path / "lock_state.txt").write_text("UNLOCKED\n", encoding="utf-8")
+    (tmp_path / "daemon.pid").write_text("500", encoding="utf-8")
+    supervisor = Supervisor(tmp_path, Path("python.exe"), tmp_path / "settings.json",
+                            identity_probe=lambda pid: 111 if pid == 500 else None)
+
+    assert supervisor.stop() is False      # cannot prove it is our daemon: do not guess
+    assert killed == []
+
+
+def test_stop_never_terminates_a_recycled_pid(tmp_path, monkeypatch):
+    from app import process_identity
+    killed = []
+    monkeypatch.setattr(process_identity, "_terminate_pid", lambda pid: killed.append(pid) or True)
+    supervisor = _orphan_supervisor(tmp_path, locked=False, record="500:111", probe_table={500: 999})
+
+    assert supervisor.stop() is True
+    assert killed == []
+
+
+def test_known_dead_child_but_live_replacement_daemon_still_holds_the_lock(tmp_path):
+    supervisor = _orphan_supervisor(tmp_path, locked=True, record="501:222", probe_table={501: 222})
+    supervisor._process = FakeProcess(returncode=1)
+
+    assert supervisor.controls_locked() is True

@@ -14,6 +14,7 @@ from typing import Callable, Optional, Sequence
 
 import psutil
 
+from app import process_identity
 from app.config import (
     MAX_IDLE_TIMEOUT_SECONDS,
     MIN_IDLE_TIMEOUT_SECONDS,
@@ -67,6 +68,7 @@ class Supervisor:
         local_app_data: Optional[Path] = None,
         daemon_executable: Optional[Path] = None,
         clock: Callable[[], float] = time.monotonic,
+        identity_probe: Optional[Callable[[int], Optional[int]]] = None,
     ) -> None:
         self._root = Path(root)
         self._python = Path(python_executable)
@@ -80,6 +82,7 @@ class Supervisor:
         self._enrollment_process: Optional[subprocess.Popen] = None
         self._resume_after_enrollment: bool = False
         self._clock = clock
+        self._identity_probe = identity_probe  # None: the real OS probe
         self._started_at: Optional[float] = None
         self._startup_token = ""
         self._startup_result = None
@@ -96,6 +99,8 @@ class Supervisor:
                 self._resume_after_enrollment = False
                 self.start()
         if self._process is None:
+            if self._orphan_state() == process_identity.LIVE:
+                return RuntimeStatus.RUNNING  # a daemon from before this Control Center started
             return RuntimeStatus.PAUSED if load_settings(self._settings_path).paused else RuntimeStatus.STOPPED
         return RuntimeStatus.RUNNING if self._process.poll() is None else RuntimeStatus.DEGRADED
 
@@ -105,6 +110,10 @@ class Supervisor:
 
     def startup_reading(self):
         """Presentation only. Never use a UI readiness report to authorize access."""
+        if self._process is None and self._orphan_state() == process_identity.LIVE:
+            # Running, but not from a launch we made: there is no token to check a report against,
+            # so never present it as a verified start.
+            return "unconfirmed"
         if not self._startup_token or self._process is None or self._process.poll() is not None:
             return None
         if self._startup_result is None:
@@ -124,6 +133,8 @@ class Supervisor:
 
     def start(self) -> bool:
         """Start protection on the user's request (forgives earlier crashes)."""
+        if self._process is None and self._orphan_state() == process_identity.LIVE:
+            return True  # already protecting (started before this Control Center); never spawn a second
         started = self._launch()
         if started:
             self._crashes.clear()
@@ -272,6 +283,25 @@ class Supervisor:
         self._startup_result = None
         return True
 
+    def _state_dir(self) -> Path:
+        return self._settings_path.parent
+
+    def _daemon_record(self) -> tuple[int, Optional[int]]:
+        """(pid, creation time) the daemon recorded about itself; legacy daemon.pid has no creation time."""
+        pid, created = process_identity.read_record(self._state_dir() / process_identity.RECORD_NAME)
+        if pid <= 0:
+            pid, created = process_identity.read_record(self._state_dir() / "daemon.pid")
+        return pid, created
+
+    def _orphan_state(self) -> str:
+        """LIVE / STALE / UNKNOWN for a daemon this Supervisor did not start (or has lost track of).
+
+        Only a positive STALE (process gone, or its PID now belongs to a newer process) means the
+        record is dead. A missing record or an unqueryable process is UNKNOWN and keeps protection.
+        """
+        pid, created = self._daemon_record()
+        return process_identity.classify(pid, created, probe=self._identity_probe)
+
     def session_locked(self) -> bool:
         """True while the daemon reports the overlay lock as engaged."""
         try:
@@ -292,8 +322,32 @@ class Supervisor:
         if not self.session_locked():
             return False
         process = self._process
-        if process is not None and process.poll() is not None:
+        if process is not None and process.poll() is None:
+            return True
+        state = self._orphan_state()
+        if process is None:
+            # No child of ours: only a record that is positively dead releases the controls
+            # (a missing record is not evidence that nothing holds the lock).
+            return state != process_identity.STALE
+        # A child we know has died cannot hold the lock, but another daemon that is provably
+        # alive (relaunched by the monitor, say) still can.
+        return state == process_identity.LIVE
+
+    def _stop_orphan(self) -> bool:
+        """Stop a daemon we did not start, but only one whose identity is proven. True = nothing left."""
+        state = self._orphan_state()
+        if state != process_identity.LIVE:
+            return True
+        pid, created = self._daemon_record()
+        if self.controls_locked():
             return False
+        if not process_identity.terminate_if_same(pid, created, probe=self._identity_probe):
+            return False  # legacy PID without creation time, or the OS refused: do not guess
+        for name in (process_identity.RECORD_NAME, "daemon.pid"):
+            try:
+                (self._state_dir() / name).unlink(missing_ok=True)
+            except OSError:
+                pass
         return True
 
     def stop(self, timeout_seconds: float = 5.0) -> bool:
@@ -333,7 +387,9 @@ class Supervisor:
             self._worker_children.clear()
             self._resume_after_enrollment = False
             self._last_recovery_at = None
-            return True
+            # A daemon this Control Center did not start (it was running before us) is stopped
+            # only if its PID + creation time are proven; otherwise stop() reports failure.
+            return self._stop_orphan()
 
     def _clear_lock_state(self) -> None:
         """After an allowed pause nothing can enforce a stale LOCKED marker."""

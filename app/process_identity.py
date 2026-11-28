@@ -1,0 +1,227 @@
+"""Process identity = PID + creation time, so a recycled PID is never mistaken for the daemon.
+
+A bare PID file is weak evidence in both directions:
+
+* the daemon died and Windows handed its PID to an unrelated program -> "alive" is a false positive;
+* the PID file is missing or unreadable -> "dead" is a false negative.
+
+Protection decisions therefore use three answers instead of two (``LIVE`` / ``STALE`` / ``UNKNOWN``)
+and anything that *removes* protection (clearing a LOCKED marker, giving up on a restart, treating
+a lock as released) requires a positive ``STALE``. ``UNKNOWN`` always keeps the shield.
+
+stdlib + ctypes only: the lightweight monitor imports this while parked and must stay tiny.
+Every OS call is injectable so the logic is testable without Windows.
+"""
+from __future__ import annotations
+
+import ctypes
+import os
+from pathlib import Path
+from typing import Callable, Optional
+
+LIVE = "live"
+STALE = "stale"
+UNKNOWN = "unknown"
+
+RECORD_NAME = "daemon.proc"
+
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_PROCESS_TERMINATE = 0x0001
+_ERROR_ACCESS_DENIED = 5
+_STILL_ACTIVE = 259
+
+
+def creation_time(pid: int) -> Optional[int]:
+    """Creation time of ``pid`` as an opaque int (FILETIME on Windows, clock ticks on Linux).
+
+    ``None`` when the process does not exist or cannot be queried. Never touches the process.
+    """
+    if pid <= 0:
+        return None
+    if hasattr(ctypes, "windll"):
+        return _creation_time_windows(pid)
+    return _creation_time_proc(pid)
+
+
+def _creation_time_windows(pid: int) -> Optional[int]:
+    from ctypes import wintypes
+
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+        kernel32.GetProcessTimes.restype = wintypes.BOOL
+        kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            return None
+        try:
+            code = wintypes.DWORD()
+            if kernel32.GetExitCodeProcess(handle, ctypes.byref(code)) and code.value != _STILL_ACTIVE:
+                return None  # exited, handle only kept open by someone else
+            created, exited, kernel, user = (wintypes.FILETIME() for _ in range(4))
+            if not kernel32.GetProcessTimes(
+                handle, ctypes.byref(created), ctypes.byref(exited), ctypes.byref(kernel), ctypes.byref(user)
+            ):
+                return None
+            return (int(created.dwHighDateTime) << 32) | int(created.dwLowDateTime)
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return None
+
+
+def _creation_time_proc(pid: int) -> Optional[int]:
+    try:
+        text = Path(f"/proc/{int(pid)}/stat").read_text(encoding="utf-8", errors="replace")
+        # field 22 (starttime); comm (field 2) may contain spaces/parens, so split after the last ')'
+        return int(text.rsplit(")", 1)[1].split()[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def format_record(pid: int, created: Optional[int]) -> str:
+    return f"{int(pid)}:{int(created)}" if created is not None else str(int(pid))
+
+
+def parse_record(text: str) -> tuple[int, Optional[int]]:
+    """``(pid, created)``; ``(0, None)`` for anything unparsable. Legacy ``"1234"`` has no created."""
+    raw = (text or "").strip()
+    if not raw:
+        return 0, None
+    head, _, tail = raw.partition(":")
+    try:
+        pid = int(head)
+    except ValueError:
+        return 0, None
+    if pid <= 0:
+        return 0, None
+    if not tail:
+        return pid, None
+    try:
+        return pid, int(tail)
+    except ValueError:
+        return pid, None
+
+
+def read_record(path: Path) -> tuple[int, Optional[int]]:
+    try:
+        return parse_record(Path(path).read_text(encoding="utf-8"))
+    except OSError:
+        return 0, None
+
+
+def write_own_record(path: Path, *, probe: Optional[Callable[[int], Optional[int]]] = None) -> bool:
+    """Record this process's identity. Best effort; a failure only costs the identity check."""
+    pid = os.getpid()
+    probe = probe or creation_time
+    try:
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(format_record(pid, probe(pid)), encoding="utf-8")
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        return False
+
+
+def classify(
+    pid: int,
+    created: Optional[int],
+    *,
+    probe: Optional[Callable[[int], Optional[int]]] = None,
+) -> str:
+    """LIVE if the recorded process is still running, STALE only if it is positively gone.
+
+    * no record (pid <= 0)                          -> UNKNOWN (absence of evidence)
+    * process missing                               -> STALE
+    * recorded creation time differs (PID recycled) -> STALE
+    * creation time matches                         -> LIVE
+    * legacy record without creation time, process present -> LIVE  (cannot rule out recycling,
+      and ``LIVE`` keeps protection)
+    * process present but unqueryable (access denied) -> UNKNOWN
+    """
+    if pid <= 0:
+        return UNKNOWN
+    now = (probe or creation_time)(pid)
+    if now is None:
+        return STALE if _pid_absent(pid) else UNKNOWN
+    if created is None:
+        return LIVE
+    return LIVE if now == created else STALE
+
+
+def _pid_absent(pid: int) -> bool:
+    """True only when the OS says there is no such process (not merely 'cannot open it')."""
+    if hasattr(ctypes, "windll"):
+        try:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            from ctypes import wintypes
+
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if handle:
+                kernel32.CloseHandle(handle)
+                return False  # exists (exited-but-held handles were already mapped to None above)
+            return ctypes.get_last_error() != _ERROR_ACCESS_DENIED
+        except Exception:
+            return False
+    return not Path(f"/proc/{int(pid)}").exists()
+
+
+def classify_record(path: Path, *, probe: Optional[Callable[[int], Optional[int]]] = None) -> str:
+    pid, created = read_record(path)
+    return classify(pid, created, probe=probe)
+
+
+def terminate_if_same(
+    pid: int,
+    created: Optional[int],
+    *,
+    probe: Optional[Callable[[int], Optional[int]]] = None,
+    kill: Optional[Callable[[int], bool]] = None,
+) -> bool:
+    """Terminate ``pid`` only if it still has the recorded creation time. Returns True if sent.
+
+    Requires a recorded creation time: a legacy bare PID is never enough to kill anything.
+    """
+    if pid <= 0 or created is None:
+        return False
+    if (probe or creation_time)(pid) != created:
+        return False
+    return (kill or _terminate_pid)(pid)
+
+
+def _terminate_pid(pid: int) -> bool:
+    if hasattr(ctypes, "windll"):
+        try:
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+            kernel32.TerminateProcess.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            handle = kernel32.OpenProcess(_PROCESS_TERMINATE, False, int(pid))
+            if not handle:
+                return False
+            try:
+                return bool(kernel32.TerminateProcess(handle, 1))
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        import signal
+
+        os.kill(int(pid), signal.SIGTERM)
+        return True
+    except OSError:
+        return False

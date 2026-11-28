@@ -41,7 +41,11 @@ try:
 except ModuleNotFoundError:
     from brand import paint_mark
 import tokens as _tok
+from session_probe import input_desktop_locked as _input_desktop_locked
 from tab_confirm import ACTION_LOCK, TabConfirmGate
+
+# How long the overlay waits for Windows' own lock to appear after LockWorkStation accepts the request.
+WINDOWS_LOCK_OBSERVE_S = 4.0
 
 try:  # liquid-glass lenses are optional: any failure keeps the flat paint
     import glass as _glass
@@ -1085,10 +1089,38 @@ class SoftLockOverlay(QWidget):
             logging.getLogger("MajestyGuard.UI").error(
                 "Windows declined the lock request; keeping the privacy overlay up",
             )
-        # The API is asynchronous. The daemon's observed WTS session event
-        # will deliver "locked"; acceptance alone must not release the shield.
-        elif self._on_windows_lock_used:
-            self._on_windows_lock_used()
+            self._recover_after_windows_lock_failure()
+            return
+        # The request was accepted, which is not the same as the console being locked: the lock
+        # engages asynchronously. Keep the overlay until Windows' lock is actually on screen.
+        self._await_windows_lock(time.monotonic() + WINDOWS_LOCK_OBSERVE_S)
+
+    def _await_windows_lock(self, deadline: float) -> None:
+        import logging
+
+        observed = _input_desktop_locked()
+        if observed is True:
+            # Windows now owns protection: only now tell the daemon and let go of the screen.
+            if self._on_windows_lock_used:
+                self._on_windows_lock_used()
+            self.hide()
+            self._lock_shown_at = None
+            return
+        if time.monotonic() < deadline:
+            QTimer.singleShot(100, lambda: self._await_windows_lock(deadline))
+            return
+        logging.getLogger("MajestyGuard.UI").error(
+            "Windows lock was requested but not observed within %.0fs - keeping the lock overlay up",
+            WINDOWS_LOCK_OBSERVE_S,
+        )
+        self._recover_after_windows_lock_failure()
+
+    def _recover_after_windows_lock_failure(self) -> None:
+        self._tab_gate.reset()
+        self._resume_lock_state(new_lock=False)
+        self._force_topmost()
+        self.raise_()
+        self.activateWindow()
         self.update()
 
     def getOverlayOpacity(self) -> float:

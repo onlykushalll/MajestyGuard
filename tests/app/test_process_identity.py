@@ -1,0 +1,68 @@
+"""PID + creation-time identity: a recycled PID is not the daemon, and 'cannot tell' keeps protection."""
+import os
+
+from app import process_identity as pi
+
+
+def _probe(table):
+    return lambda pid: table.get(pid)
+
+
+def test_record_round_trip_and_legacy_format():
+    assert pi.parse_record(pi.format_record(4242, 1234567)) == (4242, 1234567)
+    assert pi.parse_record("4242") == (4242, None)          # legacy daemon.pid
+    for junk in ("", "abc", "-4", "0:12", "12:zz"):
+        pid, created = pi.parse_record(junk)
+        assert pid <= 12 and (pid == 0 or created is None)
+    assert pi.parse_record("abc") == (0, None)
+
+
+def test_matching_creation_time_is_live():
+    assert pi.classify(10, 555, probe=_probe({10: 555})) == pi.LIVE
+
+
+def test_recycled_pid_is_stale_not_live():
+    # same PID, but the process now running there started later than the recorded daemon
+    assert pi.classify(10, 555, probe=_probe({10: 999})) == pi.STALE
+
+
+def test_missing_process_is_stale_and_no_record_is_unknown(monkeypatch):
+    monkeypatch.setattr(pi, "_pid_absent", lambda pid: True)
+    assert pi.classify(10, 555, probe=_probe({})) == pi.STALE
+    assert pi.classify(0, None, probe=_probe({})) == pi.UNKNOWN
+
+
+def test_unqueryable_process_is_unknown_never_stale(monkeypatch):
+    monkeypatch.setattr(pi, "_pid_absent", lambda pid: False)   # exists, but we cannot open it
+    assert pi.classify(10, 555, probe=_probe({})) == pi.UNKNOWN
+
+
+def test_legacy_record_with_a_running_pid_stays_live():
+    assert pi.classify(10, None, probe=_probe({10: 1})) == pi.LIVE
+
+
+def test_terminate_requires_a_recorded_creation_time_that_still_matches():
+    killed = []
+    kill = lambda pid: killed.append(pid) or True
+    assert pi.terminate_if_same(10, None, probe=_probe({10: 1}), kill=kill) is False   # bare PID: never
+    assert pi.terminate_if_same(10, 555, probe=_probe({10: 999}), kill=kill) is False  # recycled
+    assert pi.terminate_if_same(10, 555, probe=_probe({}), kill=kill) is False         # gone
+    assert killed == []
+    assert pi.terminate_if_same(10, 555, probe=_probe({10: 555}), kill=kill) is True
+    assert killed == [10]
+
+
+def test_write_own_record_then_classify_live(tmp_path):
+    path = tmp_path / "daemon.proc"
+    assert pi.write_own_record(path, probe=lambda pid: 777) is True
+    assert pi.read_record(path) == (os.getpid(), 777)
+    assert pi.classify_record(path, probe=lambda pid: 777) == pi.LIVE
+    assert pi.classify_record(path, probe=lambda pid: 778) == pi.STALE
+
+
+def test_real_probe_sees_this_process_as_live_when_supported():
+    created = pi.creation_time(os.getpid())
+    if created is None:
+        return  # platform without a supported probe: nothing to assert
+    assert pi.classify(os.getpid(), created) == pi.LIVE
+    assert pi.classify(os.getpid(), created + 1) == pi.STALE

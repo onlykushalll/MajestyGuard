@@ -43,9 +43,41 @@ def decode_wts_session_event(wparam: int) -> Optional[SessionEvent]:
     return _WTS_EVENT_MAP.get(int(wparam))
 
 
+def windows_session_locked() -> Optional[bool]:
+    """Observe whether the console session is locked right now.
+
+    True when the input desktop is no longer the user's desktop (Winlogon: Windows lock or sign-in
+    screen), False when it is, None when this cannot be determined. A UAC prompt also moves input
+    to the secure desktop, so callers use this only to confirm a lock they asked for, or to
+    reconcile after missed events - never as the sole trigger to *release* protection.
+    """
+    try:
+        import ctypes
+
+        user32 = ctypes.windll.user32
+        user32.OpenInputDesktop.restype = ctypes.c_void_p
+        user32.OpenInputDesktop.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        user32.CloseDesktop.argtypes = [ctypes.c_void_p]
+        handle = user32.OpenInputDesktop(0, 0, 0x0100)  # DESKTOP_SWITCHDESKTOP
+        if not handle:
+            return True
+        user32.CloseDesktop(handle)
+        return False
+    except Exception:
+        return None
+
+
 class SessionMonitor:
-    def __init__(self, callback: Callable[[SessionEvent], None]):
+    def __init__(
+        self,
+        callback: Callable[[SessionEvent], None],
+        probe: Callable[[], Optional[bool]] = None,
+    ):
         self._callback = callback
+        self._probe = probe if probe is not None else windows_session_locked
+        self._last_locked: Optional[bool] = None   # what the daemon has been told so far
+        self._lock_inferred = False                # last "locked" came from the probe, not a real event
+        self._last_recheck = 0.0
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._hwnd: Optional[int] = None
@@ -69,20 +101,28 @@ class SessionMonitor:
             self._thread.join(timeout=2.0)
 
     def _run(self) -> None:
+        """Keep the window/notification registration alive.
+
+        Lock/unlock events are the only way the daemon learns about a Windows lock, so if the
+        pump dies (explorer restart, handle failure) it is rebuilt with backoff instead of the
+        daemon silently going deaf for the rest of the session.
+        """
         delay = 1.0
         while not self._stop.is_set():
             started = time.monotonic()
-            if not self._run_once() or self._stop.is_set():
+            if not self._run_once():
                 return
-            if time.monotonic() - started >= 60.0:
+            if self._stop.is_set():
+                return
+            if time.monotonic() - started > 60.0:
                 delay = 1.0
-            log.info("Retrying Windows session listener in %.0fs", delay)
+            log.info("Windows session monitor restarting in %.0fs", delay)
             if self._stop.wait(delay):
                 return
             delay = min(delay * 2.0, 30.0)
 
     def _run_once(self) -> bool:
-        """Own one window and notification registration on the pump thread."""
+        """One registration lifetime. Returns True when a restart is worth trying."""
         try:
             import win32gui
             import win32ts
@@ -90,6 +130,7 @@ class SessionMonitor:
             self.available = False
             log.warning("Windows session monitor unavailable: %s", exc)
             return False
+        retry = False
 
         class_name = "MajestyGuardSessionMonitorWindow"
         atom = None
@@ -119,12 +160,22 @@ class SessionMonitor:
             registered = True
             self.available = True
             log.info("Windows session monitor started")
+            self.reconcile()
             while not self._stop.is_set():
                 if win32gui.PumpWaitingMessages():
+                    # WM_QUIT reached the pump without us asking: the listener is dead, rebuild it.
                     log.warning("Windows session listener received an unexpected quit message")
+                    retry = True
                     break
+                if not win32gui.IsWindow(self._hwnd):
+                    raise RuntimeError("session monitor window was destroyed")
+                if self._lock_inferred and time.monotonic() - self._last_recheck >= 3.0:
+                    self._last_recheck = time.monotonic()
+                    self.recheck_inferred_lock()
                 self._stop.wait(0.1)
         except Exception as exc:
+            self.available = False
+            retry = True
             log.warning("Windows session monitor stopped unexpectedly: %s", exc)
         finally:
             self.available = False
@@ -144,13 +195,66 @@ class SessionMonitor:
                     win32gui.UnregisterClass(atom, None)
                 except Exception:
                     pass
-        return not self._stop.is_set()
+        return retry
+
+    def reconcile(self) -> Optional[SessionEvent]:
+        """Emit the event we missed, if any, by comparing what we last reported with reality.
+
+        Called each time the notification registration is (re)built: lock/unlock events that fired
+        while the pump was down are otherwise lost for good and the daemon would stay in the wrong
+        state until the next real event.
+        """
+        try:
+            locked = self._probe()
+        except Exception:
+            return None
+        if locked is None:
+            return None
+        if self._last_locked is None:
+            self._last_locked = bool(locked)
+            if not locked:
+                return None
+        elif bool(locked) == self._last_locked:
+            return None
+        self._last_locked = bool(locked)
+        self._lock_inferred = bool(locked)
+        event = SessionEvent.SESSION_LOCK if locked else SessionEvent.SESSION_UNLOCK
+        log.info("Windows session monitor reconciled a missed event: %s", event.value)
+        self._callback(event)
+        return event
+
+    def recheck_inferred_lock(self) -> Optional[SessionEvent]:
+        """A lock inferred from the probe may really be a UAC prompt; confirm it has not ended.
+
+        A real WTS lock event is authoritative and never rechecked.
+        """
+        if not (self._lock_inferred and self._last_locked):
+            return None
+        try:
+            locked = self._probe()
+        except Exception:
+            return None
+        if locked is False:
+            self._last_locked = False
+            self._lock_inferred = False
+            log.info("Windows session monitor: inferred lock ended - %s", SessionEvent.SESSION_UNLOCK.value)
+            self._callback(SessionEvent.SESSION_UNLOCK)
+            return SessionEvent.SESSION_UNLOCK
+        return None
+
+    def _note_event(self, event: SessionEvent) -> None:
+        self._lock_inferred = False
+        if event in (SessionEvent.SESSION_LOCK, SessionEvent.SESSION_LOGOFF):
+            self._last_locked = True
+        elif event in (SessionEvent.SESSION_UNLOCK, SessionEvent.SESSION_LOGON):
+            self._last_locked = False
 
     def _wnd_proc(self, hwnd, msg, wparam, lparam):
         if msg == WM_WTSSESSION_CHANGE:
             event = decode_wts_session_event(wparam)
             if event is not None:
                 log.info("Windows session event: %s", event.value)
+                self._note_event(event)
                 self._callback(event)
             return 0
         try:

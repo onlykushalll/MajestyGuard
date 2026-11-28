@@ -38,6 +38,9 @@ _DAEMON_DIR = Path(__file__).resolve().parent
 _ROOT_DIR = _DAEMON_DIR.parent
 _MODELS_DIR = resolve_resource_dir("models")
 sys.path.insert(0, str(_DAEMON_DIR))
+if str(_ROOT_DIR) not in sys.path:
+    sys.path.append(str(_ROOT_DIR))  # app.process_identity (shared with the Control Center and monitor)
+from app.process_identity import RECORD_NAME as _IDENTITY_RECORD, write_own_record as _write_identity
 
 _MG_STATE_DIR = Path(
     os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local")
@@ -64,7 +67,9 @@ from idle_monitor import get_idle_seconds, read_idle_timeout
 from ipc_server import IPCServer, ServiceIPCServer
 from presence import MotionFilter, PresenceDetector
 from virtual_camera_detector import keep_virtual_camera_check_warm
-from session_monitor import SessionEvent, SessionMonitor
+from loop_watchdog import LoopStallGuard, should_idle_lock_while_stalled
+from session_monitor import SessionEvent, SessionMonitor, windows_session_locked
+from state_gate import TransitionGate
 
 def _env_int(name: str, default: int, minimum: int = 0) -> int:
     raw = os.environ.get(name)
@@ -117,6 +122,18 @@ CAMERA_RETRY_ATTEMPTS = _env_int("MG_CAMERA_RETRY_ATTEMPTS", 10, 1)
 CAMERA_RETRY_DELAY_S = _env_float("MG_CAMERA_RETRY_DELAY_S", 2.0, 0.0, 60.0)
 CAMERA_UNAVAILABLE_RETRY_S = _env_float("MG_CAMERA_UNAVAILABLE_RETRY_S", 30.0, 0.1, 3600.0)
 CAMERA_READ_FAILURES_BEFORE_UNAVAILABLE = _env_int("MG_CAMERA_READ_FAILURES_BEFORE_UNAVAILABLE", 3, 1)
+# A camera call that blocks the main loop longer than this lets the guard thread take over the
+# idle soft-lock and emergency lock (see loop_watchdog.py).
+LOOP_STALL_S = _env_float("MG_LOOP_STALL_S", 5.0, 2.0, 60.0)
+# One bad frame (a transient inference/OpenCV error) is skipped; this many in a row is a real
+# fault and takes the existing crash path (fail-closed lock, Supervisor restart).
+TICK_ERRORS_BEFORE_CRASH = _env_int("MG_TICK_ERRORS_BEFORE_CRASH", 5, 1)
+# While ACTIVE (never during a routine quiet-owner check), a face that stays present but is never
+# confirmed as the owner soft-locks after this many seconds. 0 disables.
+UNCONFIRMED_FACE_LOCK_S = _env_float("MG_UNCONFIRMED_FACE_LOCK_S", 30.0, 0.0, 600.0)
+# LockWorkStation is asynchronous: its return value only says the request was accepted. Protection
+# is handed to Windows only once the session lock is observed; this is how long to wait for it.
+WINDOWS_LOCK_CONFIRM_S = _env_float("MG_WINDOWS_LOCK_CONFIRM_S", 8.0, 2.0, 60.0)
 SOFT_LOCK_IDLE_SECONDS = read_idle_timeout()
 SOFT_LOCK_IDLE_REARM_SECONDS = _env_float("MG_SOFT_LOCK_IDLE_REARM_SECONDS", 1.0, 0.0, 10.0)
 SOFT_LOCK_RELEASE_GRACE_SECONDS = _env_float("MG_SOFT_LOCK_RELEASE_GRACE_SECONDS", 15.0, 0.0, 300.0)
@@ -394,6 +411,7 @@ class MajestyGuardDaemon:
             self.ipc.broadcast_state("idle")
         self.session_monitor.start()
         self._start_overlay_watchdog()
+        self._start_loop_stall_guard()
 
         if WHCDF_IPC_ENABLED:
             start_companion_ipc_thread(self._whcdf_stop)
@@ -912,8 +930,90 @@ class MajestyGuardDaemon:
         self._loop_wake.set()
 
     def _queue_ui_command(self, command: str, detail: str) -> None:
+        if command == "emergency_lock":
+            # Results computed before this request must not be applied over it.
+            self._state_gate().note_urgent()
+            if self._loop_guard().is_stalled(LOOP_STALL_S):
+                # The loop is stuck in a camera call and would never read the queue. A requested
+                # lock must not wait for a driver: apply it from this thread.
+                log.warning("[Guard] main loop stalled - applying emergency lock directly")
+                try:
+                    self._handle_ui_command(command, detail)
+                finally:
+                    self._loop_wake.set()
+                return
         self._ui_commands.put((command, detail))
         self._loop_wake.set()
+
+    def _state_gate(self) -> TransitionGate:
+        """Lazily created so bare/partially-constructed daemons (tests) work."""
+        gate = getattr(self, "_transition_gate", None)
+        if gate is None:
+            gate = TransitionGate()
+            self._transition_gate = gate
+        return gate
+
+    def _loop_guard(self) -> LoopStallGuard:
+        guard = getattr(self, "_loop_stall_guard", None)
+        if guard is None:
+            guard = LoopStallGuard()
+            self._loop_stall_guard = guard
+        return guard
+
+    def _discard_stale_result(self) -> bool:
+        """True when the frame result in hand predates a newer lock decision and must be dropped."""
+        token = getattr(self, "_tick_token", None)
+        if token is None:
+            return False
+        queued = self._session_events.qsize() if hasattr(self, "_session_events") else 0
+        if self._state_gate().is_stale(token, queued):
+            log.info("Dropping stale frame result (state changed or urgent request pending)")
+            return True
+        return False
+
+    def _start_loop_stall_guard(self) -> None:
+        thread = getattr(self, "_loop_stall_thread", None)
+        if thread is not None and thread.is_alive():
+            return
+        self._loop_stall_thread = threading.Thread(
+            target=self._watch_loop_stall, name="mg-loop-stall-guard", daemon=True
+        )
+        self._loop_stall_thread.start()
+
+    def _watch_loop_stall(self) -> None:
+        while not self._stop.wait(1.0):
+            try:
+                self._lock_if_loop_stalled_and_idle()
+            except Exception:
+                log.exception("[Guard] loop-stall check failed")
+
+    def _lock_if_loop_stalled_and_idle(self) -> bool:
+        guard = self._loop_guard()
+        stalled_for = guard.stalled_for()
+        if stalled_for < LOOP_STALL_S:
+            return False
+        idle_seconds = get_idle_seconds()
+        if (
+            not getattr(self, "_input_idle_soft_lock_armed", True)
+            and idle_seconds > SOFT_LOCK_IDLE_REARM_SECONDS
+            and time.monotonic() < getattr(self, "_soft_lock_release_grace_until", 0.0)
+        ):
+            return False  # just unlocked: same grace the loop gives, so a fresh unlock is not undone
+        if not should_idle_lock_while_stalled(
+            stalled_for_s=stalled_for,
+            threshold_s=LOOP_STALL_S,
+            state_can_idle_lock=self.state in (State.ACTIVE, State.CAMERA_UNAVAILABLE),
+            idle_seconds=idle_seconds,
+            idle_timeout_s=self._current_idle_timeout(),
+        ):
+            return False
+        with self._state_gate().lock:
+            if self.state not in (State.ACTIVE, State.CAMERA_UNAVAILABLE):
+                return False  # the loop (or an event) got there first
+            log.warning("[Guard] main loop stalled %.0fs and input idle %.0fs - soft-locking", stalled_for, idle_seconds)
+            audit_log.record("loop_stalled", stalled_s=round(stalled_for, 1))
+            self._enter_soft_lock(f"loop_stalled_idle_{idle_seconds:.0f}s")
+        return True
 
     def _drain_session_events(self) -> None:
         while True:
@@ -934,7 +1034,12 @@ class MajestyGuardDaemon:
     def _handle_session_event(self, event: SessionEvent) -> None:
         if event in (SessionEvent.SESSION_LOCK, SessionEvent.SESSION_LOGOFF):
             log.info("Session event %s -> SYSTEM_LOCKED", event.value)
+            self._windows_lock_pending_until = 0.0
             self._transition(State.SYSTEM_LOCKED)
+            if event == SessionEvent.SESSION_LOCK and getattr(self, "_windows_lock_exit_pending", False):
+                # Windows lock was requested from the overlay and has now actually engaged.
+                self._windows_lock_exit_pending = False
+                self._complete_windows_lock_handoff()
             return
         if event in (SessionEvent.SESSION_UNLOCK, SessionEvent.SESSION_LOGON):
             log.info("Session event %s -> Unlocked, stopping main processes", event.value)
@@ -955,11 +1060,12 @@ class MajestyGuardDaemon:
 
     def _handle_ui_command(self, command: str, detail: str) -> None:
         if command == "emergency_lock":
+            self._state_gate().clear_urgent()
             log.warning("UI requested emergency lock from %s", detail or "unknown")
             self._transition(State.HOSTILE_LOCK)
             return
         if command == "windows_lock_used":
-            log.info("[CMD] Windows lock requested; awaiting session notification")
+            self._begin_windows_lock_confirmation()
             return
         if command != "verify_requested":
             log.warning("Ignoring unknown UI command: %s", command)
@@ -984,6 +1090,60 @@ class MajestyGuardDaemon:
             return
         self._start_soft_lock_verification(detail or "ui")
 
+    def _begin_windows_lock_confirmation(self) -> None:
+        """The overlay asked Windows to lock. That request is not yet a lock.
+
+        LockWorkStation returns as soon as the request is accepted; the lock engages
+        asynchronously. Protection (the shield, lock_state.txt, this process) is only handed over
+        once the session lock is actually observed - by the WTS lock event, or by the input
+        desktop having left the user's desktop. Until then the soft lock stays authoritative.
+        """
+        if self.state == State.SYSTEM_LOCKED or windows_session_locked() is True:
+            self._complete_windows_lock_handoff()
+            return
+        self._windows_lock_exit_pending = True
+        self._windows_lock_pending_until = time.monotonic() + WINDOWS_LOCK_CONFIRM_S
+        log.info("[CMD] Windows lock requested - keeping protection until the lock is observed")
+
+    def _expire_windows_lock_confirmation(self) -> None:
+        until = getattr(self, "_windows_lock_pending_until", 0.0)
+        if not until or time.monotonic() < until:
+            return
+        self._windows_lock_pending_until = 0.0
+        if not getattr(self, "_windows_lock_exit_pending", False):
+            return
+        if windows_session_locked() is True:
+            # The WTS event was missed but the lock is real.
+            log.info("[CMD] Windows lock observed via input desktop after missed event")
+            self._transition(State.SYSTEM_LOCKED)
+            self._windows_lock_exit_pending = False
+            self._complete_windows_lock_handoff()
+            return
+        self._windows_lock_exit_pending = False
+        log.warning("[CMD] Windows lock was requested but never observed - staying protected")
+        audit_log.record("windows_lock_not_observed")
+        if self.state in (State.SOFT_LOCK, State.SOCIAL_LOCK, State.HOSTILE_LOCK):
+            self.ipc.broadcast_state(
+                self._lock_overlay_state_name(),
+                detail="Windows lock did not engage. Press Space to verify",
+            )
+
+    def _complete_windows_lock_handoff(self) -> None:
+        """Windows now owns protection: park (persistent) or exit (one-shot idle check)."""
+        self._windows_lock_exit_pending = False
+        self._windows_lock_pending_until = 0.0
+        if getattr(self, "_persistent_idle_loop", False):
+            log.info("[CMD] Windows lock observed - parking camera in SYSTEM_LOCKED until session unlock")
+            try:
+                (_MG_STATE_DIR / "lock_state.txt").write_text("UNLOCKED\n", encoding="utf-8")
+            except OSError:
+                pass
+            if self.state != State.SYSTEM_LOCKED:
+                self._transition(State.SYSTEM_LOCKED)
+            return
+        log.info("[CMD] Windows lock observed - scheduling clean teardown")
+        self.schedule_exit()
+
     def schedule_exit(self) -> None:
         """Schedule clean exit of daemon process."""
         log.info("[Daemon] schedule_exit called — scheduling clean teardown in 0.5s")
@@ -1001,6 +1161,8 @@ class MajestyGuardDaemon:
             pid_file.write_text(str(os.getpid()), encoding="utf-8")
         except OSError as e:
             log.warning("Failed to write daemon.pid: %s", e)
+        # PID + creation time, so a recycled PID is never taken for this daemon.
+        _write_identity(_MG_STATE_DIR / _IDENTITY_RECORD)
 
     def teardown(self) -> None:
         """Called exactly once on successful owner verification to cleanly exit.
@@ -1054,6 +1216,7 @@ class MajestyGuardDaemon:
             pid_file = _MG_STATE_DIR / "daemon.pid"
             if pid_file.exists():
                 pid_file.unlink(missing_ok=True)
+            (_MG_STATE_DIR / _IDENTITY_RECORD).unlink(missing_ok=True)
         except OSError as e:
             log.warning("[Teardown] Failed to remove daemon.pid: %s", e)
 
@@ -1114,8 +1277,10 @@ class MajestyGuardDaemon:
             self._loop_wake.clear()
             if self._stop.is_set():
                 break
+            self._loop_guard().beat()
             self._drain_session_events()
             self._drain_ui_commands()
+            self._expire_windows_lock_confirmation()
             if hasattr(self, "_exit_at") and time.monotonic() >= self._exit_at:
                 log.info("[MainLoop] Scheduled exit time reached — tearing down")
                 self.teardown()
@@ -1133,7 +1298,7 @@ class MajestyGuardDaemon:
                 continue
             if self.state == State.SYSTEM_LOCKED:
                 self._release_camera()
-                time.sleep(0.5)
+                self._loop_wake.wait(0.5)
                 continue
             if self.state == State.CAMERA_UNAVAILABLE:
                 if self._maybe_enter_soft_lock_for_input_idle():
@@ -1141,7 +1306,7 @@ class MajestyGuardDaemon:
                     continue
                 if self._camera_health_tracker().ready_to_retry():
                     self._open_camera(max_attempts=1, retry_delay_s=0)
-                time.sleep(0.5)
+                self._loop_wake.wait(0.5)
                 continue
             if self._maybe_enter_soft_lock_for_input_idle():
                 self._pace(loop_start)
@@ -1153,7 +1318,7 @@ class MajestyGuardDaemon:
                 continue
             if self._cap is None:
                 if not self._open_camera(max_attempts=1, retry_delay_s=0):
-                    time.sleep(0.5)
+                    self._loop_wake.wait(0.5)
                     continue
             self._mark_verification_phase("camera_ready")
             capture_start = time.perf_counter() if os.environ.get("MG_PROFILE_PIPELINE") == "1" else None
@@ -1162,12 +1327,12 @@ class MajestyGuardDaemon:
                 log.info("[PipelineTiming] camera_read_ms=%.2f", (time.perf_counter() - capture_start) * 1000)
             if frame is None:
                 self._handle_camera_read_failure()
-                time.sleep(0.5)
+                self._loop_wake.wait(0.5)
                 continue
             self._mark_verification_phase("first_frame")
             self._camera_read_failures = 0
             if self._observe_frame_health(frame):
-                time.sleep(0.5)
+                self._loop_wake.wait(0.5)
                 continue
 
             frame_no += 1
@@ -1178,7 +1343,7 @@ class MajestyGuardDaemon:
                 self._pace(loop_start)
                 continue
 
-            self._tick(frame, frame_no)
+            self._tick_guarded(frame, frame_no)
             if self._stop_after_frame_limit(frame_no) or self._stop_after_time_limit(run_started_at):
                 break
             self._pace(loop_start)
@@ -1388,6 +1553,33 @@ class MajestyGuardDaemon:
                             )
             self._stop.wait(0.5)
 
+    def _tick_guarded(self, frame: np.ndarray, frame_no: int) -> None:
+        """Run one frame under the transition gate; a transient error skips it instead of crashing.
+
+        The epoch is captured before the frame is analysed. If a lock, a Windows session event or an
+        emergency request lands while inference is running, the result is dropped (see
+        ``_discard_stale_result``) instead of being applied over the newer decision.
+
+        A crash costs a full cold start (model load) with no protection in between, so one odd
+        frame must not cause one. Skipping a frame never unlocks anything and never resets the
+        idle soft-lock; repeated failures still escalate to the crash path.
+        """
+        self._tick_token = self._state_gate().epoch
+        try:
+            self._tick(frame, frame_no)
+            self._tick_error_streak = 0
+        except Exception as exc:
+            streak = getattr(self, "_tick_error_streak", 0) + 1
+            self._tick_error_streak = streak
+            log.error("Frame processing failed (%d/%d): %s", streak, TICK_ERRORS_BEFORE_CRASH, exc, exc_info=True)
+            if streak == 1:
+                audit_log.record("tick_error", error=type(exc).__name__)
+            if streak >= TICK_ERRORS_BEFORE_CRASH:
+                raise
+            self._loop_wake.wait(0.2)
+        finally:
+            self._tick_token = None
+
     def _tick(self, frame: np.ndarray, frame_no: int) -> None:
         if self.state == State.IDLE:
             self._tick_idle(frame)
@@ -1485,7 +1677,7 @@ class MajestyGuardDaemon:
             self._release_camera()
             self._defer_input_idle_soft_lock()
             self._soft_lock_release_grace_until = time.monotonic() + self._current_idle_timeout()
-            self.state = State.IDLE
+            self._park_idle_state()
             log.info("Idle owner probe passed; camera released and parked for next idle cycle")
             return
         if not getattr(self, "_idle_check_mode", False):
@@ -1498,6 +1690,8 @@ class MajestyGuardDaemon:
 
     def _tick_scanning(self, frame: np.ndarray, frame_no: int) -> None:
         result = self._require_face_engine().process_frame(frame)
+        if self._discard_stale_result():
+            return
         self._broadcast_detection_result(result)
         self._log_frame_result("Scanning", frame_no, result)
 
@@ -1621,6 +1815,8 @@ class MajestyGuardDaemon:
 
     def _tick_active(self, frame: np.ndarray, frame_no: int) -> None:
         result = self._require_face_engine().process_frame(frame)
+        if self._discard_stale_result():
+            return
         self._broadcast_detection_result(result)
         self._log_frame_result("Active", frame_no, result)
 
@@ -1643,6 +1839,7 @@ class MajestyGuardDaemon:
                     self._absent_frames,
                 )
             self.ipc.broadcast_state("scanning")
+            self._unconfirmed_since = 0.0  # absence has its own lock rule
             if self._absent_frames >= ABSENT_FRAMES_LOCK:
                 log.warning("STATE: ACTIVE -> SOFT_LOCK (absent %d frames)", self._absent_frames)
                 self._enter_soft_lock("owner_absent")
@@ -1657,6 +1854,7 @@ class MajestyGuardDaemon:
             FaceState.clear()
 
         if score >= ACTIVE_RECOGNITION_THRESHOLD and liveness_ok and not getattr(result, "replay_suspected", False):
+            self._unconfirmed_since = 0.0
             self._stranger_frames = 0
             self._active_reacquire_grace_frames = 0
             self._decay_owner_continuity_grace()
@@ -1665,6 +1863,9 @@ class MajestyGuardDaemon:
             self.ipc.broadcast_state("active",
                                      confidence=self._presence_confidence(result),
                                      liveness=result.liveness_score)
+            return
+
+        if self._unconfirmed_face_expired():
             return
 
         # Only count as stranger when score is definitively not-owner (< 0.55).
@@ -1747,6 +1948,27 @@ class MajestyGuardDaemon:
             self._decay_owner_continuity_grace()
             self.ipc.broadcast_state("scanning")
 
+    def _unconfirmed_face_expired(self) -> bool:
+        """A face has been in view for UNCONFIRMED_FACE_LOCK_S with no confirmed-owner frame.
+
+        Never applies to a routine quiet-owner check (idle-check mode): there a missing
+        confirmation is handled by that check's own deadline, and a reader who sits still must not
+        be treated as an unknown face.
+        """
+        if UNCONFIRMED_FACE_LOCK_S <= 0.0 or getattr(self, "_idle_check_mode", False):
+            return False
+        now = time.monotonic()
+        since = getattr(self, "_unconfirmed_since", 0.0)
+        if since <= 0.0:
+            self._unconfirmed_since = now
+            return False
+        if now - since < UNCONFIRMED_FACE_LOCK_S:
+            return False
+        self._unconfirmed_since = 0.0
+        log.warning("STATE: ACTIVE -> SOFT_LOCK (face present but owner unconfirmed for %.0fs)", now - since)
+        self._enter_soft_lock("unconfirmed_face")
+        return True
+
     def _tick_soft_lock(self, frame: np.ndarray, frame_no: int) -> None:
         if self._expire_soft_lock_verification_if_needed():
             return
@@ -1757,6 +1979,8 @@ class MajestyGuardDaemon:
         liveness_mode = self._soft_lock_liveness_mode()
         self._mark_verification_phase(f"{liveness_mode}_started")
         result = self._require_face_engine().process_frame(frame, liveness_mode=liveness_mode)
+        if self._discard_stale_result():
+            return
         self._mark_verification_phase("first_result")
         if self._expire_soft_lock_verification_if_needed():
             return
@@ -1928,6 +2152,12 @@ class MajestyGuardDaemon:
         return "locked_passive"
 
     def _enter_soft_lock(self, reason: str) -> None:
+        gate = self._state_gate()
+        with gate.lock:
+            gate.bump()
+            self._enter_soft_lock_locked(reason)
+
+    def _enter_soft_lock_locked(self, reason: str) -> None:
         old = self.state
         self.state = State.SOFT_LOCK
         audit_log.record("soft_lock", reason=reason, frm=old.name)
@@ -1953,6 +2183,12 @@ class MajestyGuardDaemon:
             self._idle_check_deadline = 0.0
             self._write_idle_check_result("LOCKED")
 
+    def _park_idle_state(self) -> None:
+        gate = self._state_gate()
+        with gate.lock:
+            gate.bump()
+            self.state = State.IDLE
+
     def _clear_soft_lock(self, *, confidence: float, liveness: float) -> None:
         self._finish_verification_timing("owner_verified")
         self._soft_lock_verify_until = 0.0
@@ -1976,7 +2212,7 @@ class MajestyGuardDaemon:
             self._idle_check_deadline = 0.0
             self._release_camera()
             self._defer_input_idle_soft_lock()
-            self.state = State.IDLE
+            self._park_idle_state()
             log.info("[ClearSoftLock] Lock lifted — camera parked for next idle cycle")
             return
 
@@ -2220,6 +2456,12 @@ class MajestyGuardDaemon:
             service_ipc.broadcast_detection_result(result)
 
     def _transition(self, new_state: State) -> None:
+        gate = self._state_gate()
+        with gate.lock:
+            gate.bump()
+            self._transition_locked(new_state)
+
+    def _transition_locked(self, new_state: State) -> None:
         old = self.state
         self.state = new_state
         if old != new_state:
@@ -2243,6 +2485,7 @@ class MajestyGuardDaemon:
             self._owner_continuity_grace_frames = 0
             self.ipc.broadcast_state("scanning")
         elif new_state == State.ACTIVE:
+            self._unconfirmed_since = 0.0
             self._absent_frames = 0
             self._stranger_frames = 0
             self._active_reacquire_grace_frames = 0
@@ -2397,6 +2640,7 @@ if __name__ == "__main__":
             # Write UNLOCKED so monitor stops relaunching
             lock_file.write_text("UNLOCKED\n", encoding="utf-8")
             (_state_dir / "daemon.pid").unlink(missing_ok=True)
+            (_state_dir / _IDENTITY_RECORD).unlink(missing_ok=True)
             
             # Check if this was a clean exit
             is_clean_teardown = False

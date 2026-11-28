@@ -52,12 +52,12 @@ def test_workflow_test_script_documents_supervised_timing_targets():
 
 
 def test_soft_lock_document_preserves_door_lock_principle():
-    text = (ROOT / "docs" / "guides" / "LOCK_SCREEN_INTEGRATION.md").read_text(encoding="utf-8")
+    text = (ROOT / "docs" / "guides" / "INSTALL_AND_UPDATE.md").read_text(encoding="utf-8")
+    threat_model = (ROOT / "docs" / "SECURITY_THREAT_MODEL.md").read_text(encoding="utf-8")
 
-    assert "Music/audio: continues" in text
-    assert "Downloads: continues" in text
-    assert "Renders/builds: continues" in text
-    assert "LockWorkStation" in text
-    assert "HOSTILE_LOCK" in text
-    assert "Credential Provider" in text
-    assert "Smart App Control" in text
+    assert "Background applications can" in text
+    assert "continue running" in text
+    assert "user-space UI layer" in text
+    assert "Ctrl+Alt+Del remains controlled by Windows" in text
+    assert "Win+L" in threat_model
+    assert "Secure Desktop" in threat_model

@@ -1095,8 +1095,8 @@ class MajestyGuardDaemon:
 
         LockWorkStation returns as soon as the request is accepted; the lock engages
         asynchronously. Protection (the shield, lock_state.txt, this process) is only handed over
-        once the session lock is actually observed - by the WTS lock event, or by the input
-        desktop having left the user's desktop. Until then the soft lock stays authoritative.
+        once Windows reports a locked session through a WTS notification or session query.
+        Until then the soft lock stays authoritative.
         """
         if self.state == State.SYSTEM_LOCKED or windows_session_locked() is True:
             self._complete_windows_lock_handoff()
@@ -1114,7 +1114,7 @@ class MajestyGuardDaemon:
             return
         if windows_session_locked() is True:
             # The WTS event was missed but the lock is real.
-            log.info("[CMD] Windows lock observed via input desktop after missed event")
+            log.info("[CMD] Windows lock confirmed via session query after missed event")
             self._transition(State.SYSTEM_LOCKED)
             self._windows_lock_exit_pending = False
             self._complete_windows_lock_handoff()

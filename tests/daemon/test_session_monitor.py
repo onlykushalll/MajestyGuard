@@ -1,6 +1,38 @@
 from session_monitor import SessionEvent, SessionMonitor, decode_wts_session_event
 
 
+def test_windows_session_query_reads_only_a_valid_lock_flag(monkeypatch):
+    import ctypes
+    from ctypes import wintypes
+    from types import SimpleNamespace
+
+    from session_monitor import windows_session_locked
+
+    payload = (ctypes.c_int32 * 5)(1, 0, 7, 0, 1)
+    released = []
+    size = ctypes.sizeof(payload)
+
+    def query(server, session, info_class, buffer_out, size_out):
+        assert (server, session, info_class) == (None, 0xFFFFFFFF, 25)
+        ctypes.cast(buffer_out, ctypes.POINTER(ctypes.c_void_p))[0] = ctypes.addressof(payload)
+        ctypes.cast(size_out, ctypes.POINTER(wintypes.DWORD))[0] = size
+        return 1
+
+    def free(buffer):
+        released.append(buffer.value)
+
+    api = SimpleNamespace(WTSQuerySessionInformationW=query, WTSFreeMemory=free)
+    monkeypatch.setattr(ctypes, "windll", SimpleNamespace(wtsapi32=api), raising=False)
+    assert windows_session_locked() is False
+    payload[4] = 0
+    assert windows_session_locked() is True
+    payload[4] = -1
+    assert windows_session_locked() is None
+    size = 4
+    assert windows_session_locked() is None
+    assert released == [ctypes.addressof(payload)] * 4
+
+
 def test_wts_session_events_decode_to_daemon_events():
     assert decode_wts_session_event(0x7) == SessionEvent.SESSION_LOCK
     assert decode_wts_session_event(0x8) == SessionEvent.SESSION_UNLOCK

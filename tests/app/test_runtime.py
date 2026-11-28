@@ -758,18 +758,20 @@ def test_own_launch_reading_is_unaffected_by_identity_records(tmp_path):
 def test_stop_terminates_only_an_orphan_whose_identity_is_proven(tmp_path, monkeypatch):
     from app import process_identity
     killed = []
-    monkeypatch.setattr(process_identity, "_terminate_pid", lambda pid: killed.append(pid) or True)
+    monkeypatch.setattr(process_identity, "_terminate_windows_if_same",
+                        lambda pid, created: killed.append((pid, created)) or True)
     supervisor = _orphan_supervisor(tmp_path, locked=False, record="500:111", probe_table={500: 111})
 
     assert supervisor.stop() is True
-    assert killed == [500]
+    assert killed == [(500, 111)]
     assert not (tmp_path / "daemon.proc").exists()
 
 
 def test_stop_refuses_to_kill_a_bare_legacy_pid(tmp_path, monkeypatch):
     from app import process_identity
     killed = []
-    monkeypatch.setattr(process_identity, "_terminate_pid", lambda pid: killed.append(pid) or True)
+    monkeypatch.setattr(process_identity, "_terminate_windows_if_same",
+                        lambda pid, created: killed.append((pid, created)) or True)
     (tmp_path / "lock_state.txt").write_text("UNLOCKED\n", encoding="utf-8")
     (tmp_path / "daemon.pid").write_text("500", encoding="utf-8")
     supervisor = Supervisor(tmp_path, Path("python.exe"), tmp_path / "settings.json",
@@ -782,11 +784,23 @@ def test_stop_refuses_to_kill_a_bare_legacy_pid(tmp_path, monkeypatch):
 def test_stop_never_terminates_a_recycled_pid(tmp_path, monkeypatch):
     from app import process_identity
     killed = []
-    monkeypatch.setattr(process_identity, "_terminate_pid", lambda pid: killed.append(pid) or True)
+    monkeypatch.setattr(process_identity, "_terminate_windows_if_same",
+                        lambda pid, created: killed.append((pid, created)) or True)
     supervisor = _orphan_supervisor(tmp_path, locked=False, record="500:111", probe_table={500: 999})
 
     assert supervisor.stop() is True
     assert killed == []
+
+
+def test_stop_reports_unknown_orphan_as_unconfirmed_not_stopped(tmp_path, monkeypatch):
+    from app import process_identity
+
+    supervisor = _orphan_supervisor(tmp_path, locked=False, record="500:111", probe_table={})
+    monkeypatch.setattr(process_identity, "_pid_absent", lambda pid: False)
+
+    assert supervisor._orphan_state() == process_identity.UNKNOWN
+    assert supervisor.stop() is False
+    assert (tmp_path / "daemon.proc").read_text(encoding="utf-8") == "500:111"
 
 
 def test_known_dead_child_but_live_replacement_daemon_still_holds_the_lock(tmp_path):

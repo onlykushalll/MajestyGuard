@@ -44,26 +44,39 @@ def decode_wts_session_event(wparam: int) -> Optional[SessionEvent]:
 
 
 def windows_session_locked() -> Optional[bool]:
-    """Observe whether the console session is locked right now.
-
-    True when the input desktop is no longer the user's desktop (Winlogon: Windows lock or sign-in
-    screen), False when it is, None when this cannot be determined. A UAC prompt also moves input
-    to the secure desktop, so callers use this only to confirm a lock they asked for, or to
-    reconcile after missed events - never as the sole trigger to *release* protection.
-    """
+    """Query the current session's lock flag, not whether its input desktop is accessible."""
     try:
         import ctypes
+        from ctypes import wintypes
 
-        user32 = ctypes.windll.user32
-        user32.OpenInputDesktop.restype = ctypes.c_void_p
-        user32.OpenInputDesktop.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
-        user32.CloseDesktop.argtypes = [ctypes.c_void_p]
-        handle = user32.OpenInputDesktop(0, 0, 0x0100)  # DESKTOP_SWITCHDESKTOP
-        if not handle:
-            return True
-        user32.CloseDesktop(handle)
-        return False
-    except Exception:
+        # WTSINFOEXW prefix on supported Windows: its Data union is 8-byte aligned.
+        class SessionInfoPrefix(ctypes.Structure):
+            _fields_ = [
+                ("level", ctypes.c_uint32), ("padding", ctypes.c_uint32),
+                ("session_id", ctypes.c_uint32), ("state", ctypes.c_int32),
+                ("flags", ctypes.c_int32),
+            ]
+
+        api = ctypes.windll.wtsapi32
+        query = api.WTSQuerySessionInformationW
+        query.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.c_int,
+                          ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.DWORD)]
+        query.restype = wintypes.BOOL
+        free = api.WTSFreeMemory
+        free.argtypes = [ctypes.c_void_p]
+        free.restype = None
+        buffer, size = ctypes.c_void_p(), wintypes.DWORD()
+        if not query(None, 0xFFFFFFFF, 25, ctypes.byref(buffer), ctypes.byref(size)):
+            return None  # WTS_CURRENT_SESSION, WTSSessionInfoEx
+        try:
+            if not buffer or size.value < ctypes.sizeof(SessionInfoPrefix):
+                return None
+            info = SessionInfoPrefix.from_address(buffer.value)
+            return {0: True, 1: False}.get(info.flags) if info.level == 1 else None
+        finally:
+            if buffer:
+                free(buffer)
+    except (AttributeError, OSError, ValueError):
         return None
 
 
@@ -224,7 +237,7 @@ class SessionMonitor:
         return event
 
     def recheck_inferred_lock(self) -> Optional[SessionEvent]:
-        """A lock inferred from the probe may really be a UAC prompt; confirm it has not ended.
+        """Recheck until this queried lock ends or a session event supersedes it.
 
         A real WTS lock event is authoritative and never rechecked.
         """

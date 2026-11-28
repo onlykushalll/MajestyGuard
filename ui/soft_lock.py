@@ -41,11 +41,7 @@ try:
 except ModuleNotFoundError:
     from brand import paint_mark
 import tokens as _tok
-from session_probe import input_desktop_locked as _input_desktop_locked
 from tab_confirm import ACTION_LOCK, TabConfirmGate
-
-# How long the overlay waits for Windows' own lock to appear after LockWorkStation accepts the request.
-WINDOWS_LOCK_OBSERVE_S = 4.0
 
 try:  # liquid-glass lenses are optional: any failure keeps the flat paint
     import glass as _glass
@@ -1091,29 +1087,11 @@ class SoftLockOverlay(QWidget):
             )
             self._recover_after_windows_lock_failure()
             return
-        # The request was accepted, which is not the same as the console being locked: the lock
-        # engages asynchronously. Keep the overlay until Windows' lock is actually on screen.
-        self._await_windows_lock(time.monotonic() + WINDOWS_LOCK_OBSERVE_S)
-
-    def _await_windows_lock(self, deadline: float) -> None:
-        import logging
-
-        observed = _input_desktop_locked()
-        if observed is True:
-            # Windows now owns protection: only now tell the daemon and let go of the screen.
-            if self._on_windows_lock_used:
-                self._on_windows_lock_used()
-            self.hide()
-            self._lock_shown_at = None
-            return
-        if time.monotonic() < deadline:
-            QTimer.singleShot(100, lambda: self._await_windows_lock(deadline))
-            return
-        logging.getLogger("MajestyGuard.UI").error(
-            "Windows lock was requested but not observed within %.0fs - keeping the lock overlay up",
-            WINDOWS_LOCK_OBSERVE_S,
-        )
-        self._recover_after_windows_lock_failure()
+        # Acceptance is only a request. Keep showing the shield until the daemon
+        # publishes the state transition after Windows confirms the session lock.
+        if self._on_windows_lock_used:
+            self._on_windows_lock_used()
+        self.update()
 
     def _recover_after_windows_lock_failure(self) -> None:
         self._tab_gate.reset()
@@ -1321,12 +1299,10 @@ class SoftLockOverlay(QWidget):
         press = (max(0., 1.-(time.monotonic()-pressed_at)/.18)
                  if pressed_at is not None and not self._reduce_motion else 0.)
         cap.translate(0., 1.6*s*press)
-        primary = model.key == "SPACE" and mode == "idle"
-        painter.setBrush(self._ink(212) if primary else QColor(255, 255, 255, int(36 + 50*press)))
+        painter.setBrush(QColor(255, 255, 255, int(36 + 50*press)))
         painter.setPen(QPen(self._ink(int(95 * k)), 1.3))
         painter.drawRoundedRect(cap, 10.0 * s, 10.0 * s)
-        self._draw_text(painter, cap, model.key, cap_font,
-                        QColor(255, 255, 255) if primary else self._ink(int(225 * k), 1))
+        self._draw_text(painter, cap, model.key, cap_font, self._ink(int(225 * k), 1))
 
         pad_r = radius * 0.62 + (26.0 * s if mode == "busy" else 0.0)
         tx = cap.right() + 14.0 * s

@@ -368,9 +368,9 @@ def test_successful_verification_resets_the_failure_streak():
 
 
 def test_windows_lock_failure_keeps_overlay_up():
-    """Acceptance or rejection of the request must not hide the overlay."""
+    """The request handler must never hide the overlay, even on API acceptance."""
     source = (UI / "soft_lock.py").read_text(encoding="utf-8")
     body = source[source.index("def _use_windows_lock"):source.index("def getOverlayOpacity")]
     assert "requested = bool(ctypes.windll.user32.LockWorkStation())" in body
-    assert "elif self._on_windows_lock_used:" in body
-    assert "self.hide()" not in body and "_set_taskbar_visible" not in body
+    assert "self.hide()" not in body
+    assert "_uninstall_hooks" not in body

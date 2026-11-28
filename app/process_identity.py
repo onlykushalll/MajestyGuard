@@ -193,35 +193,77 @@ def terminate_if_same(
     """
     if pid <= 0 or created is None:
         return False
-    if (probe or creation_time)(pid) != created:
-        return False
-    return (kill or _terminate_pid)(pid)
-
-
-def _terminate_pid(pid: int) -> bool:
-    if hasattr(ctypes, "windll"):
-        try:
-            from ctypes import wintypes
-
-            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            kernel32.OpenProcess.restype = wintypes.HANDLE
-            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-            kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
-            kernel32.TerminateProcess.restype = wintypes.BOOL
-            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-            handle = kernel32.OpenProcess(_PROCESS_TERMINATE, False, int(pid))
-            if not handle:
-                return False
-            try:
-                return bool(kernel32.TerminateProcess(handle, 1))
-            finally:
-                kernel32.CloseHandle(handle)
-        except Exception:
+    if kill is not None:
+        if (probe or creation_time)(pid) != created:
             return False
-    try:
-        import signal
+        return kill(pid)
+    if hasattr(ctypes, "windll"):
+        return _terminate_windows_if_same(pid, created)
+    return _terminate_pid_if_same(pid, created, probe or creation_time)
 
-        os.kill(int(pid), signal.SIGTERM)
+
+def _terminate_windows_if_same(pid: int, created: int, *, kernel32=None) -> bool:
+    """Check identity and terminate through one handle, avoiding PID-reuse races."""
+    try:
+        from ctypes import wintypes
+
+        kernel32 = kernel32 or ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+        kernel32.GetProcessTimes.restype = wintypes.BOOL
+        kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        kernel32.TerminateProcess.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = kernel32.OpenProcess(
+            _PROCESS_QUERY_LIMITED_INFORMATION | _PROCESS_TERMINATE,
+            False,
+            int(pid),
+        )
+        if not handle:
+            return False
+        try:
+            started, exited, kernel, user = (wintypes.FILETIME() for _ in range(4))
+            if not kernel32.GetProcessTimes(
+                handle,
+                ctypes.byref(started),
+                ctypes.byref(exited),
+                ctypes.byref(kernel),
+                ctypes.byref(user),
+            ):
+                return False
+            actual = (int(started.dwHighDateTime) << 32) | int(started.dwLowDateTime)
+            if actual != int(created):
+                return False
+            return bool(kernel32.TerminateProcess(handle, 1))
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return False
+
+
+def _terminate_pid_if_same(
+    pid: int,
+    created: int,
+    probe: Callable[[int], Optional[int]],
+) -> bool:
+    """Portable best effort using a stable pidfd where supported; otherwise refuse to kill."""
+    import signal
+
+    pidfd_open = getattr(os, "pidfd_open", None)
+    pidfd_send_signal = getattr(signal, "pidfd_send_signal", None)
+    if pidfd_open is None or pidfd_send_signal is None or probe(pid) != created:
+        return False
+    try:
+        fd = pidfd_open(int(pid), 0)
+    except OSError:
+        return False
+    try:
+        if probe(pid) != created:
+            return False
+        pidfd_send_signal(fd, signal.SIGTERM)
         return True
     except OSError:
         return False
+    finally:
+        os.close(fd)

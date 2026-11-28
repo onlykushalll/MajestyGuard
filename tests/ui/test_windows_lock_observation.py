@@ -56,36 +56,10 @@ def overlay(monkeypatch, qapp):
     o.hide()
 
 
-def test_accepted_request_alone_keeps_the_overlay_and_does_not_tell_the_daemon(overlay, monkeypatch):
-    monkeypatch.setattr(soft_lock, "_input_desktop_locked", lambda: False)   # lock not on screen yet
+def test_accepted_request_notifies_daemon_without_releasing_overlay(overlay):
     overlay._use_windows_lock()
     assert overlay.isVisible()
-    assert overlay._told == []
-
-
-def test_overlay_lets_go_only_after_the_lock_is_observed(overlay, monkeypatch):
-    monkeypatch.setattr(soft_lock, "_input_desktop_locked", lambda: True)
-    overlay._await_windows_lock(deadline=soft_lock.time.monotonic() + 1.0)
     assert overlay._told == ["daemon"]
-    assert not overlay.isVisible()
-
-
-def test_lock_that_never_appears_takes_the_overlay_back(overlay, monkeypatch):
-    monkeypatch.setattr(soft_lock, "_input_desktop_locked", lambda: False)
-    recovered = []
-    monkeypatch.setattr(overlay, "_recover_after_windows_lock_failure", lambda: recovered.append(1))
-    overlay._await_windows_lock(deadline=soft_lock.time.monotonic() - 1.0)   # already past the deadline
-    assert recovered == [1]
-    assert overlay._told == []
-
-
-def test_unobservable_lock_fails_closed(overlay, monkeypatch):
-    monkeypatch.setattr(soft_lock, "_input_desktop_locked", lambda: None)
-    recovered = []
-    monkeypatch.setattr(overlay, "_recover_after_windows_lock_failure", lambda: recovered.append(1))
-    overlay._await_windows_lock(deadline=soft_lock.time.monotonic() - 1.0)
-    assert recovered == [1]
-    assert overlay._told == []
 
 
 def test_refused_request_recovers_immediately(overlay, monkeypatch):

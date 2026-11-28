@@ -69,16 +69,17 @@ def test_windows_request_keeps_screen_guarded_until_observed(monkeypatch, qapp, 
     monkeypatch.setattr(soft_lock.ctypes, "windll",
                         SimpleNamespace(user32=SimpleNamespace(LockWorkStation=lock_request)), raising=False)
     monkeypatch.setattr(soft_lock, "_uninstall_hooks", lambda: releases.append("unhook"))
+    monkeypatch.setattr(overlay, "_recover_after_windows_lock_failure", lambda: releases.append("recover"))
     monkeypatch.setattr(overlay, "isVisible", lambda: True)
     monkeypatch.setattr(overlay, "dissolve", lambda: releases.append("dissolve"))
     overlay._use_windows_lock()
-    assert releases == []
+    assert releases == ([] if accepted else ["recover"])
     assert requests == ([True, "reported"] if accepted else [True])
     if accepted:
         overlay._use_windows_lock()
         assert requests == [True, "reported"]
     overlay.apply_state(get_state("locked"))
-    assert releases == ["dissolve"]
+    assert releases == (["dissolve"] if accepted else ["recover", "dissolve"])
 
 
 def test_media_setting_defaults_to_stop_and_respects_explicit_opt_out(tmp_path, monkeypatch):

@@ -1,4 +1,5 @@
 """PID + creation-time identity: a recycled PID is not the daemon, and 'cannot tell' keeps protection."""
+import ctypes
 import os
 
 from app import process_identity as pi
@@ -50,6 +51,43 @@ def test_terminate_requires_a_recorded_creation_time_that_still_matches():
     assert killed == []
     assert pi.terminate_if_same(10, 555, probe=_probe({10: 555}), kill=kill) is True
     assert killed == [10]
+
+
+def test_windows_termination_checks_and_kills_through_the_same_handle(monkeypatch):
+    from ctypes import wintypes
+
+    calls = []
+
+    class Api:
+        def __init__(self, callback):
+            self.callback = callback
+
+        def __call__(self, *args):
+            return self.callback(*args)
+
+    class Kernel:
+        def __init__(self, start_time):
+            self.start_time = start_time
+            self.OpenProcess = Api(lambda access, inherit, pid: calls.append(("open", pid)) or 77)
+            self.GetProcessTimes = Api(self.get_times)
+            self.TerminateProcess = Api(lambda handle, code: calls.append(("terminate", handle)) or 1)
+            self.CloseHandle = Api(lambda handle: calls.append(("close", handle)) or 1)
+
+        def get_times(self, handle, created, exited, kernel, user):
+            calls.append(("times", handle))
+            value = ctypes.cast(created, ctypes.POINTER(wintypes.FILETIME)).contents
+            value.dwLowDateTime = self.start_time & 0xFFFFFFFF
+            value.dwHighDateTime = self.start_time >> 32
+            return 1
+
+    kernel = Kernel(0x123456789)
+    assert pi._terminate_windows_if_same(1234, 0x123456789, kernel32=kernel) is True
+    assert calls == [("open", 1234), ("times", 77), ("terminate", 77), ("close", 77)]
+
+    calls.clear()
+    kernel = Kernel(0x123456788)
+    assert pi._terminate_windows_if_same(1234, 0x123456789, kernel32=kernel) is False
+    assert calls == [("open", 1234), ("times", 77), ("close", 77)]
 
 
 def test_write_own_record_then_classify_live(tmp_path):

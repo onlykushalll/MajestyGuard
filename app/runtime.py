@@ -336,8 +336,10 @@ class Supervisor:
     def _stop_orphan(self) -> bool:
         """Stop a daemon we did not start, but only one whose identity is proven. True = nothing left."""
         state = self._orphan_state()
-        if state != process_identity.LIVE:
+        if state == process_identity.STALE:
             return True
+        if state == process_identity.UNKNOWN:
+            return False  # absence of a readable identity is not proof the worker is gone
         pid, created = self._daemon_record()
         if self.controls_locked():
             return False
@@ -355,6 +357,7 @@ class Supervisor:
         if self.controls_locked():
             return False
         process = self._process
+        owned_process = process is not None
         try:
             children = self._owned_daemon_children()
             if self.controls_locked():
@@ -387,9 +390,9 @@ class Supervisor:
             self._worker_children.clear()
             self._resume_after_enrollment = False
             self._last_recovery_at = None
-            # A daemon this Control Center did not start (it was running before us) is stopped
-            # only if its PID + creation time are proven; otherwise stop() reports failure.
-            return self._stop_orphan()
+            # A process launched and reaped by this Supervisor is accounted for. If this
+            # Supervisor adopted a pre-existing daemon, stop it only with proven identity.
+            return True if owned_process else self._stop_orphan()
 
     def _clear_lock_state(self) -> None:
         """After an allowed pause nothing can enforce a stale LOCKED marker."""

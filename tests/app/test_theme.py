@@ -35,3 +35,20 @@ def test_stylesheet_uses_theme_colours_and_has_no_placeholders():
         css = theme.build_style(t)
         assert t.accent_a in css and t.accent_b in css and t.text in css
         assert "HERO" not in css
+
+
+def test_save_choice_uses_pid_scoped_atomic_tmp_file(tmp_path, monkeypatch):
+    import os
+    seen_writes = []
+    orig_write_text = type(tmp_path).write_text
+
+    def tracking_write_text(self, *args, **kwargs):
+        seen_writes.append(self.name)
+        return orig_write_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(type(tmp_path), "write_text", tracking_write_text)
+    path = tmp_path / "appearance.json"
+    assert theme.save_choice(path, theme.EMBER) is True
+    assert seen_writes == [f"appearance.json.{os.getpid()}.tmp"]
+    assert list(tmp_path.glob("*.tmp")) == []
+    assert theme.load_choice(path) is theme.EMBER

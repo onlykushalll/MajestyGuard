@@ -37,33 +37,47 @@ def test_enhance_frame_returns_frame_shape_and_dtype():
     assert enhanced.dtype == frame.dtype
 
 
-def test_load_embeddings_array_loads_plaintext_and_dpapi(tmp_path):
+def test_load_embeddings_array_loads_plaintext_and_dpapi(tmp_path, monkeypatch):
     import io
+    import sys
+    import pytest
+    from types import SimpleNamespace
     from diagnostic_common import load_embeddings_array
-    
+
     arr = np.random.randn(5, 512).astype(np.float32)
     plain_path = tmp_path / "plain.npy"
     np.save(plain_path, arr)
-    loaded_plain = load_embeddings_array(plain_path)
+
+    # Strict default: plaintext gallery must fail closed when DPAPI decryption fails.
+    with pytest.raises(ValueError, match="Refusing to load unencrypted"):
+        load_embeddings_array(plain_path)
+
+    # Explicit opt-in permits legacy plaintext diagnostics.
+    loaded_plain = load_embeddings_array(plain_path, allow_plaintext=True)
     np.testing.assert_allclose(loaded_plain, arr, rtol=1e-5)
 
-    # Test DPAPI encryption if win32crypt is available
-    try:
-        import win32crypt
-        buf = io.BytesIO()
-        np.save(buf, arr)
-        encrypted = win32crypt.CryptProtectData(buf.getvalue(), "test", None, None, None, 0)
-        enc_path = tmp_path / "enc.npy"
-        enc_path.write_bytes(encrypted)
-        loaded_enc = load_embeddings_array(enc_path)
-        np.testing.assert_allclose(loaded_enc, arr, rtol=1e-5)
-    except Exception:
-        pass
+    # Encrypted DPAPI payload loads cleanly under default allow_plaintext=False.
+    buf = io.BytesIO()
+    np.save(buf, arr, allow_pickle=False)
+    monkeypatch.setitem(
+        sys.modules,
+        "win32crypt",
+        SimpleNamespace(
+            CryptUnprotectData=lambda data, *_args: ("emb", data[6:])
+            if data.startswith(b"DPAPI:")
+            else (_ for _ in ()).throw(ValueError("not dpapi"))
+        ),
+    )
+    enc_path = tmp_path / "enc.npy"
+    enc_path.write_bytes(b"DPAPI:" + buf.getvalue())
+    loaded_enc = load_embeddings_array(enc_path)
+    np.testing.assert_allclose(loaded_enc, arr, rtol=1e-5)
 
 
 def test_load_enrollment_metadata_reads_legacy_plaintext_and_dpapi(tmp_path, monkeypatch):
     import json
     import sys
+    import pytest
     from diagnostic_common import load_enrollment_metadata
 
     expected = {"profile": "robust", "selected_count": 12}
@@ -77,10 +91,14 @@ def test_load_enrollment_metadata_reads_legacy_plaintext_and_dpapi(tmp_path, mon
         return "metadata", data[6:]
 
     monkeypatch.setitem(sys.modules, "win32crypt", SimpleNamespace(CryptUnprotectData=unprotect))
+    with pytest.raises(ValueError, match="Refusing to load unencrypted"):
+        load_enrollment_metadata(legacy_path, allow_plaintext=False)
+
     encrypted_path = tmp_path / "encrypted.json"
     encrypted_path.write_bytes(b"DPAPI:" + json.dumps(expected).encode("utf-8"))
 
     assert load_enrollment_metadata(encrypted_path) == expected
+    assert load_enrollment_metadata(encrypted_path, allow_plaintext=False) == expected
 
 
 def test_resolve_resource_dir_finds_existing_repo_models():

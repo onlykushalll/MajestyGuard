@@ -15,7 +15,9 @@ if ($TaskName -ne "MajestyGuard_UserDaemon") {
 function Install-StartupFolderFallback {
     param(
         [string]$CommandName,
-        [string]$Command
+        [string]$PythonwExe,
+        [string]$DaemonScript,
+        [hashtable]$EnvironmentVars
     )
     $StartupDir = [Environment]::GetFolderPath("Startup")
     if (!(Test-Path $StartupDir)) {
@@ -23,18 +25,11 @@ function Install-StartupFolderFallback {
     }
     $Path = Join-Path $StartupDir $CommandName
 
-    # Split the one-liner command by '&&' to generate clean multi-line batch commands
     $lines = @("@echo off", "cd /d `"$Root`"")
-    $parts = $Command -split "&&"
-    foreach ($part in $parts) {
-        $trimmed = $part.Trim()
-        if ($trimmed.StartsWith("set ")) {
-            $lines += $trimmed
-        } elseif ($trimmed) {
-            # Prefix execution with 'start ""' to run pythonw asynchronously
-            $lines += "start `"`" $trimmed"
-        }
+    foreach ($key in ($EnvironmentVars.Keys | Sort-Object)) {
+        $lines += "set $key=$($EnvironmentVars[$key])"
     }
+    $lines += "start `"`" `"$PythonwExe`" `"$DaemonScript`""
 
     $Content = $lines -join "`r`n"
     Set-Content -LiteralPath $Path -Value $Content -Encoding ASCII
@@ -47,16 +42,20 @@ function Resolve-Pythonw {
     if ($Override) { $candidates += $Override }
     if ($env:MG_PYTHONW) { $candidates += $env:MG_PYTHONW }
     $candidates += (Join-Path $Root ".venv\Scripts\pythonw.exe")
-    $candidates += "C:\tmp\MajestyGuard\src\MajestyGuard.CVEngine\.venv\Scripts\pythonw.exe"
-    $python = Get-Command pythonw.exe -ErrorAction SilentlyContinue
+    $python = Get-Command pythonw.exe -CommandType Application -ErrorAction SilentlyContinue
     if ($python) { $candidates += $python.Source }
 
     foreach ($candidate in $candidates) {
-        if ($candidate -and (Test-Path $candidate)) {
-            return (Resolve-Path $candidate).Path
+        if (-not $candidate) { continue }
+        $full = [System.IO.Path]::GetFullPath($candidate)
+        if ($full.StartsWith("C:\tmp\", [System.StringComparison]::OrdinalIgnoreCase)) {
+            continue
+        }
+        if (Test-Path -LiteralPath $full -PathType Leaf) {
+            return (Resolve-Path -LiteralPath $full).Path
         }
     }
-    throw "pythonw.exe was not found. Set MG_PYTHONW or pass -PythonwPath."
+    throw "pythonw.exe was not found (C:\tmp paths are rejected). Set MG_PYTHONW or pass -PythonwPath."
 }
 
 if (!(Test-Path $Daemon)) {
@@ -81,6 +80,15 @@ if ($LASTEXITCODE -ne 0) {
     throw "Policy audit failed; startup task was not installed."
 }
 
+$StartupEnv = [ordered]@{
+    "MG_ENABLE_LOCK" = "0"
+    "MG_IDLE_TIMEOUT" = "60"
+    "MG_PASSIVE_FPS" = "0"
+    "MG_OVERLAY_WATCHDOG" = "1"
+    "MG_ENABLE_WHCDF_IPC" = "0"
+    "MG_ENABLE_SERVICE_IPC" = "0"
+    "MG_ADAFACE_FLIP_FUSION" = "1"
+}
 $Command = "set MG_ENABLE_LOCK=0&& set MG_IDLE_TIMEOUT=60&& set MG_PASSIVE_FPS=0&& set MG_OVERLAY_WATCHDOG=1&& set MG_ENABLE_WHCDF_IPC=0&& set MG_ENABLE_SERVICE_IPC=0&& set MG_ADAFACE_FLIP_FUSION=1&& `"$Pythonw`" `"$Daemon`""
 $InstalledMode = "ScheduledTask"
 try {
@@ -104,7 +112,7 @@ try {
 } catch {
     Write-Warning "Task Scheduler registration failed: $($_.Exception.Message)"
     $InstalledMode = "StartupFolder"
-    $FallbackPath = Install-StartupFolderFallback -CommandName $StartupCommandName -Command $Command
+    $FallbackPath = Install-StartupFolderFallback -CommandName $StartupCommandName -PythonwExe $Pythonw -DaemonScript $Daemon -EnvironmentVars $StartupEnv
     Write-Host "Installed Startup folder fallback: $FallbackPath"
 }
 

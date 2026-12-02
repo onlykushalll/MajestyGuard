@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import time
 
 import numpy as np
+import pytest
 
 from liveness_detector import LivenessDetector
 
@@ -192,3 +193,130 @@ def test_liveness_deferred_heavy_models_load_on_demand_in_score_full(monkeypatch
     det._ensure_heavy_models_loaded()
     assert det._heavy_models_loaded is True
     assert len(attn_calls) == 1
+
+
+def test_score_fast_does_not_bypass_score_full_warmup_cap(monkeypatch):
+    """Fast-path _frame_index increments must never bypass score_full's warm-up cap."""
+    det = LivenessDetector.__new__(LivenessDetector)
+    det._score_history = deque(maxlen=LivenessDetector._WINDOW)
+    det._frame_index = 0
+    det._last_smoothed_score = 0.0
+    det._last_smoothed_score_time = 0.0
+    det._eye_brightness_history = deque(maxlen=30)
+    det._blink_count = 0
+    det._blink_cooldown = 0
+    det._last_blink_frame = 0
+    det._in_blink = False
+    det._face_center_history = deque(maxlen=30)
+    det._frame_hashes = deque(maxlen=300)
+    det._duplicate_frame_count = 0
+    det._replay_flagged_at = None
+    det._replay_taint_decay_seconds = 300.0
+    det._landmark_ratios = deque(maxlen=20)
+    det._hist_history = deque(maxlen=15)
+    det._onnx_score_history = deque(maxlen=5)
+    det._depth_liveness = None
+    det._rppg = SimpleNamespace(has_signal=False, update=lambda frame, face: 0.5, reset=lambda: None)
+    det._attention = SimpleNamespace(score=lambda frame, face=None: 0.9, reset=lambda: None)
+    det._last_onnx_idx0 = float("nan")
+    det._last_onnx_idx1 = float("nan")
+    det._onnx_consecutive_failures = 0
+    det._last_layer_breakdown = {}
+    det._last_raw_roi = None
+    det._heavy_models_loaded = True
+
+    monkeypatch.setattr(
+        "liveness_detector.measure_face_quality",
+        lambda frame, face: SimpleNamespace(
+            score=0.95, sharpness=120.0, illumination_mean=128.0, height_frac=0.5, center_offset=0.1,
+        ),
+    )
+    det._extract_roi = lambda frame, face: np.full((128, 128, 3), 128, dtype=np.uint8)
+    det._replay_detection = lambda roi: 0.95
+    det._lbp_texture_score = lambda roi: 0.92
+    det._specular_score = lambda roi: 0.90
+    det._color_space_score = lambda roi: 0.92
+    det._moire_score = lambda roi: 0.90
+    det._temporal_blink_score = lambda frame, face: 0.90
+    det._boundary_score = lambda frame, face: 0.90
+    det._onnx_antispoof_score = lambda roi: 0.95
+    det._depth_geometry_score = lambda face: 0.90
+    det._histogram_consistency_score = lambda roi: 0.90
+
+    frame = np.full((160, 160, 3), 128, dtype=np.uint8)
+    face = FakeFace([20, 20, 140, 140])
+
+    for _ in range(10):
+        assert det.score_fast(frame, face) > 0.85
+    assert det._frame_index == 10
+    assert len(det._score_history) == 0
+
+    for _ in range(det._MIN_FRAMES_FOR_PASS - 1):
+        assert det.score_full(frame, face) <= 0.65 + 1e-9
+
+    assert det.score_full(frame, face) >= 0.70
+
+
+def test_resets_clear_attention_and_zero_last_raw_roi():
+    reset_calls = []
+    det = LivenessDetector.__new__(LivenessDetector)
+    det._score_history = deque([0.8], maxlen=30)
+    det._frame_index = 4
+    det._last_smoothed_score = 0.8
+    det._last_smoothed_score_time = 1.0
+    det._eye_brightness_history = deque([10.0], maxlen=30)
+    det._blink_count = 1
+    det._blink_cooldown = 1
+    det._last_blink_frame = 2
+    det._in_blink = True
+    det._face_center_history = deque([(1.0, 2.0)], maxlen=30)
+    det._frame_hashes = deque([b"\x01" * 8], maxlen=300)
+    det._duplicate_frame_count = 3
+    det._replay_flagged_at = 123.0
+    det._replay_taint_decay_seconds = 300.0
+    det._landmark_ratios = deque([[0.1, 0.2, 0.3]], maxlen=20)
+    det._hist_history = deque([np.ones(4, dtype=np.float32)], maxlen=15)
+    det._onnx_score_history = deque([0.9], maxlen=5)
+    det._last_layer_breakdown = {"lbp": 0.9}
+    det._rppg = SimpleNamespace(reset=lambda: None)
+    det._attention = SimpleNamespace(reset=lambda: reset_calls.append("reset"))
+    det._onnx_consecutive_failures = 2
+
+    roi_ref_a = np.full((16, 16, 3), 42, dtype=np.uint8)
+    det._last_raw_roi = roi_ref_a
+    det.reset_temporal_buffers()
+    assert reset_calls == ["reset"]
+    assert not np.any(roi_ref_a)
+    assert det._last_raw_roi is None
+    assert det._replay_flagged_at == 123.0
+
+    roi_ref_b = np.full((16, 16, 3), 77, dtype=np.uint8)
+    det._last_raw_roi = roi_ref_b
+    det.reset_session()
+    assert reset_calls == ["reset", "reset"]
+    assert not np.any(roi_ref_b)
+    assert det._last_raw_roi is None
+    assert det._replay_flagged_at is None
+
+
+def test_cmos_noise_cannot_reset_tripped_replay_or_excuse_sustained_replay():
+    det = LivenessDetector(model_dir="", defer_heavy_models=True)
+    rng = np.random.default_rng(7)
+    grad = np.linspace(20, 220, 128, dtype=np.uint8)
+    base = np.broadcast_to(grad[None, :, None], (128, 128, 3)).copy()
+
+    penalties = []
+    for _ in range(10):
+        noise = rng.integers(-3, 4, size=base.shape, dtype=np.int16)
+        noisy = np.clip(base.astype(np.int16) + noise, 0, 255).astype(np.uint8)
+        penalties.append(det._replay_detection(noisy))
+
+    assert penalties[0] == pytest.approx(0.95)
+    assert penalties[-1] < 0.3
+
+    det._replay_flagged_at = time.monotonic()
+    prev_dups = det._duplicate_frame_count
+    noisy_again = np.clip(base.astype(np.int16) + 2, 0, 255).astype(np.uint8)
+    p = det._replay_detection(noisy_again)
+    assert det._duplicate_frame_count > prev_dups
+    assert p < 0.3

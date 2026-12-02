@@ -84,21 +84,54 @@ def _default_process_lines() -> list[str]:
 
 
 def _find_daemon_pid(lines: list[str]) -> int | None:
+    """Find the daemon's ProcessId from wmic/PowerShell process listing output."""
+    import re
+
+    daemon_patterns = ("majestyguarddaemon.exe", "daemon/main.py", "mg_monitor.py")
+    pid_col_start: int | None = None
+    for line in lines:
+        if "processid" in line.lower():
+            match = re.search(r"ProcessId", line, re.IGNORECASE)
+            if match:
+                pid_col_start = match.start()
+            break
+
     for line in lines:
         low = line.lower()
         if "--enroll" in low or "--self-test" in low:
             continue
-        if "majestyguarddaemon.exe" in low or "daemon/main.py" in low.replace("\\", "/"):
-            for token in line.split():
-                if token.strip().isdigit():
-                    return int(token.strip())
+        norm = low.replace("\\", "/")
+        if not any(pat in norm for pat in daemon_patterns):
+            continue
+
+        if pid_col_start is not None:
+            pid_match = re.match(r"\s*(\d+)", line[pid_col_start:])
+            if pid_match:
+                return int(pid_match.group(1))
+
+        for token in reversed(line.split()):
+            stripped = token.strip()
+            if stripped.isdigit():
+                return int(stripped)
     return None
+
+
+def _schtasks_tool() -> str:
+    try:
+        return system_tool("schtasks")
+    except KeyError:
+        import win32api
+
+        directory = Path(win32api.GetSystemDirectory())
+        if not directory.is_absolute():
+            raise OSError("Windows did not return an absolute system directory")
+        return str(directory / "schtasks.exe")
 
 
 def _task_state() -> str:
     try:
         proc = subprocess.run(
-            ["schtasks", "/Query", "/TN", TASK_NAME, "/FO", "LIST"],
+            [_schtasks_tool(), "/Query", "/TN", TASK_NAME, "/FO", "LIST"],
             capture_output=True,
             text=True,
             timeout=5,
@@ -151,12 +184,19 @@ def _smart_app_control_status() -> str:
         proc = subprocess.run(command, capture_output=True, text=True, timeout=5, shell=False)
     except Exception as exc:
         return f"unknown ({exc})"
-    text = proc.stdout.lower()
-    if "verifiedandreputablepolicystate" in text and "2" in text:
-        return "on"
-    if "verifiedandreputablepolicystate" in text and "1" in text:
-        return "evaluation"
-    if "verifiedandreputablepolicystate" in text and "0" in text:
+    import re
+
+    match = re.search(
+        r"VerifiedAndReputablePolicyState\s*:\s*([012])",
+        proc.stdout,
+        re.IGNORECASE,
+    )
+    if match:
+        value = match.group(1)
+        if value == "2":
+            return "on"
+        if value == "1":
+            return "evaluation"
         return "off"
     return "unknown"
 
@@ -198,7 +238,8 @@ def collect_status(
     lines = list(_default_process_lines() if process_lines is None else process_lines)
     daemon_pid = _find_daemon_pid(lines)
     daemon_running = daemon_pid is not None
-    local_app_data = Path(env.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local")) / "MajestyGuard"
+    raw_local = (env.get("LOCALAPPDATA") or "").strip()
+    local_app_data = (Path(raw_local) if raw_local else (Path.home() / "AppData" / "Local")) / "MajestyGuard"
     log_path = local_app_data / "daemon.log"
     embeddings_path = local_app_data / "embeddings_v2.npy"
     lock_state = _read_lock_state(local_app_data)

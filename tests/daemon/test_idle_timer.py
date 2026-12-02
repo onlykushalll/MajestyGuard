@@ -58,4 +58,44 @@ def test_idle_monitor_resets_only_after_successful_owner_verification():
 
     monitor.note_owner_verified()
     monitor.poll_once()
+    # Face-only unlock leaves GetLastInputInfo stale; must not immediately re-fire.
+    assert events.empty()
+
+    # Advancing idle by another full timeout from verification baseline DOES fire.
+    idle["value"] = 120.0 + 90.0
+    monitor.poll_once()
     assert events.get_nowait()[0] == "IDLE_TIMEOUT"
+
+    # Real desktop input below timeout clears baseline and re-arms normally.
+    idle["value"] = 5.0
+    monitor.poll_once()
+    assert events.empty()
+    idle["value"] = 90.0
+    monitor.poll_once()
+    assert events.get_nowait()[0] == "IDLE_TIMEOUT"
+
+
+def test_idle_monitor_loop_survives_transient_poll_error():
+    import threading
+
+    calls = {"n": 0}
+    recovered = threading.Event()
+
+    def flaky_idle():
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("transient GetLastInputInfo glitch")
+        recovered.set()
+        return 0.0
+
+    monitor = IdleMonitor(
+        idle_timeout_s=30.0,
+        get_idle_seconds=flaky_idle,
+        emit=lambda *_a: None,
+        poll_interval_s=0.1,
+    )
+    monitor.start()
+    try:
+        assert recovered.wait(timeout=2.0) is True
+    finally:
+        monitor.stop()

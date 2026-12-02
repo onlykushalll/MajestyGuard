@@ -29,3 +29,51 @@ def test_status_reports_policy_and_daemon_process():
     assert "PID 1234" in text
     assert "MG_ENABLE_LOCK" in text
     assert "SAC:" in text or "Smart App Control:" in text
+
+
+def test_task_state_uses_system_schtasks_path_without_bare_command(monkeypatch):
+    import mg_status
+
+    called = {}
+
+    def fake_run(cmd, **_kw):
+        called["cmd"] = cmd
+        return type("Proc", (), {"returncode": 0, "stdout": "Status: Ready\n"})()
+
+    monkeypatch.setattr(mg_status.subprocess, "run", fake_run)
+    state = mg_status._task_state()
+    assert state == "Ready"
+    assert called["cmd"][0].lower().endswith("schtasks.exe")
+    assert ":" in called["cmd"][0]
+
+
+def test_collect_status_handles_empty_localappdata(monkeypatch):
+    from pathlib import Path
+    status = collect_status(env={"LOCALAPPDATA": ""}, process_lines=[])
+    assert Path(status["log_path"]).is_absolute()
+
+
+def test_find_daemon_pid_prefers_process_id_column_and_matches_monitor():
+    lines = [
+        "CommandLine                                                      Name         ProcessId",
+        r"C:\Python311\python.exe C:\MG\daemon\mg_monitor.py --idle 15     python.exe   4242",
+    ]
+    assert _find_daemon_pid(lines) == 4242
+
+
+def test_smart_app_control_status_matches_exact_policy_state_line(monkeypatch):
+    import mg_status
+
+    samples = [
+        ("PSPath : HKLM\\2\\Policy\nVerifiedAndReputablePolicyState : 0\n", "off"),
+        ("OtherField : 2\nVerifiedAndReputablePolicyState : 1\n", "evaluation"),
+        ("VerifiedAndReputablePolicyState : 2\n", "on"),
+        ("OtherField : 2\n", "unknown"),
+    ]
+    for stdout, expected in samples:
+        monkeypatch.setattr(
+            mg_status.subprocess,
+            "run",
+            lambda *_a, _out=stdout, **_kw: type("Proc", (), {"returncode": 0, "stdout": _out})(),
+        )
+        assert mg_status._smart_app_control_status() == expected

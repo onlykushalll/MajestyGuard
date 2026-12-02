@@ -34,6 +34,7 @@ MEDIAN_BEST_MIN = 0.45
 PER_TEMPLATE_MIN = 0.35
 FRACTION_MIN = 0.70
 KEEP_BACKUPS = 2
+EXPECTED_EMBEDDING_DIM = 512
 
 
 def refusal(reason: str) -> tuple[str, str]:
@@ -158,24 +159,30 @@ def check_continuity(
     if new is None:
         return Verdict(False, "invalid_new_gallery")
     status, old = read_gallery(existing_path, unprotect)
-    existing_path = Path(existing_path)
-    if status == "none" and not leftovers_exist(existing_path):
-        return Verdict(True, "first_enrollment")
-    if not (continuity_required() if required is None else required):
-        # The environment requests recovery. Only the writer's own challenge authorizes it.
-        try:
-            approved = (authorize_reset or authorize_reset_once)()
-        except Exception:
-            approved = False
-        return Verdict(bool(approved), "continuity_waived" if approved else "reset_not_authorized")
-    if status != "ok" or old.shape[1] != new.shape[1]:
-        return Verdict(False, "existing_unreadable")
-    best = (new @ old.T).max(axis=1)                    # each new template vs its closest old one
-    median = float(np.median(best))
-    fraction = float(np.mean(best >= PER_TEMPLATE_MIN))
-    if median >= MEDIAN_BEST_MIN and fraction >= FRACTION_MIN:
-        return Verdict(True, "continuity_ok", median, fraction)
-    return Verdict(False, "different_person", median, fraction)
+    try:
+        existing_path = Path(existing_path)
+        if status == "none" and not leftovers_exist(existing_path):
+            return Verdict(True, "first_enrollment")
+        if not (continuity_required() if required is None else required):
+            # The environment requests recovery. Only the writer's own challenge authorizes it.
+            try:
+                approved = (authorize_reset or authorize_reset_once)()
+            except Exception:
+                approved = False
+            return Verdict(bool(approved), "continuity_waived" if approved else "reset_not_authorized")
+        if status != "ok" or old is None or old.shape[1] != new.shape[1]:
+            return Verdict(False, "existing_unreadable")
+        best = (new @ old.T).max(axis=1)                    # each new template vs its closest old one
+        median = float(np.median(best))
+        fraction = float(np.mean(best >= PER_TEMPLATE_MIN))
+        if median >= MEDIAN_BEST_MIN and fraction >= FRACTION_MIN:
+            return Verdict(True, "continuity_ok", median, fraction)
+        return Verdict(False, "different_person", median, fraction)
+    finally:
+        if isinstance(new, np.ndarray) and new.flags.writeable:
+            new.fill(0)
+        if isinstance(old, np.ndarray) and old.flags.writeable:
+            old.fill(0)
 
 
 # ----------------------------------------------------------------------------- backups
@@ -208,15 +215,23 @@ def restore_latest_valid_backup(
     meta_path: Optional[Path] = None,
     *,
     unprotect: Optional[Unprotect] = None,
+    expected_dim: int = EXPECTED_EMBEDDING_DIM,
 ) -> Optional[Path]:
-    """Bring back the newest backup that decrypts and validates, but only if the live
+    """Bring back the newest backup that decrypts and validates (512-dim), but only if the live
     gallery is unusable. Returns the backup used, or None (live gallery fine / no good backup)."""
     gallery_path = Path(gallery_path)
-    status, _ = read_gallery(gallery_path, unprotect)
-    if status == "ok":
+    status, live_arr = read_gallery(gallery_path, unprotect)
+    live_valid = status == "ok" and live_arr is not None and live_arr.shape[1] == expected_dim
+    if isinstance(live_arr, np.ndarray) and live_arr.flags.writeable:
+        live_arr.fill(0)
+    if live_valid:
         return None
     for candidate in reversed(list_backups(gallery_path)):
-        if read_gallery(candidate, unprotect)[0] != "ok":
+        cand_status, cand_arr = read_gallery(candidate, unprotect)
+        cand_valid = cand_status == "ok" and cand_arr is not None and cand_arr.shape[1] == expected_dim
+        if isinstance(cand_arr, np.ndarray) and cand_arr.flags.writeable:
+            cand_arr.fill(0)
+        if not cand_valid:
             continue
         tmp = gallery_path.with_name(gallery_path.name + f".restore-{os.getpid()}.tmp")
         try:
@@ -250,13 +265,14 @@ def write_result(state_dir: Path, outcome: str, detail: str = "") -> bool:
     """outcome: 'ok' | 'rejected_different_person' | 'failed'. Never contains biometric data."""
     path = Path(state_dir) / RESULT_FILE
     payload = {"outcome": str(outcome)[:40], "detail": str(detail)[:160], "ts": round(time.time(), 3)}
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(path.name + ".tmp")
         tmp.write_text(json.dumps(payload), encoding="utf-8")
         os.replace(tmp, path)
         return True
     except OSError:
+        tmp.unlink(missing_ok=True)
         return False
 
 

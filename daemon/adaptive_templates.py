@@ -27,6 +27,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import math
 import os
 import time
 from pathlib import Path
@@ -87,12 +88,16 @@ class AdaptiveTemplateStore:
         protect: Optional[Protect] = None,
         unprotect: Optional[Protect] = None,
         clock: Callable[[], float] = time.time,
+        monotonic: Optional[Callable[[], float]] = None,
         enabled: bool = True,
         max_pool: int = MAX_POOL,
     ) -> None:
         self.enabled = bool(enabled)
         self._path = Path(path) if path else None
         self._clock = clock
+        self._monotonic = monotonic or (time.monotonic if clock is time.time else clock)
+        self._start_mono = float(self._monotonic())
+        self._last_added_mono: Optional[float] = None
         self._max_pool = max(1, int(max_pool))
         self._protect = protect
         self._unprotect = unprotect
@@ -106,6 +111,8 @@ class AdaptiveTemplateStore:
         self._fp = fingerprint(self._anchors) if len(rows) else ""
         self._pool: list[np.ndarray] = []
         self._added_at: list[float] = []
+        self._added_mono: list[Optional[float]] = []
+        self._session_mono_history: list[float] = []
         self._steady = 0
         if self.enabled:
             self._load()
@@ -159,9 +166,26 @@ class AdaptiveTemplateStore:
         if e is None or e.size != self._anchors.shape[1]:
             return False
         now = self._clock()
-        if self._added_at and now - self._added_at[-1] < MIN_GAP_S:
-            return False
-        if sum(1 for t in self._added_at if now - t < 86400.0) >= MAX_PER_DAY:
+        now_mono = float(self._monotonic())
+        if self._last_added_mono is not None:
+            if now_mono - self._last_added_mono < MIN_GAP_S:
+                return False
+        elif self._added_at:
+            last_wall = self._added_at[-1]
+            if last_wall <= now:
+                if now - last_wall < MIN_GAP_S:
+                    return False
+            elif now_mono - self._start_mono < MIN_GAP_S:
+                return False
+        persisted_recent = sum(
+            1 for t, m in zip(self._added_at, self._added_mono)
+            if m is None and now - t < 86400.0
+        )
+        session_recent = sum(
+            1 for tm in self._session_mono_history
+            if now_mono - tm < 86400.0
+        )
+        if persisted_recent + session_recent >= MAX_PER_DAY:
             return False
         if self._centroid is None or float(self._centroid @ e) < ANCHOR_CENTROID_MIN:
             return False
@@ -170,15 +194,28 @@ class AdaptiveTemplateStore:
             return False
         self._pool.append(e)
         self._added_at.append(now)
+        self._added_mono.append(now_mono)
+        self._session_mono_history.append(now_mono)
+        self._last_added_mono = now_mono
         while len(self._pool) > self._max_pool:
-            self._pool.pop(0)
+            evicted = self._pool.pop(0)
+            if isinstance(evicted, np.ndarray) and evicted.flags.writeable:
+                evicted.fill(0)
             self._added_at.pop(0)
+            if self._added_mono:
+                self._added_mono.pop(0)
         self._save()
         return True
 
     def clear(self) -> None:
+        for vec in self._pool:
+            if isinstance(vec, np.ndarray) and vec.flags.writeable:
+                vec.fill(0)
         self._pool.clear()
         self._added_at.clear()
+        self._added_mono.clear()
+        self._session_mono_history.clear()
+        self._last_added_mono = None
         self._steady = 0
         if self._path is not None:
             try:
@@ -190,28 +227,43 @@ class AdaptiveTemplateStore:
     def _save(self) -> None:
         if self._path is None or self._protect is None:
             return
+        tmp = self._path.with_name(f"{self._path.name}.{os.getpid()}.tmp")
+        pool_arr: Optional[np.ndarray] = None
         try:
+            pool_arr = np.stack(self._pool)
             buf = io.BytesIO()
-            np.savez(buf, pool=np.stack(self._pool), added=np.asarray(self._added_at, dtype=np.float64),
+            np.savez(buf, pool=pool_arr, added=np.asarray(self._added_at, dtype=np.float64),
                      fp=np.frombuffer(self._fp.encode(), dtype=np.uint8))
             blob = self._protect(buf.getvalue())
-            tmp = self._path.with_name(self._path.name + ".tmp")
             tmp.write_bytes(blob)
             os.replace(tmp, self._path)
         except Exception:
             pass          # losing the pool is harmless; it simply regrows
+        finally:
+            if isinstance(pool_arr, np.ndarray) and pool_arr.flags.writeable:
+                pool_arr.fill(0)
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def _load(self) -> None:
         if self._path is None or self._unprotect is None or not self._path.is_file():
             return
         try:
             raw = self._unprotect(self._path.read_bytes())
-            z = np.load(io.BytesIO(raw), allow_pickle=False)
-            if bytes(z["fp"].tobytes()).decode() != self._fp:
-                self.clear()                      # anchors changed (re-enrolled): start over
-                return
-            pool = np.asarray(z["pool"], dtype=np.float32)
-            added = [float(t) for t in z["added"]]
+            with np.load(io.BytesIO(raw), allow_pickle=False) as z:
+                fp_raw = bytes(z["fp"].tobytes())
+                try:
+                    fp = fp_raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    self.clear()
+                    return
+                if fp != self._fp:
+                    self.clear()                      # anchors changed (re-enrolled): start over
+                    return
+                pool = np.asarray(z["pool"], dtype=np.float32)
+                added = [float(t) for t in z["added"]]
             if pool.ndim != 2 or pool.shape[1] != self._anchors.shape[1] or len(added) != len(pool):
                 self.clear()
                 return
@@ -219,12 +271,15 @@ class AdaptiveTemplateStore:
             for row, t in zip(pool, added):
                 u = _unit(row)
                 # Re-apply the drift guard on load: a tampered file cannot smuggle a stranger in.
-                if u is None or t > now + 3600.0 or float(self._centroid @ u) < ANCHOR_CENTROID_MIN:
+                if u is None or not math.isfinite(t) or t > now + 3600.0 or float(self._centroid @ u) < ANCHOR_CENTROID_MIN:
                     continue
                 self._pool.append(u)
                 self._added_at.append(t)
+                self._added_mono.append(None)
             self._pool = self._pool[-self._max_pool:]
             self._added_at = self._added_at[-self._max_pool:]
+            self._added_mono = self._added_mono[-self._max_pool:]
         except Exception:
             self._pool.clear()
             self._added_at.clear()
+            self._added_mono.clear()

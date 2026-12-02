@@ -1,7 +1,7 @@
 """Qt-free policy for acknowledging deliberate owner-verification requests."""
 from __future__ import annotations
 
-from typing import Protocol
+from typing import Any, Optional, Protocol
 
 from states import get_state
 
@@ -19,6 +19,8 @@ def request_verification_with_feedback(
     shield: _StateTarget | None,
     island: _StateTarget,
     source: str,
+    *,
+    pipe_reader: Optional[Any] = None,
 ) -> bool:
     """Show a local, still-locked verifying state after one accepted command.
 
@@ -28,6 +30,9 @@ def request_verification_with_feedback(
     """
     if not command_writer.verify_requested(source):
         return False
+
+    if pipe_reader is not None and hasattr(pipe_reader, "invalidate_state_cache"):
+        pipe_reader.invalidate_state_cache()
 
     verifying = get_state("verifying_lock", detail="Starting secure check")
     if shield is not None:

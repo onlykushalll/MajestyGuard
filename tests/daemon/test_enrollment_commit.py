@@ -225,3 +225,23 @@ def test_build_metadata_has_no_embeddings_and_records_coverage():
     assert meta["pruned_count"] == 3 and meta["captured_count"] == 55
     assert meta["thresholds"]["liveness"] >= 0.70
     assert meta["min_angle_count"] == len(meta["angles"]) > 0
+
+
+def test_enrollment_write_mutex_fails_closed_when_createmutex_returns_null(monkeypatch):
+    import ctypes
+    from types import SimpleNamespace
+
+    fake_k32 = SimpleNamespace(
+        CreateMutexW=type(
+            "FakeFn", (), {"argtypes": None, "restype": None, "__call__": lambda self, *a: 0}
+        )(),
+        WaitForSingleObject=SimpleNamespace(argtypes=None, restype=None),
+        ReleaseMutex=SimpleNamespace(argtypes=None, restype=None),
+        CloseHandle=SimpleNamespace(argtypes=None, restype=None),
+    )
+    monkeypatch.setattr(ecm.sys, "platform", "win32")
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *a, **k: fake_k32)
+
+    with pytest.raises(OSError, match="Failed to create enrollment commit mutex"):
+        with ecm._enrollment_write_mutex():
+            pass

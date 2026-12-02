@@ -88,3 +88,60 @@ def test_module_api_respects_the_env_switch(monkeypatch, tmp_path):
     monkeypatch.setattr(audit_log, "_default", None)
     assert audit_log.record("lock") is False
     monkeypatch.setattr(audit_log, "_default", None)
+
+
+def test_rejects_nan_and_resumes_past_4kb_and_checks_seq_continuity(tmp_path):
+    path = tmp_path / "audit.log"
+    log = AuditLog(path)
+    assert log.record("bad", score=float("nan")) is False
+    assert not path.exists()
+
+    assert log.record("start")
+    big_detail = {"k" + str(i): "v" * 100 for i in range(60)}
+    assert log.record("big", **big_detail)
+    assert path.stat().st_size > 4096
+
+    resumed = AuditLog(path)
+    assert resumed.record("after")
+    ok, count, msg = verify_chain(path, expected_first_prev=GENESIS)
+    assert ok and count == 3, msg
+
+    lines = _lines(path)
+    rec = json.loads(lines[2])
+    rec["seq"] = 99
+    rec.pop("hash")
+    prev = json.loads(lines[1])["hash"]
+    rec["prev"] = prev
+    body = {k: rec[k] for k in ("seq", "ts", "event", "detail")}
+    rec["hash"] = audit_log._digest(prev, body)
+    lines[2] = json.dumps(rec, sort_keys=True, separators=(",", ":"))
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    ok_gap, _, msg_gap = verify_chain(path, expected_first_prev=GENESIS)
+    assert not ok_gap and "seq" in msg_gap
+
+    empty = tmp_path / "empty.log"
+    empty.write_text("", encoding="utf-8")
+    assert verify_chain(empty, expected_first_prev=GENESIS)[0] is False
+
+
+def test_rotation_handles_permission_error_without_dropping_records(tmp_path, monkeypatch):
+    from pathlib import Path as _Path
+
+    path = tmp_path / "audit.log"
+    backup = tmp_path / "audit.log.1"
+    log = AuditLog(path, max_bytes=120)
+    assert log.record("start", pad="a" * 60)
+    backup.write_text("locked-reader", encoding="utf-8")
+
+    orig_unlink = _Path.unlink
+
+    def busy_unlink(self, *args, **kwargs):
+        if self == backup:
+            raise PermissionError("file in use")
+        return orig_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(_Path, "unlink", busy_unlink)
+    assert log.record("next", pad="b" * 60) is True
+    assert backup.read_text(encoding="utf-8") == "locked-reader"
+    ok, count, msg = verify_chain(path, expected_first_prev=GENESIS)
+    assert ok and count == 2, msg

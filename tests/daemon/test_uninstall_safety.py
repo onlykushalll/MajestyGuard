@@ -59,3 +59,13 @@ def test_uninstall_whatif_runs_without_admin_and_does_not_remove_local_appdata(t
     assert result.returncode == 0, result.stderr + result.stdout
     assert marker.read_text(encoding="utf-8") == "keep"
     assert "Preserving user data" in result.stdout
+
+
+def test_uninstall_validates_install_path_and_edits_hosts_conditionally():
+    text = (ROOT / "Uninstall.ps1").read_text(encoding="utf-8")
+    assert "function Test-SafeUninstallDirectory" in text
+    assert "function Test-NoReparseAncestor" in text
+    assert "ReparsePoint" in text
+    assert "Remove-Item -LiteralPath $INSTALL_DIR" in text
+    assert "if ($filteredLines.Count -lt $rawLines.Count)" in text
+    assert "[string]$UserLocalAppData" in text

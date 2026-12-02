@@ -32,10 +32,31 @@ class LASTINPUTINFO(ctypes.Structure):
     ]
 
 
+def _configure_idle_prototypes() -> None:
+    if not hasattr(ctypes, "windll"):
+        return
+    try:
+        get_last_input = ctypes.windll.user32.GetLastInputInfo
+        if hasattr(get_last_input, "argtypes"):
+            get_last_input.argtypes = [ctypes.POINTER(LASTINPUTINFO)]
+            get_last_input.restype = wintypes.BOOL
+        get_tick_count = ctypes.windll.kernel32.GetTickCount
+        if hasattr(get_tick_count, "argtypes"):
+            get_tick_count.argtypes = []
+            get_tick_count.restype = wintypes.DWORD
+    except Exception:
+        pass
+
+
+_configure_idle_prototypes()
+
+
 def get_idle_seconds() -> float:
     """Return seconds since the last local keyboard or mouse input.
     Uses unsigned 32-bit modular arithmetic to prevent signed c_int overflow
     after 24.85 days of uptime and 49.7-day DWORD wraparound."""
+    if not hasattr(ctypes, "windll"):
+        return 0.0
     info = LASTINPUTINFO()
     info.cbSize = ctypes.sizeof(LASTINPUTINFO)
     if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info)):
@@ -92,7 +113,9 @@ class IdleMonitor:
         self.poll_interval_s = max(0.1, float(poll_interval_s))
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        self._lock = threading.Lock()
         self._fired = False
+        self._idle_baseline: Optional[float] = None
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -108,16 +131,36 @@ class IdleMonitor:
 
     def poll_once(self) -> None:
         idle_seconds = float(self.get_idle_seconds())
-        if idle_seconds < self.idle_timeout_s:
-            self._fired = False
-            return
-        if self._fired:
-            return
-        self._fired = True
+        with self._lock:
+            if idle_seconds < self.idle_timeout_s:
+                self._fired = False
+                self._idle_baseline = None
+                return
+            if self._idle_baseline is not None:
+                if (idle_seconds + 1.0) < self._idle_baseline:
+                    self._idle_baseline = None
+                elif (idle_seconds - self._idle_baseline) < self.idle_timeout_s:
+                    return
+            if self._fired:
+                return
+            self._fired = True
+            self._idle_baseline = None
         self.emit("IDLE_TIMEOUT", idle_seconds)
 
     def note_owner_verified(self) -> None:
-        self._fired = False
+        """Reset fired state and anchor an idle baseline so face-only unlock
+        does not immediately re-fire IDLE_TIMEOUT while desktop input stays stale."""
+        try:
+            current_idle = max(0.0, float(self.get_idle_seconds()))
+        except Exception:
+            current_idle = None
+        with self._lock:
+            self._fired = False
+            self._idle_baseline = (
+                current_idle
+                if current_idle is not None and current_idle >= self.idle_timeout_s
+                else None
+            )
 
     def note_overlay_input(self) -> None:
         """Overlay input is consumed by the lock surface and does not rearm idle."""
@@ -125,5 +168,8 @@ class IdleMonitor:
 
     def _loop(self) -> None:
         while not self._stop.is_set():
-            self.poll_once()
+            try:
+                self.poll_once()
+            except Exception:
+                log.exception("IdleMonitor.poll_once() failed; continuing")
             self._stop.wait(self.poll_interval_s)

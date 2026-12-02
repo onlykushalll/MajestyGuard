@@ -307,10 +307,10 @@ class VirtualCameraDetector:
                         finally:
                             key.Close()
 
-                        friendly_lower = (friendly or "").lower()
+                        friendly_lower = (friendly or "").strip().lower()
                         # Only block if we can tie the CLSID to the active camera
-                        if camera_name and friendly_lower:
-                            cam_lower = camera_name.lower()
+                        cam_lower = (camera_name or "").strip().lower()
+                        if cam_lower and friendly_lower:
                             if cam_lower in friendly_lower or friendly_lower in cam_lower:
                                 logger.warning(
                                     "Active camera '%s' matches virtual CLSID %s (%s)",
@@ -344,7 +344,7 @@ class VirtualCameraDetector:
                 devices = json.loads(result.stdout)
                 if isinstance(devices, dict):
                     devices = [devices]
-                if camera_index < len(devices):
+                if 0 <= camera_index < len(devices):
                     name = (devices[camera_index].get("Name") or "").lower()
                     if "windows virtual camera" in name:
                         return False  # Windows 11 software camera confirmed
@@ -436,17 +436,19 @@ class VirtualCameraDetector:
     def _get_camera_name(self, camera_index: int) -> Optional[str]:
         """
         Get the friendly name of the camera at the given index.
-        Uses wmic as the primary source (fast, no PS startup overhead).
-        Falls back to PowerShell DeviceInformation if wmic fails.
+        Uses pnputil / wmic / PowerShell DeviceInformation.
+        Never falls back to names[0] when camera_index is out of range.
         """
+        if camera_index < 0:
+            return None
+
         # Primary (MG-D-06 live fix): pnputil — see _enumerate_pnputil_cameras.
         entries = self._enumerate_pnputil_cameras()
         if entries:
             names = [desc for desc, _instance in entries]
-            if camera_index < len(names):
+            if 0 <= camera_index < len(names):
                 return names[camera_index]
-            if names:
-                return names[0]  # best guess if index is off
+            return None
 
         # Primary: wmic — fast, ~100ms, no PS startup cost
         try:
@@ -461,10 +463,10 @@ class VirtualCameraDetector:
                 for line in result.stdout.splitlines()
                 if line.startswith("Name=") and line.split("=", 1)[1].strip()
             ]
-            if camera_index < len(names):
+            if 0 <= camera_index < len(names):
                 return names[camera_index]
             if names:
-                return names[0]  # best guess if index is off
+                return None
         except Exception:
             pass
 
@@ -481,7 +483,7 @@ class VirtualCameraDetector:
                 capture_output=True, text=True, timeout=3
             )
             names = [n.strip() for n in result.stdout.strip().splitlines() if n.strip()]
-            if camera_index < len(names):
+            if 0 <= camera_index < len(names):
                 return names[camera_index]
         except Exception:
             pass
@@ -494,16 +496,18 @@ class VirtualCameraDetector:
         Physical cameras: USB\\VID_XXXX&PID_XXXX...
         Virtual cameras:  ROOT\\OBSVIRTUALCAMERA or SWD\\MSLOOP etc.
         """
-        if not camera_name:
+        cam_lower = (camera_name or "").strip().lower()
+        if not cam_lower:
             return None
 
         # Primary (MG-D-06 live fix): pnputil instance ID — the bus prefix
         # (USB\, PCI\ vs ROOT\, SW\) carries the same physical/virtual
         # semantics as a SetupAPI hardware ID, without depending on wmic
         # or a working PowerShell context. See _enumerate_pnputil_cameras.
-        cam_lower = camera_name.lower()
         for desc, instance in self._enumerate_pnputil_cameras():
-            desc_lower = desc.lower()
+            desc_lower = (desc or "").strip().lower()
+            if not desc_lower:
+                continue
             if cam_lower in desc_lower or desc_lower in cam_lower:
                 return instance
 
@@ -526,13 +530,13 @@ class VirtualCameraDetector:
             if isinstance(devices, dict):
                 devices = [devices]
 
-            name_lower = camera_name.lower()
-
             for device in devices:
-                fn = (device.get("FriendlyName") or "").lower()
+                fn = (device.get("FriendlyName") or "").strip().lower()
+                if not fn:
+                    continue
                 hw = device.get("HardwareID")
 
-                if name_lower in fn or fn in name_lower:
+                if cam_lower in fn or fn in cam_lower:
                     if isinstance(hw, list) and hw:
                         return hw[0]
                     elif isinstance(hw, str):

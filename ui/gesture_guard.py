@@ -13,11 +13,13 @@ crashed lock cannot leave the user's gestures permanently disabled.
 """
 from __future__ import annotations
 
+import ctypes
+from ctypes import wintypes
 import json
 import logging
 import os
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Callable, Dict, Optional
 
 SUBKEY = r"Software\Microsoft\Windows\CurrentVersion\PrecisionTouchPad"
 NAMES = (
@@ -27,7 +29,53 @@ NAMES = (
     "FourFingerUp", "FourFingerDown", "FourFingerLeft", "FourFingerRight",
 )
 _NOTHING = 0
+_HWND_BROADCAST = 0xFFFF
+_WM_SETTINGCHANGE = 0x001A
+_SMTO_ABORTIFHUNG = 0x0002
+_SPI_SETTOUCHPADPARAMETERS = 0x00AF
 log = logging.getLogger(__name__)
+
+
+def notify_touchpad_settings_changed() -> bool:
+    """Broadcast WM_SETTINGCHANGE so Precision Touchpad settings refresh live."""
+    try:
+        user32 = ctypes.windll.user32
+        send_timeout = user32.SendMessageTimeoutW
+        try:
+            send_timeout.argtypes = [
+                wintypes.HWND,
+                wintypes.UINT,
+                ctypes.c_size_t,
+                wintypes.LPCWSTR,
+                wintypes.UINT,
+                wintypes.UINT,
+                ctypes.POINTER(ctypes.c_size_t),
+            ]
+            send_timeout.restype = ctypes.c_ssize_t
+        except AttributeError:
+            pass
+        delivered = False
+        for wparam, section in (
+            (0, SUBKEY),
+            (0, "PrecisionTouchPad"),
+            (_SPI_SETTOUCHPADPARAMETERS, "Control Panel\\Mouse"),
+        ):
+            result = ctypes.c_size_t(0)
+            ok = send_timeout(
+                _HWND_BROADCAST,
+                _WM_SETTINGCHANGE,
+                wparam,
+                section,
+                _SMTO_ABORTIFHUNG,
+                200,
+                ctypes.byref(result),
+            )
+            if ok:
+                delivered = True
+        return delivered
+    except Exception:
+        log.debug("Touchpad WM_SETTINGCHANGE broadcast failed", exc_info=True)
+        return False
 
 
 class WinRegistry:
@@ -57,6 +105,9 @@ class WinRegistry:
         except FileNotFoundError:
             pass
 
+    def notify(self) -> None:
+        notify_touchpad_settings_changed()
+
 
 def default_restore_path() -> Path:
     base = os.environ.get("LOCALAPPDATA", os.environ.get("ProgramData", r"C:\ProgramData"))
@@ -64,9 +115,15 @@ def default_restore_path() -> Path:
 
 
 class GestureGuard:
-    def __init__(self, registry=None, restore_path: Optional[Path] = None) -> None:
+    def __init__(
+        self,
+        registry=None,
+        restore_path: Optional[Path] = None,
+        notify: Optional[Callable[[], None]] = None,
+    ) -> None:
         self._reg = registry if registry is not None else WinRegistry()
         self._path = Path(restore_path) if restore_path is not None else default_restore_path()
+        self._notify = notify
         self._saved: Optional[Dict[str, Optional[int]]] = None
 
     @property
@@ -89,6 +146,7 @@ class GestureGuard:
             self._saved = saved
             for name in NAMES:
                 self._reg.set(name, _NOTHING)
+            self._notify_settings_changed()
             return True
         except Exception:
             log.warning("Could not apply gesture settings", exc_info=True)
@@ -100,6 +158,7 @@ class GestureGuard:
         if self._saved is None:
             return False
         ok = self._apply(self._saved)
+        self._notify_settings_changed()
         if ok:
             self._saved = None
             self._remove_restore_file()
@@ -117,11 +176,21 @@ class GestureGuard:
         if not leftover:
             return False
         ok = self._apply(leftover)
+        self._notify_settings_changed()
         if ok:
             self._remove_restore_file()
         return ok
 
     # ----------------------------------------------------------------- helpers
+    def _notify_settings_changed(self) -> None:
+        try:
+            if self._notify is not None:
+                self._notify()
+            elif hasattr(self._reg, "notify"):
+                self._reg.notify()
+        except Exception:
+            log.debug("GestureGuard settings refresh notification failed", exc_info=True)
+
     def _apply(self, saved: Dict[str, Optional[int]]) -> bool:
         ok = True
         for name, value in saved.items():
@@ -137,6 +206,7 @@ class GestureGuard:
     def _restore_quietly(self) -> None:
         if self._saved is not None:
             restored = self._apply(self._saved)
+            self._notify_settings_changed()
             self._saved = None
             if restored:
                 self._remove_restore_file()

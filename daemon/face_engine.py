@@ -129,9 +129,13 @@ class _PureOnnxBuffaloApp:
                     rec_path = rp
 
             if det_path and os.path.exists(det_path):
+                if not _verify_model_tofu(det_path):
+                    raise RuntimeError(f"Model integrity check failed for {det_path}")
                 self._det_model = get_model(det_path, providers=self.providers)
                 self._det_model.prepare(ctx_id=ctx_id, input_size=det_size)
             if rec_path and os.path.exists(rec_path):
+                if not _verify_model_tofu(rec_path):
+                    raise RuntimeError(f"Model integrity check failed for {rec_path}")
                 self._rec_model = get_model(rec_path, providers=self.providers)
                 self._rec_model.prepare(ctx_id=ctx_id)
                 self.models["recognition"] = self._rec_model
@@ -154,7 +158,11 @@ class _PureOnnxBuffaloApp:
                 if self._rec_model is not None and kps is not None:
                     M = _umeyama_similarity_2d(kps, _ARCFACE_112_DST)
                     chip = cv2.warpAffine(img, M, (112, 112), borderValue=0.0)
-                    emb = self._rec_model.get_feat(chip).flatten()
+                    try:
+                        emb = self._rec_model.get_feat(chip).flatten()
+                    finally:
+                        if isinstance(chip, np.ndarray) and chip.flags.writeable:
+                            chip.fill(0)
                 elif self._rec_model is not None:
                     emb = np.zeros(EMBEDDING_DIM, dtype=np.float32)
                 face = _PureOnnxFace(bbox, kps, det_score, emb if emb is not None else np.zeros(EMBEDDING_DIM, dtype=np.float32))
@@ -203,22 +211,63 @@ def _model_hashes_manifest_path() -> str:
     return os.path.join(base, "MajestyGuard", "model_hashes.json")
 
 
-def _verify_model_tofu(model_path: str) -> bool:
-    """True if model_path's SHA-256 matches its pinned (or newly pinned)
-    manifest entry; False (refuse to load) on mismatch or read error."""
-    key = os.path.normcase(os.path.abspath(model_path))
-    if key in _TOFU_VERIFIED:
-        return True
+def _reference_manifest_path() -> str:
+    return str(resolve_resource_dir("models") / "model_hashes.reference.json")
+
+
+def _load_reference_model_hashes() -> Optional[dict[str, str]]:
+    """Load the shipped model reference SHA-256 manifest, failing closed on error."""
+    ref_manifest_path = _reference_manifest_path()
     try:
-        # Usually already computed by model_prehash's background threads.
-        actual = model_prehash.digest_for(model_path)
-    except OSError as exc:
+        with open(ref_manifest_path, "r", encoding="utf-8") as rfh:
+            ref_data = json.load(rfh)
+    except (OSError, ValueError) as exc:
         logger.critical(
-            "Model integrity check failed to read %s: %s - refusing to load",
-            model_path,
+            "MODEL INTEGRITY FAILURE: cannot read reference manifest %s (%s) - failing closed",
+            ref_manifest_path,
             exc,
         )
-        return False
+        return None
+    if not isinstance(ref_data, dict) or not ref_data:
+        logger.critical(
+            "MODEL INTEGRITY FAILURE: reference manifest %s is empty or invalid - failing closed",
+            ref_manifest_path,
+        )
+        return None
+    normalized: dict[str, str] = {}
+    for k, v in ref_data.items():
+        if isinstance(k, str) and isinstance(v, str) and v.strip():
+            normalized[k] = v.strip()
+    if not normalized:
+        logger.critical(
+            "MODEL INTEGRITY FAILURE: reference manifest %s contains no valid entries - failing closed",
+            ref_manifest_path,
+        )
+        return None
+    return normalized
+
+
+def _reference_hash_for_path(model_path: str, ref_data: dict[str, str]) -> Optional[str]:
+    basename = os.path.basename(model_path)
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    relpath = None
+    try:
+        relpath = os.path.relpath(model_path, repo_root).replace("\\", "/")
+    except ValueError:
+        relpath = None
+    if relpath and relpath in ref_data:
+        return ref_data[relpath]
+    return ref_data.get(basename)
+
+
+def _verify_model_digest(
+    model_path: str,
+    actual: str,
+    *,
+    allow_unlisted: Optional[bool] = None,
+) -> bool:
+    """Verify an already-computed SHA-256 digest against the reference manifest and local pin."""
+    key = os.path.normcase(os.path.abspath(model_path))
     if os.environ.get("MG_ALLOW_UNPINNED_MODELS", "0") == "1":
         logger.warning(
             "MG_ALLOW_UNPINNED_MODELS=1: skipping TOFU pin check for %s",
@@ -226,50 +275,77 @@ def _verify_model_tofu(model_path: str) -> bool:
         )
         _TOFU_VERIFIED.add(key)
         return True
+
+    ref_data = _load_reference_model_hashes()
+    if ref_data is None:
+        return False
+
+    ref_hash = _reference_hash_for_path(model_path, ref_data)
+    if ref_hash is not None:
+        if ref_hash.lower() != actual.lower():
+            logger.critical(
+                "MODEL INTEGRITY FAILURE: %s sha256=%s does not match "
+                "shipped reference hash=%s - refusing to load",
+                model_path, actual, ref_hash,
+            )
+            return False
+    else:
+        unlisted_allowed = (
+            allow_unlisted
+            if allow_unlisted is not None
+            else os.environ.get("MG_ALLOW_UNLISTED_MODELS", "0") == "1"
+        )
+        if not unlisted_allowed:
+            logger.critical(
+                "MODEL INTEGRITY FAILURE: %s is not listed in reference manifest - "
+                "refusing unlisted model without MG_ALLOW_UNLISTED_MODELS=1",
+                model_path,
+            )
+            return False
+
     manifest_path = _model_hashes_manifest_path()
-    manifest = {}
-    try:
-        with open(manifest_path, "r", encoding="utf-8") as fh:
-            loaded = json.load(fh)
-        if isinstance(loaded, dict):
-            manifest = loaded
-    except (OSError, ValueError):
-        manifest = {}
+    manifest: dict[str, str] = {}
+    if os.path.exists(manifest_path):
+        try:
+            with open(manifest_path, "r", encoding="utf-8") as fh:
+                loaded = json.load(fh)
+        except (OSError, ValueError) as exc:
+            logger.critical(
+                "MODEL INTEGRITY FAILURE: corrupt model hash manifest %s (%s) - refusing to load",
+                manifest_path,
+                exc,
+            )
+            return False
+        if not isinstance(loaded, dict):
+            logger.critical(
+                "MODEL INTEGRITY FAILURE: invalid model hash manifest %s - refusing to load",
+                manifest_path,
+            )
+            return False
+        manifest = loaded
+
     pinned = manifest.get(key)
     if pinned is None:
-        # Check against shipped reference manifest to close first-use TOFU gap
-        ref_manifest_path = str(resolve_resource_dir("models") / "model_hashes.reference.json")
-        try:
-            with open(ref_manifest_path, "r", encoding="utf-8") as rfh:
-                ref_data = json.load(rfh)
-            basename = os.path.basename(model_path)
-            relpath = os.path.relpath(
-                model_path,
-                os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-            ).replace("\\", "/")
-            ref_hash = ref_data.get(basename) or ref_data.get(relpath)
-            if ref_hash is not None and ref_hash.lower() != actual.lower():
-                logger.critical(
-                    "MODEL INTEGRITY FAILURE: %s sha256=%s does not match "
-                    "shipped reference hash=%s - refusing to load",
-                    model_path, actual, ref_hash,
-                )
-                return False
-        except Exception:
-            pass
         manifest[key] = actual
+        tmp_manifest = f"{manifest_path}.{os.getpid()}.tmp"
         try:
             os.makedirs(os.path.dirname(manifest_path), exist_ok=True)
-            with open(manifest_path, "w", encoding="utf-8") as fh:
+            with open(tmp_manifest, "w", encoding="utf-8") as fh:
                 json.dump(manifest, fh, indent=2, sort_keys=True)
+            os.replace(tmp_manifest, manifest_path)
             logger.info("pinned model hash (TOFU): %s -> %s", model_path, actual)
         except OSError as exc:
+            try:
+                if os.path.exists(tmp_manifest):
+                    os.unlink(tmp_manifest)
+            except OSError:
+                pass
             logger.warning(
                 "Failed to persist model hash manifest %s: %s", manifest_path, exc
             )
         _TOFU_VERIFIED.add(key)
         return True
-    if pinned == actual:
+    if str(pinned).lower() == actual.lower():
         _TOFU_VERIFIED.add(key)
         return True
     logger.critical(
@@ -285,18 +361,77 @@ def _verify_model_tofu(model_path: str) -> bool:
     return False
 
 
-def _verify_model_pack_tofu(model_dir: str) -> bool:
-    """TOFU-verify every *.onnx under model_dir (recursively) - the
-    insightface buffalo_l pack (det_10g.onnx / w600k_r50.onnx / ...)."""
+def _verify_model_tofu(model_path: str, *, allow_unlisted: Optional[bool] = None) -> bool:
+    """True if model_path's SHA-256 matches the shipped reference manifest and local pin;
+    False (fail-closed) on mismatch, corrupt/missing reference manifest, unlisted model
+    without explicit opt-in, or read error."""
+    key = os.path.normcase(os.path.abspath(model_path))
+    if key in _TOFU_VERIFIED:
+        return True
+    try:
+        # Usually already computed by model_prehash's background threads.
+        actual = model_prehash.digest_for(model_path)
+    except OSError as exc:
+        logger.critical(
+            "Model integrity check failed to read %s: %s - refusing to load",
+            model_path,
+            exc,
+        )
+        return False
+    return _verify_model_digest(model_path, actual, allow_unlisted=allow_unlisted)
+
+
+def _read_verified_onnx_bytes(
+    model_path: str,
+    *,
+    allow_unlisted: Optional[bool] = None,
+) -> Optional[bytes]:
+    """Read model_path once, verify its in-memory SHA-256, and return bytes (TOCTOU-free)."""
+    try:
+        with open(model_path, "rb") as fh:
+            data = fh.read()
+    except OSError as exc:
+        logger.critical(
+            "Model integrity check failed to read %s: %s - refusing to load",
+            model_path,
+            exc,
+        )
+        return None
+    actual = hashlib.sha256(data).hexdigest()
+    if not _verify_model_digest(model_path, actual, allow_unlisted=allow_unlisted):
+        return None
+    return data
+
+
+def _verify_model_pack_tofu(model_dir: str, *, require_models: bool = False) -> bool:
+    """Verify every *.onnx under model_dir (recursively)."""
+    allow_download = (
+        os.environ.get("MG_ALLOW_MODEL_DOWNLOAD", "0") == "1"
+        or os.environ.get("MG_ALLOW_UNPINNED_MODELS", "0") == "1"
+    )
     if not model_dir or not os.path.isdir(model_dir):
-        return True  # nothing to verify yet; loader behaves as before
+        if require_models and not allow_download:
+            logger.critical(
+                "Model pack directory missing (%r) and runtime download is disabled - refusing to initialize",
+                model_dir,
+            )
+            return False
+        return True
     model_prehash.start(model_dir)  # hash every file in parallel (no-op if already queued)
+    onnx_files: list[str] = []
     for dirpath, _dirnames, filenames in os.walk(model_dir):
         for filename in sorted(filenames):
-            if not filename.lower().endswith(".onnx"):
-                continue
-            if not _verify_model_tofu(os.path.join(dirpath, filename)):
-                return False
+            if filename.lower().endswith(".onnx"):
+                onnx_files.append(os.path.join(dirpath, filename))
+    if require_models and not onnx_files and not allow_download:
+        logger.critical(
+            "No ONNX models found in %s and runtime download is disabled - refusing to initialize",
+            model_dir,
+        )
+        return False
+    for onnx_path in onnx_files:
+        if not _verify_model_tofu(onnx_path):
+            return False
     return True
 
 _ARCFACE_112_DST = np.array(
@@ -445,10 +580,21 @@ class FaceEngine:
         self._open_camera_on_initialize = open_camera
         self._app: Optional[FaceAnalysis] = None
         self._aux_model_dir = liveness_model_dir or model_dir
-        self._liveness = LivenessDetector(
-            model_dir=liveness_model_dir or model_dir,
-            defer_heavy_models=defer_heavy_liveness,
-        )
+        self._aux_models_verified = _verify_model_pack_tofu(self._aux_model_dir)
+        if self._aux_models_verified:
+            self._liveness = LivenessDetector(
+                model_dir=self._aux_model_dir,
+                defer_heavy_models=defer_heavy_liveness,
+            )
+        else:
+            logger.critical(
+                "Auxiliary model pack integrity verification failed for %s - refusing to load auxiliary liveness models",
+                self._aux_model_dir,
+            )
+            self._liveness = LivenessDetector(
+                model_dir="",
+                defer_heavy_models=True,
+            )
         self._adaface_session = None
         self._adaface_input_name = "input"
         self._adaface_flip_fusion_enabled = os.environ.get("MG_ADAFACE_FLIP_FUSION", "1") != "0"
@@ -523,10 +669,15 @@ class FaceEngine:
         try:
             logger.info("Loading InsightFace buffalo_l model from: %s", self.model_dir)
 
-            # MG-D-05: TOFU-verify every ONNX file in the model pack
-            # directory BEFORE InsightFace loads any of them. A swapped
-            # model file is refused fail-closed.
-            if not _verify_model_pack_tofu(self.model_dir):
+            # MG-D-05: verify both primary and auxiliary model packs BEFORE
+            # InsightFace/LivenessDetector loads any ONNX file. Fail closed.
+            if not getattr(self, "_aux_models_verified", True):
+                logger.error(
+                    "Auxiliary model pack TOFU verification failed in __init__ for %s - refusing to initialize",
+                    self._aux_model_dir,
+                )
+                return False
+            if not _verify_model_pack_tofu(self.model_dir, require_models=True):
                 logger.error(
                     "Model pack TOFU verification failed for %s - refusing to initialize",
                     self.model_dir,
@@ -574,10 +725,8 @@ class FaceEngine:
                 )
                 self._app.prepare(ctx_id=0, det_size=self._det_size)
 
-            # MG-D-05: pin (TOFU) any models InsightFace just auto-downloaded
-            # on a first run (the pre-check above saw an empty directory).
-            # Files verified moments ago are skipped via the in-process cache.
-            if not _verify_model_pack_tofu(self.model_dir):
+            # MG-D-05: verify any models downloaded when MG_ALLOW_MODEL_DOWNLOAD=1.
+            if not _verify_model_pack_tofu(self.model_dir, require_models=True):
                 logger.error(
                     "Model pack TOFU verification failed for %s - refusing to initialize",
                     self.model_dir,
@@ -776,6 +925,8 @@ class FaceEngine:
             frame = self._read_frame()
 
         if frame is None or self._is_obstructed(frame):
+            if frame is not None:
+                self._zero_frame(frame)
             self._reset_recognition_smoother()
             return FrameResult(
                 face_count=0, primary_user_present=False,
@@ -786,273 +937,263 @@ class FaceEngine:
             )
 
         orig_frame = frame
+        enhanced_frame: Optional[np.ndarray] = None
+        faces: list = []
 
-        # ── CLAHE lighting enhancement (+12% accuracy in <50 lux) ──
-        prep_started = time.perf_counter() if profile else 0.0
-        frame = self._enhance_frame(frame)
+        try:
+            # ── CLAHE lighting enhancement (+12% accuracy in <50 lux) ──
+            prep_started = time.perf_counter() if profile else 0.0
+            frame = self._enhance_frame(orig_frame)
+            enhanced_frame = frame
 
-        # ── Face detection ────────────────────────────────────────────
-        detect_started = time.perf_counter() if profile else 0.0
-        faces = self._app.get(frame)
-        select_started = time.perf_counter() if profile else 0.0
-        if profile and not faces:
-            logger.info("[PipelineTiming] preprocessing_ms=%.2f detect_embed_ms=%.2f",
-                        (detect_started - prep_started) * 1000, (select_started - detect_started) * 1000)
-        raw_face_count = len(faces)
+            # ── Face detection ────────────────────────────────────────────
+            detect_started = time.perf_counter() if profile else 0.0
+            faces = self._app.get(frame)
+            select_started = time.perf_counter() if profile else 0.0
+            if profile and not faces:
+                logger.info("[PipelineTiming] preprocessing_ms=%.2f detect_embed_ms=%.2f",
+                            (detect_started - prep_started) * 1000, (select_started - detect_started) * 1000)
+            raw_face_count = len(faces)
 
-        if raw_face_count == 0:
-            self._reset_recognition_smoother()
-            if frame is not orig_frame:
-                self._zero_frame(orig_frame)
-            self._zero_frame(frame)
-            return FrameResult(
-                face_count=0, primary_user_present=False,
-                recognition_score=0.0, liveness_score=0.0,
-                liveness_passed=False, virtual_camera_detected=False,
-                camera_obstructed=False,
-                raw_face_count=raw_face_count,
-                inference_ms=(time.perf_counter() - t_start) * 1000,
-            )
+            if raw_face_count == 0:
+                self._reset_recognition_smoother()
+                return FrameResult(
+                    face_count=0, primary_user_present=False,
+                    recognition_score=0.0, liveness_score=0.0,
+                    liveness_passed=False, virtual_camera_detected=False,
+                    camera_obstructed=False,
+                    raw_face_count=raw_face_count,
+                    inference_ms=(time.perf_counter() - t_start) * 1000,
+                )
 
-        # Select one processing candidate, then run liveness only on that face.
-        primary_face, selection_meta = self._select_processing_face(frame, faces)
-        if primary_face is None:
-            self._reset_recognition_smoother()
-            self._zero_face_data(faces)
-            if frame is not orig_frame:
-                self._zero_frame(orig_frame)
-            self._zero_frame(frame)
-            return FrameResult(
-                face_count=0,
-                primary_user_present=False,
-                recognition_score=0.0,
-                liveness_score=0.0,
-                liveness_passed=False,
-                virtual_camera_detected=False,
-                camera_obstructed=False,
-                raw_face_count=raw_face_count,
-                inference_ms=(time.perf_counter() - t_start) * 1000,
-            )
+            # Select one processing candidate, then run liveness only on that face.
+            primary_face, selection_meta = self._select_processing_face(frame, faces)
+            if primary_face is None:
+                self._reset_recognition_smoother()
+                return FrameResult(
+                    face_count=0,
+                    primary_user_present=False,
+                    recognition_score=0.0,
+                    liveness_score=0.0,
+                    liveness_passed=False,
+                    virtual_camera_detected=False,
+                    camera_obstructed=False,
+                    raw_face_count=raw_face_count,
+                    inference_ms=(time.perf_counter() - t_start) * 1000,
+                )
 
-        if raw_face_count > 1:
+            if raw_face_count > 1:
+                logger.debug(
+                    "Selected face from %d raw detections via %s "
+                    "(candidate_owner_score=%.3f, sticky_iou=%.2f, kalman_iou=%.2f)",
+                    raw_face_count,
+                    selection_meta["reason"],
+                    selection_meta["candidate_owner_score"],
+                    selection_meta["sticky_iou"],
+                    selection_meta["predicted_iou"],
+                )
+
+            face_count = 1
+            quality_score = self._frame_quality(frame, primary_face)
+            face_height_frac, face_center_offset = self._face_geometry(frame, primary_face)
+            selected_face_score = self._primary_face_candidate_score(frame, primary_face)
+            if quality_score < self._min_frame_quality:
+                self._reset_recognition_smoother()
+                logger.debug(
+                    "Frame quality too low (%.2f < %.2f, face_h=%.2f, center=%.2f) - skipping",
+                    quality_score, self._min_frame_quality, face_height_frac, face_center_offset,
+                )
+                return FrameResult(
+                    face_count=face_count,
+                    primary_user_present=False,
+                    recognition_score=0.0,
+                    liveness_score=0.0,
+                    liveness_passed=False,
+                    virtual_camera_detected=False,
+                    camera_obstructed=False,
+                    raw_face_count=raw_face_count,
+                    frame_quality=quality_score,
+                    face_height_frac=face_height_frac,
+                    face_center_offset=face_center_offset,
+                    selected_face_score=selected_face_score,
+                    selection_reason=selection_meta["reason"],
+                    candidate_owner_score=selection_meta["candidate_owner_score"],
+                    sticky_iou=selection_meta["sticky_iou"],
+                    predicted_iou=selection_meta["predicted_iou"],
+                    inference_ms=(time.perf_counter() - t_start) * 1000,
+                )
+
+            liveness_started = time.perf_counter() if profile else 0.0
+            liveness_score = self._score_liveness(frame, primary_face, liveness_mode=liveness_mode)
+            match_started = time.perf_counter() if profile else 0.0
+            liveness_passed = liveness_score >= self.liveness_threshold
+
+            # Track consecutive liveness passes for consensus
+            if liveness_passed:
+                self._consecutive_liveness += 1
+            else:
+                self._consecutive_liveness = 0
+
+            # ── Recognition ───────────────────────────────────────────────
+            primary_user_present = False
+            best_score           = 0.0
+            best_template_index  = -1
+            smoothed_score       = 0.0
+            presence_confidence  = 0.0
+
+            if self._enrolled_matrix is not None:
+                cached_scores = getattr(primary_face, "_cached_identity_scores", None)
+                if cached_scores is not None:
+                    best_score, best_template_index, top3_mean = cached_scores
+                    query_embedding = getattr(primary_face, "_cached_norm_emb", None)
+                else:
+                    cached_emb = getattr(primary_face, "_cached_norm_emb", None)
+                    if cached_emb is not None:
+                        query_embedding = cached_emb
+                    else:
+                        query_embedding = self._normalize_embedding(self._get_best_embedding(frame, primary_face))
+                        if query_embedding is not None:
+                            primary_face._cached_norm_emb = query_embedding
+                    if query_embedding is not None:
+                        best_score, best_template_index, top3_mean, anchor_best = self._score_vs_enrolled(query_embedding)
+                        primary_face._anchor_best = anchor_best
+                        primary_face._cached_identity_scores = (best_score, best_template_index, top3_mean)
+
+                if query_embedding is None:
+                    self._reset_recognition_smoother()
+                    self._consecutive_matches = 0
+                    self._consecutive_liveness = 0
+                    self._last_recognition_score = 0.0
+                else:
+                    if (
+                        liveness_passed
+                        and self._adaface_session is None
+                        and getattr(self, "_adaface_flip_fusion_enabled", True)
+                        and 0.64 <= best_score < self.recognition_threshold
+                    ):
+                        fused_emb = self._try_arcface_flip_fusion(frame, primary_face, query_embedding)
+                        if fused_emb is not None:
+                            fused_scores = self._enrolled_matrix @ fused_emb
+                            fused_idx = int(np.argmax(fused_scores))
+                            fused_best = float(np.clip(fused_scores[fused_idx], 0.0, 1.0))
+                            if fused_best > best_score:
+                                best_score = fused_best
+                                best_template_index = fused_idx
+                                k = min(3, len(fused_scores))
+                                top3_mean = float(np.mean(np.partition(fused_scores, -k)[-k:]))
+
+                    self._last_recognition_score = best_score
+
+                    if liveness_passed:
+                        smoothed_score = self._update_recognition_smoother(
+                            best_score,
+                            quality_score,
+                            liveness_passed,
+                        )
+                        presence_confidence = self._presence_confidence(
+                            score=best_score,
+                            smoothed_score=smoothed_score,
+                            quality=quality_score,
+                            liveness_passed=liveness_passed,
+                            selection_reason=selection_meta["reason"],
+                            sticky_iou=selection_meta["sticky_iou"],
+                            predicted_iou=selection_meta["predicted_iou"],
+                            top3_mean=top3_mean,
+                        )
+
+                        # Multi-frame consensus: require N consecutive frames with
+                        # both recognition match AND liveness pass before declaring present
+                        if best_score >= self.recognition_threshold:
+                            self._consecutive_matches += 1
+                        else:
+                            self._consecutive_matches = 0
+                            self._consecutive_liveness = 0  # L-3: reset both counters together
+
+                        fast_track_pass = (
+                            self._consecutive_matches >= 2 and
+                            self._consecutive_liveness >= 2 and
+                            best_score >= 0.84 and
+                            liveness_score >= 0.76 and
+                            quality_score >= 0.55
+                        )
+                        primary_user_present = (
+                            (self._consecutive_matches >= self._consensus_threshold and
+                             self._consecutive_liveness >= self._consensus_threshold) or
+                            fast_track_pass
+                        )
+                        if self._should_refresh_owner_track(best_score, liveness_passed, selection_meta["reason"]):
+                            self._remember_owner(primary_face)
+                        self._offer_adaptive_template(
+                            query_embedding, primary_face, primary_user_present, liveness_score,
+                            quality_score, raw_face_count, liveness_mode,
+                        )
+                    else:
+                        self._consecutive_matches = 0
+                        self._consecutive_liveness = 0
+                        if self._is_borderline_liveness_jitter(liveness_score, quality_score):
+                            smoothed_score = self._recognition_ewma if self._recognition_ewma_ready else 0.0
+                            presence_confidence = min(
+                                max(best_score, smoothed_score),
+                                max(0.0, self.recognition_threshold - 1e-3),
+                            )
+                        else:
+                            self._reset_recognition_smoother()
+            else:
+                self._reset_recognition_smoother()
+                self._consecutive_matches = 0
+                self._consecutive_liveness = 0  # L-3: no embeddings = reset both
+
+            inference_ms = (time.perf_counter() - t_start) * 1000
+            if profile:
+                logger.info(
+                    "[PipelineTiming] preprocessing_ms=%.2f detect_embed_ms=%.2f selection_quality_ms=%.2f "
+                    "liveness_ms=%.2f match_finalize_ms=%.2f",
+                    (detect_started-prep_started)*1000, (select_started-detect_started)*1000,
+                    (liveness_started-select_started)*1000, (match_started-liveness_started)*1000,
+                    (time.perf_counter()-match_started)*1000,
+                )
             logger.debug(
-                "Selected face from %d raw detections via %s "
-                "(candidate_owner_score=%.3f, sticky_iou=%.2f, kalman_iou=%.2f)",
-                raw_face_count,
-                selection_meta["reason"],
-                selection_meta["candidate_owner_score"],
-                selection_meta["sticky_iou"],
+                "Frame: faces=%d raw_faces=%d user=%s score=%.3f liveness=%.3f "
+                "smooth=%.3f presence=%.3f quality=%.2f face_h=%.2f center=%.2f reason=%s candidate=%.3f "
+                "sticky_iou=%.2f kalman_iou=%.2f template=%d (%dms)",
+                face_count, raw_face_count, primary_user_present, best_score, liveness_score,
+                smoothed_score, presence_confidence, quality_score, face_height_frac, face_center_offset,
+                selection_meta["reason"], selection_meta["candidate_owner_score"], selection_meta["sticky_iou"],
                 selection_meta["predicted_iou"],
+                best_template_index, inference_ms,
             )
 
-        face_count = 1
-        quality_score = self._frame_quality(frame, primary_face)
-        face_height_frac, face_center_offset = self._face_geometry(frame, primary_face)
-        selected_face_score = self._primary_face_candidate_score(frame, primary_face)
-        if quality_score < self._min_frame_quality:
-            self._reset_recognition_smoother()
-            logger.debug(
-                "Frame quality too low (%.2f < %.2f, face_h=%.2f, center=%.2f) - skipping",
-                quality_score, self._min_frame_quality, face_height_frac, face_center_offset,
-            )
-            self._zero_face_data(faces)
-            if frame is not orig_frame:
-                self._zero_frame(orig_frame)
-            self._zero_frame(frame)
             return FrameResult(
                 face_count=face_count,
-                primary_user_present=False,
-                recognition_score=0.0,
-                liveness_score=0.0,
-                liveness_passed=False,
+                primary_user_present=primary_user_present,
+                recognition_score=best_score,
+                liveness_score=liveness_score,
+                liveness_passed=liveness_passed,
                 virtual_camera_detected=False,
                 camera_obstructed=False,
+                inference_ms=inference_ms,
                 raw_face_count=raw_face_count,
                 frame_quality=quality_score,
                 face_height_frac=face_height_frac,
                 face_center_offset=face_center_offset,
                 selected_face_score=selected_face_score,
+                best_template_index=best_template_index,
                 selection_reason=selection_meta["reason"],
                 candidate_owner_score=selection_meta["candidate_owner_score"],
                 sticky_iou=selection_meta["sticky_iou"],
                 predicted_iou=selection_meta["predicted_iou"],
-                inference_ms=(time.perf_counter() - t_start) * 1000,
+                smoothed_recognition_score=smoothed_score,
+                presence_confidence=presence_confidence,
+                replay_suspected=(
+                    self._liveness.replay_flagged_this_session()
+                    if hasattr(self._liveness, "replay_flagged_this_session") else False
+                ),
             )
-
-        liveness_started = time.perf_counter() if profile else 0.0
-        liveness_score = self._score_liveness(frame, primary_face, liveness_mode=liveness_mode)
-        match_started = time.perf_counter() if profile else 0.0
-        liveness_passed = liveness_score >= self.liveness_threshold
-
-        # Track consecutive liveness passes for consensus
-        if liveness_passed:
-            self._consecutive_liveness += 1
-        else:
-            self._consecutive_liveness = 0
-
-        # ── Recognition ───────────────────────────────────────────────
-        primary_user_present = False
-        best_score           = 0.0
-        best_template_index  = -1
-        smoothed_score       = 0.0
-        presence_confidence  = 0.0
-
-        if self._enrolled_matrix is not None:
-            cached_scores = getattr(primary_face, "_cached_identity_scores", None)
-            if cached_scores is not None:
-                best_score, best_template_index, top3_mean = cached_scores
-                query_embedding = getattr(primary_face, "_cached_norm_emb", None)
-            else:
-                cached_emb = getattr(primary_face, "_cached_norm_emb", None)
-                if cached_emb is not None:
-                    query_embedding = cached_emb
-                else:
-                    query_embedding = self._normalize_embedding(self._get_best_embedding(frame, primary_face))
-                    if query_embedding is not None:
-                        primary_face._cached_norm_emb = query_embedding
-                if query_embedding is not None:
-                    best_score, best_template_index, top3_mean, anchor_best = self._score_vs_enrolled(query_embedding)
-                    primary_face._anchor_best = anchor_best
-                    primary_face._cached_identity_scores = (best_score, best_template_index, top3_mean)
-
-            if query_embedding is None:
-                self._reset_recognition_smoother()
-                self._consecutive_matches = 0
-                self._consecutive_liveness = 0
-                self._last_recognition_score = 0.0
-            else:
-                if (
-                    liveness_passed
-                    and self._adaface_session is None
-                    and getattr(self, "_adaface_flip_fusion_enabled", True)
-                    and 0.64 <= best_score < self.recognition_threshold
-                ):
-                    fused_emb = self._try_arcface_flip_fusion(frame, primary_face, query_embedding)
-                    if fused_emb is not None:
-                        fused_scores = self._enrolled_matrix @ fused_emb
-                        fused_idx = int(np.argmax(fused_scores))
-                        fused_best = float(np.clip(fused_scores[fused_idx], 0.0, 1.0))
-                        if fused_best > best_score:
-                            best_score = fused_best
-                            best_template_index = fused_idx
-                            k = min(3, len(fused_scores))
-                            top3_mean = float(np.mean(np.partition(fused_scores, -k)[-k:]))
-
-                self._last_recognition_score = best_score
-
-                if liveness_passed:
-                    smoothed_score = self._update_recognition_smoother(
-                        best_score,
-                        quality_score,
-                        liveness_passed,
-                    )
-                    presence_confidence = self._presence_confidence(
-                        score=best_score,
-                        smoothed_score=smoothed_score,
-                        quality=quality_score,
-                        liveness_passed=liveness_passed,
-                        selection_reason=selection_meta["reason"],
-                        sticky_iou=selection_meta["sticky_iou"],
-                        predicted_iou=selection_meta["predicted_iou"],
-                        top3_mean=top3_mean,
-                    )
-
-                    # Multi-frame consensus: require N consecutive frames with
-                    # both recognition match AND liveness pass before declaring present
-                    if best_score >= self.recognition_threshold:
-                        self._consecutive_matches += 1
-                    else:
-                        self._consecutive_matches = 0
-                        self._consecutive_liveness = 0  # L-3: reset both counters together
-
-                    fast_track_pass = (
-                        self._consecutive_matches >= 2 and
-                        self._consecutive_liveness >= 2 and
-                        best_score >= 0.84 and
-                        liveness_score >= 0.76 and
-                        quality_score >= 0.55
-                    )
-                    primary_user_present = (
-                        (self._consecutive_matches >= self._consensus_threshold and
-                         self._consecutive_liveness >= self._consensus_threshold) or
-                        fast_track_pass
-                    )
-                    if self._should_refresh_owner_track(best_score, liveness_passed, selection_meta["reason"]):
-                        self._remember_owner(primary_face)
-                    self._offer_adaptive_template(
-                        query_embedding, primary_face, primary_user_present, liveness_score,
-                        quality_score, raw_face_count, liveness_mode,
-                    )
-                else:
-                    self._consecutive_matches = 0
-                    self._consecutive_liveness = 0
-                    if self._is_borderline_liveness_jitter(liveness_score, quality_score):
-                        smoothed_score = self._recognition_ewma if self._recognition_ewma_ready else 0.0
-                        presence_confidence = min(
-                            max(best_score, smoothed_score),
-                            max(0.0, self.recognition_threshold - 1e-3),
-                        )
-                    else:
-                        self._reset_recognition_smoother()
-        else:
-            self._reset_recognition_smoother()
-            self._consecutive_matches = 0
-            self._consecutive_liveness = 0  # L-3: no embeddings = reset both
-
-        # ── Zero face embedding data (privacy) ──────────────────────
-        self._zero_face_data(faces)
-
-        # ── Zero frame memory ─────────────────────────────────────────
-        if frame is not orig_frame:
+        finally:
+            self._zero_face_data(faces)
+            if enhanced_frame is not None and enhanced_frame is not orig_frame:
+                self._zero_frame(enhanced_frame)
             self._zero_frame(orig_frame)
-        self._zero_frame(frame)
-
-        inference_ms = (time.perf_counter() - t_start) * 1000
-        if profile:
-            logger.info(
-                "[PipelineTiming] preprocessing_ms=%.2f detect_embed_ms=%.2f selection_quality_ms=%.2f "
-                "liveness_ms=%.2f match_finalize_ms=%.2f",
-                (detect_started-prep_started)*1000, (select_started-detect_started)*1000,
-                (liveness_started-select_started)*1000, (match_started-liveness_started)*1000,
-                (time.perf_counter()-match_started)*1000,
-            )
-        logger.debug(
-            "Frame: faces=%d raw_faces=%d user=%s score=%.3f liveness=%.3f "
-            "smooth=%.3f presence=%.3f quality=%.2f face_h=%.2f center=%.2f reason=%s candidate=%.3f "
-            "sticky_iou=%.2f kalman_iou=%.2f template=%d (%dms)",
-            face_count, raw_face_count, primary_user_present, best_score, liveness_score,
-            smoothed_score, presence_confidence, quality_score, face_height_frac, face_center_offset,
-            selection_meta["reason"], selection_meta["candidate_owner_score"], selection_meta["sticky_iou"],
-            selection_meta["predicted_iou"],
-            best_template_index, inference_ms,
-        )
-
-        return FrameResult(
-            face_count=face_count,
-            primary_user_present=primary_user_present,
-            recognition_score=best_score,
-            liveness_score=liveness_score,
-            liveness_passed=liveness_passed,
-            virtual_camera_detected=False,
-            camera_obstructed=False,
-            inference_ms=inference_ms,
-            raw_face_count=raw_face_count,
-            frame_quality=quality_score,
-            face_height_frac=face_height_frac,
-            face_center_offset=face_center_offset,
-            selected_face_score=selected_face_score,
-            best_template_index=best_template_index,
-            selection_reason=selection_meta["reason"],
-            candidate_owner_score=selection_meta["candidate_owner_score"],
-            sticky_iou=selection_meta["sticky_iou"],
-            predicted_iou=selection_meta["predicted_iou"],
-            smoothed_recognition_score=smoothed_score,
-            presence_confidence=presence_confidence,
-            replay_suspected=(
-                self._liveness.replay_flagged_this_session()
-                if hasattr(self._liveness, "replay_flagged_this_session") else False
-            ),
-        )
 
     # ─────────────────────────────────────────────────────────────────
     # INTERNAL HELPERS
@@ -1517,9 +1658,18 @@ class FaceEngine:
     def _zero_face_data(faces: list) -> None:
         for face in faces:
             if hasattr(face, "normed_embedding") and face.normed_embedding is not None:
-                face.normed_embedding[:] = 0
+                try:
+                    face.normed_embedding[:] = 0
+                except Exception:
+                    pass
             if hasattr(face, "embedding") and face.embedding is not None:
-                face.embedding[:] = 0
+                try:
+                    face.embedding[:] = 0
+                except Exception:
+                    pass
+            cached_norm = getattr(face, "_cached_norm_emb", None)
+            if isinstance(cached_norm, np.ndarray) and cached_norm.flags.writeable:
+                cached_norm.fill(0)
             face._cached_norm_emb = None
             face._cached_face_quality = None
             face._cached_identity_scores = None
@@ -1571,11 +1721,14 @@ class FaceEngine:
     def _get_best_embedding(self, frame: np.ndarray, face) -> np.ndarray:
         if self._adaface_session is not None:
             face_chip = self._extract_adaface_chip(frame, face)
-            if face_chip.size > 0:
-                try:
-                    return self._get_embedding_adaface(face_chip)
-                except Exception as e:
-                    logger.warning("AdaFace inference failed, falling back to ArcFace: %s", e)
+            try:
+                if face_chip.size > 0:
+                    try:
+                        return self._get_embedding_adaface(face_chip)
+                    except Exception as e:
+                        logger.warning("AdaFace inference failed, falling back to ArcFace: %s", e)
+            finally:
+                self._zero_frame(face_chip)
         return face.normed_embedding
 
     def _try_arcface_flip_fusion(
@@ -1591,6 +1744,9 @@ class FaceEngine:
         chip = self._extract_adaface_chip(frame, face)
         if chip.size == 0:
             return None
+        flipped_chip = None
+        flipped_raw = None
+        flipped_norm = None
         try:
             flipped_chip = cv2.flip(chip, 1)
             flipped_raw = rec_model.get_feat(flipped_chip)
@@ -1603,6 +1759,10 @@ class FaceEngine:
             return None
         finally:
             self._zero_frame(chip)
+            self._zero_frame(flipped_chip)
+            for buf in (flipped_raw, flipped_norm):
+                if isinstance(buf, np.ndarray) and buf.flags.writeable:
+                    buf.fill(0)
 
     def _extract_adaface_chip(self, frame: np.ndarray, face) -> np.ndarray:
         """
@@ -1654,10 +1814,11 @@ class FaceEngine:
                         "Drop adaface_r100.onnx in models/ to enable.")
             return
         # MG-D-05: AdaFace is an optional drop-in file that activates
-        # automatically - exactly the silent-substitution backdoor an
-        # attacker would use. TOFU-verify before loading; on mismatch refuse
-        # THIS model and keep the pinned ArcFace path.
-        if not _verify_model_tofu(model_path):
+        # automatically - the exact silent-substitution backdoor an
+        # attacker would use. Verify and load bytes in one shot (TOCTOU-free);
+        # on mismatch refuse THIS model and keep the pinned ArcFace path.
+        model_bytes = _read_verified_onnx_bytes(model_path)
+        if model_bytes is None:
             logger.critical(
                 "AdaFace model %s failed the TOFU integrity check - refusing "
                 "to load it; using ArcFace (buffalo_l) instead",
@@ -1674,7 +1835,7 @@ class FaceEngine:
                 if provider_env else ["CPUExecutionProvider"]
             )
             self._adaface_session = ort.InferenceSession(
-                model_path,
+                model_bytes,
                 providers=providers
             )
             self._adaface_input_name = self._adaface_session.get_inputs()[0].name
@@ -1686,35 +1847,69 @@ class FaceEngine:
 
     def _get_embedding_adaface(self, face_roi: np.ndarray) -> np.ndarray:
         """AdaFace inference. Input: 112x112 BGR. Output: L2-normalised 512-dim embedding."""
-        resized = cv2.resize(face_roi, (112, 112))
-        emb = self._normalize_embedding(self._run_adaface_chip(resized))
-        if emb is None:
-            raise ValueError("AdaFace produced an invalid embedding")
-        if getattr(self, "_adaface_flip_fusion_enabled", True):
-            flipped = cv2.flip(resized, 1)
-            flipped_emb = self._normalize_embedding(self._run_adaface_chip(flipped))
-            if flipped_emb is not None:
-                emb = emb + flipped_emb
-        fused = self._normalize_embedding(emb)
-        if fused is None:
-            raise ValueError("AdaFace fusion produced an invalid embedding")
-        return fused
+        resized = None
+        flipped = None
+        raw_emb = None
+        raw_flipped = None
+        emb = None
+        flipped_emb = None
+        try:
+            resized = cv2.resize(face_roi, (112, 112))
+            raw_emb = self._run_adaface_chip(resized)
+            emb = self._normalize_embedding(raw_emb)
+            if emb is None:
+                raise ValueError("AdaFace produced an invalid embedding")
+            if getattr(self, "_adaface_flip_fusion_enabled", True):
+                flipped = cv2.flip(resized, 1)
+                raw_flipped = self._run_adaface_chip(flipped)
+                flipped_emb = self._normalize_embedding(raw_flipped)
+                if flipped_emb is not None:
+                    emb = emb + flipped_emb
+            fused = self._normalize_embedding(emb)
+            if fused is None:
+                raise ValueError("AdaFace fusion produced an invalid embedding")
+            return fused
+        finally:
+            for buf in (resized, flipped, raw_emb, raw_flipped, flipped_emb, emb):
+                if isinstance(buf, np.ndarray) and buf.flags.writeable:
+                    buf.fill(0)
 
     def _run_adaface_chip(self, face_chip_bgr: np.ndarray) -> np.ndarray:
-        rgb_chip = cv2.cvtColor(face_chip_bgr, cv2.COLOR_BGR2RGB)
-        rgb = rgb_chip.astype(np.float32)
-        rgb = ((rgb / 255.0) - 0.5) / 0.5                    # AdaFace normalization
-        blob = np.transpose(rgb, (2, 0, 1))[np.newaxis]      # HWC -> NCHW
-        input_name = getattr(self, "_adaface_input_name", "input")
-        output = self._adaface_session.run(None, {input_name: blob})[0]
-        return np.asarray(output[0], dtype=np.float32)
+        rgb_chip = None
+        try:
+            rgb_chip = cv2.cvtColor(face_chip_bgr, cv2.COLOR_BGR2RGB)
+            rgb = rgb_chip.astype(np.float32)
+            rgb = ((rgb / 255.0) - 0.5) / 0.5                    # AdaFace normalization
+            blob = np.transpose(rgb, (2, 0, 1))[np.newaxis]      # HWC -> NCHW
+            input_name = getattr(self, "_adaface_input_name", "input")
+            output = self._adaface_session.run(None, {input_name: blob})[0]
+            return np.asarray(output[0], dtype=np.float32).copy()
+        finally:
+            if isinstance(rgb_chip, np.ndarray) and rgb_chip.flags.writeable:
+                rgb_chip.fill(0)
 
     def shutdown(self) -> None:
-        if self._cap:
-            self._cap.release()
-            self._cap = None
-        if hasattr(self._liveness, "close"):
-            self._liveness.close()
+        try:
+            if getattr(self, "_cap", None):
+                self._cap.release()
+                self._cap = None
+            liveness = getattr(self, "_liveness", None)
+            if liveness is not None and hasattr(liveness, "close"):
+                liveness.close()
+        finally:
+            enrolled_matrix = getattr(self, "_enrolled_matrix", None)
+            if isinstance(enrolled_matrix, np.ndarray) and enrolled_matrix.flags.writeable:
+                enrolled_matrix.fill(0)
+            self._enrolled_matrix = None
+            enrolled_embeddings = getattr(self, "_enrolled_embeddings", None)
+            if isinstance(enrolled_embeddings, list):
+                for emb in enrolled_embeddings:
+                    if isinstance(emb, np.ndarray) and emb.flags.writeable:
+                        emb.fill(0)
+                enrolled_embeddings.clear()
+            self._last_owner_bbox = None
+            if getattr(self, "_owner_kalman", None) is not None:
+                self._owner_kalman.reset()
         logger.info("FaceEngine shut down")
 
     def reset_session(self) -> None:

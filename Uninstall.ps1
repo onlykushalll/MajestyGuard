@@ -5,7 +5,9 @@
 param(
     [switch]$DisableTestSigning,
     [switch]$RestoreScreensaver,
-    [switch]$RemoveUserData
+    [switch]$RemoveUserData,
+    [string]$UserLocalAppData,
+    [string]$UserAppData
 )
 
 Set-StrictMode -Version Latest
@@ -17,16 +19,101 @@ function Test-IsAdministrator {
     return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
+function Test-NoReparseAncestor {
+    param(
+        [Parameter(Mandatory=$true)]
+        [string]$Path
+    )
+
+    $probe = $Path
+    while ($probe) {
+        if (Test-Path -LiteralPath $probe) {
+            try {
+                $item = Get-Item -LiteralPath $probe -Force -ErrorAction Stop
+                if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    return $false
+                }
+            } catch {
+                return $false
+            }
+        }
+        $parent = Split-Path -Parent $probe
+        if ($parent -eq $probe) { break }
+        $probe = $parent
+    }
+    return $true
+}
+
+function Test-SafeUninstallDirectory {
+    param(
+        [Parameter(Mandatory=$true)]
+        [string]$Path,
+        [switch]$RequireMajestyGuardLeaf
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        return $false
+    }
+    try {
+        $full = [System.IO.Path]::GetFullPath($Path).TrimEnd('\')
+    } catch {
+        return $false
+    }
+    if (-not ($full -match '^[A-Za-z]:\\') -or $full.StartsWith('\\')) {
+        return $false
+    }
+
+    $blocked = @(
+        [System.IO.Path]::GetPathRoot($full),
+        $env:SystemRoot,
+        "$env:SystemRoot\System32",
+        $env:ProgramFiles,
+        ${env:ProgramFiles(x86)},
+        $env:ProgramData,
+        "$env:SystemDrive\Users"
+    ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object {
+        try { [System.IO.Path]::GetFullPath($_).TrimEnd('\') } catch { $_ }
+    }
+
+    foreach ($b in $blocked) {
+        if ($full.Equals($b, [System.StringComparison]::OrdinalIgnoreCase)) {
+            return $false
+        }
+    }
+
+    if ($RequireMajestyGuardLeaf) {
+        $leaf = Split-Path -Leaf $full
+        if (-not $leaf.Equals("MajestyGuard", [System.StringComparison]::OrdinalIgnoreCase)) {
+            return $false
+        }
+    }
+
+    if (-not (Test-NoReparseAncestor -Path $full)) {
+        return $false
+    }
+
+    return $true
+}
+
 if (-not (Test-IsAdministrator) -and -not $WhatIfPreference) {
     throw "Machine-level uninstall requires Administrator. Use -WhatIf for a no-machine-state dry run."
 }
 
-$INSTALL_DIR  = "$env:ProgramFiles\MajestyGuard"
+$defaultInstallDir = [System.IO.Path]::GetFullPath("$env:ProgramFiles\MajestyGuard").TrimEnd('\')
+$INSTALL_DIR = $defaultInstallDir
+$installDirValid = Test-SafeUninstallDirectory -Path $INSTALL_DIR -RequireMajestyGuardLeaf
 if (Test-Path "HKLM:\SOFTWARE\MajestyGuard") {
     try {
         $regKey = Get-Item -Path "HKLM:\SOFTWARE\MajestyGuard" -ErrorAction SilentlyContinue
         if ($regKey -and $regKey.GetValue("InstallPath")) {
-            $INSTALL_DIR = $regKey.GetValue("InstallPath")
+            $candidateInstallDir = [string]$regKey.GetValue("InstallPath")
+            if (Test-SafeUninstallDirectory -Path $candidateInstallDir -RequireMajestyGuardLeaf) {
+                $INSTALL_DIR = [System.IO.Path]::GetFullPath($candidateInstallDir).TrimEnd('\')
+                $installDirValid = $true
+            } else {
+                Write-Warning "Refusing unsafe or reparse-point HKLM InstallPath '$candidateInstallDir'; skipping install directory deletion."
+                $installDirValid = $false
+            }
         }
     } catch {}
 }
@@ -49,7 +136,7 @@ Write-Host "    Service removed" -ForegroundColor Gray
 
 Write-Host "[2/7] Unregistering Credential Provider..." -ForegroundColor Yellow
 if ($PSCmdlet.ShouldProcess($CP_CLSID, "Unregister Credential Provider")) {
-    if (Test-Path $CP_DLL) {
+    if ($installDirValid -and (Test-Path -LiteralPath $CP_DLL -PathType Leaf) -and (Test-NoReparseAncestor -Path $CP_DLL)) {
         Start-Process regsvr32 -ArgumentList "/s /u `"$CP_DLL`"" -Wait
     }
     Remove-Item -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers\$CP_CLSID" -Recurse -Force -ErrorAction SilentlyContinue
@@ -94,11 +181,24 @@ if ($DisableTestSigning) {
 
 Write-Host "[6/7] Reverting hosts file..." -ForegroundColor Yellow
 $hostsPath = "$env:SystemRoot\System32\drivers\etc\hosts"
-if ($PSCmdlet.ShouldProcess($hostsPath, "Remove MajestyGuard SocialLock hosts entries and flush DNS")) {
-    if (Test-Path $hostsPath) {
-        $lines = Get-Content $hostsPath | Where-Object { $_ -notmatch "# MajestyGuard SocialLock" }
-        $lines | Set-Content $hostsPath
-        ipconfig /flushdns 2>&1 | Out-Null
+if ((Test-Path -LiteralPath $hostsPath -PathType Leaf) -and (Test-NoReparseAncestor -Path $hostsPath)) {
+    $rawLines = @(Get-Content -LiteralPath $hostsPath)
+    $filteredLines = @($rawLines | Where-Object { $_ -notmatch "# MajestyGuard SocialLock" })
+    if ($filteredLines.Count -lt $rawLines.Count) {
+        if ($PSCmdlet.ShouldProcess($hostsPath, "Remove MajestyGuard SocialLock hosts entries and flush DNS")) {
+            $tmpHosts = "$hostsPath.mg.tmp.$PID"
+            try {
+                [System.IO.File]::WriteAllLines($tmpHosts, [string[]]$filteredLines, [System.Text.UTF8Encoding]::new($false))
+                Move-Item -LiteralPath $tmpHosts -Destination $hostsPath -Force
+            } finally {
+                if (Test-Path -LiteralPath $tmpHosts) {
+                    Remove-Item -LiteralPath $tmpHosts -Force -ErrorAction SilentlyContinue
+                }
+            }
+            ipconfig /flushdns 2>&1 | Out-Null
+        }
+    } else {
+        Write-Host "    No MajestyGuard hosts entries found (left untouched)" -ForegroundColor DarkGray
     }
 }
 Write-Host "    Hosts file clean" -ForegroundColor Gray
@@ -157,22 +257,53 @@ if ($PSCmdlet.ShouldProcess("MAJESTYGUARD_MUTUAL_AUTH_KEY", "Remove Machine-scop
 Write-Host "    Machine-scope mutual auth key removed" -ForegroundColor Gray
 
 Write-Host "[7/7] Removing installed files..." -ForegroundColor Yellow
-if ($PSCmdlet.ShouldProcess($INSTALL_DIR, "Remove installed MajestyGuard files")) {
-    Remove-Item -Path $INSTALL_DIR -Recurse -Force -ErrorAction SilentlyContinue
+if ($installDirValid) {
+    if ($PSCmdlet.ShouldProcess($INSTALL_DIR, "Remove installed MajestyGuard files")) {
+        if (Test-Path -LiteralPath $INSTALL_DIR) {
+            Remove-Item -LiteralPath $INSTALL_DIR -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+} else {
+    Write-Warning "Skipped removing InstallPath because canonical/reparse validation failed."
 }
 Write-Host "    Installed files removed" -ForegroundColor Gray
 
-if ($PSCmdlet.ShouldProcess($PROGRAMDATA_DIR, "Remove MajestyGuard ProgramData runtime files")) {
-    Remove-Item -Path $PROGRAMDATA_DIR -Recurse -Force -ErrorAction SilentlyContinue
+if ((Test-SafeUninstallDirectory -Path $PROGRAMDATA_DIR -RequireMajestyGuardLeaf)) {
+    if ($PSCmdlet.ShouldProcess($PROGRAMDATA_DIR, "Remove MajestyGuard ProgramData runtime files")) {
+        if (Test-Path -LiteralPath $PROGRAMDATA_DIR) {
+            Remove-Item -LiteralPath $PROGRAMDATA_DIR -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
 }
 Write-Host "    ProgramData runtime files removed" -ForegroundColor Gray
 
-$localData = "$env:LOCALAPPDATA\MajestyGuard"
-$roamingData = "$env:APPDATA\MajestyGuard"
+$resolvedLocalBase = if (-not [string]::IsNullOrWhiteSpace($UserLocalAppData)) { $UserLocalAppData } else { $env:LOCALAPPDATA }
+$resolvedRoamingBase = if (-not [string]::IsNullOrWhiteSpace($UserAppData)) { $UserAppData } else { $env:APPDATA }
+if ([string]::IsNullOrWhiteSpace($UserLocalAppData) -and (Test-Path "HKLM:\SOFTWARE\MajestyGuard")) {
+    try {
+        $enrolledSid = (Get-ItemProperty -Path "HKLM:\SOFTWARE\MajestyGuard" -Name "EnrolledUserSid" -ErrorAction SilentlyContinue).EnrolledUserSid
+        $currentSid = ([Security.Principal.WindowsIdentity]::GetCurrent()).User.Value
+        if ($enrolledSid -and $enrolledSid -ne $currentSid) {
+            $profilePath = (Get-ItemProperty -Path "Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$enrolledSid" -Name "ProfileImagePath" -ErrorAction SilentlyContinue).ProfileImagePath
+            if ($profilePath) {
+                $resolvedLocalBase = Join-Path $profilePath "AppData\Local"
+                if ([string]::IsNullOrWhiteSpace($UserAppData)) {
+                    $resolvedRoamingBase = Join-Path $profilePath "AppData\Roaming"
+                }
+            }
+        }
+    } catch {}
+}
+
+$localData = Join-Path $resolvedLocalBase "MajestyGuard"
+$roamingData = Join-Path $resolvedRoamingBase "MajestyGuard"
 if ($RemoveUserData) {
     if ($PSCmdlet.ShouldProcess("$localData; $roamingData", "Remove MajestyGuard user data")) {
-        Remove-Item -Path $localData -Recurse -Force -ErrorAction SilentlyContinue
-        Remove-Item -Path $roamingData -Recurse -Force -ErrorAction SilentlyContinue
+        foreach ($userDir in @($localData, $roamingData)) {
+            if ((Test-Path -LiteralPath $userDir) -and (Test-SafeUninstallDirectory -Path $userDir -RequireMajestyGuardLeaf)) {
+                Remove-Item -LiteralPath $userDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
     }
     Write-Host "    User data removed" -ForegroundColor Gray
 } else {

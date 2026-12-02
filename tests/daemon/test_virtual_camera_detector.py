@@ -257,3 +257,28 @@ def test_virtual_camera_detector_re_evaluates_synchronously_when_ttl_expires(mon
     current_time = 131.0
     assert detector.is_virtual(0) is True
 
+
+def test_out_of_range_camera_index_never_falls_back_to_index_zero(monkeypatch):
+    detector = VirtualCameraDetector()
+    pnputil_out = (
+        "Microsoft PnP Utility\n\n"
+        "Instance ID:                USB\\VID_0C45&PID_6730&MI_00\\6&de2538b&0&0000\n"
+        "Device Description:         Integrated Webcam\n"
+        "Class Name:                 Camera\n"
+        "Status:                     Started\n"
+    )
+    monkeypatch.setattr(subprocess, "run", get_mock_run(pnputil_output=pnputil_out))
+
+    assert detector._get_camera_name(-1) is None
+    assert detector._get_camera_name(1) is None
+    assert detector._detect(1) is True
+
+
+def test_empty_friendly_name_never_matches_camera_hardware_id(monkeypatch):
+    detector = VirtualCameraDetector()
+    ps_hw_json = '[{"FriendlyName":"","HardwareID":["USB\\\\VID_04F2&PID_B6D8"]}]'
+    monkeypatch.setattr(subprocess, "run", get_mock_run(wmic_output="Name=Unknown DirectShow Camera\n", ps_hw_output=ps_hw_json))
+
+    assert detector._get_hardware_id("Unknown DirectShow Camera") is None
+    assert detector._detect(0) is True
+

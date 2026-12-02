@@ -19,10 +19,19 @@ import win32file  # type: ignore
 import win32pipe  # type: ignore
 import win32security  # type: ignore
 
+from pipe_security import (
+    build_user_pipe_security_attributes,
+    is_expected_pipe_client,
+    verify_client_identity,
+)
+
 log = logging.getLogger(__name__)
 
 CMD_PIPE_NAME = r"\\.\pipe\MajestyGuard_CMD"
 _PIPE_REJECT_REMOTE_CLIENTS = getattr(win32pipe, "PIPE_REJECT_REMOTE_CLIENTS", 0x00000008)
+_FILE_FLAG_FIRST_PIPE_INSTANCE = getattr(win32file, "FILE_FLAG_FIRST_PIPE_INSTANCE", 0x00080000)
+_ERROR_PIPE_CONNECTED = 535
+_ERROR_NO_DATA = 232
 VALID_COMMANDS = frozenset({"verify_requested", "emergency_lock", "windows_lock_used"})
 
 
@@ -48,17 +57,8 @@ def parse_cmd(raw: str) -> tuple[str, str] | None:
     return cmd, source[:80]
 
 
-from pipe_security import build_user_pipe_sddl
-
 def _build_sa() -> win32security.SECURITY_ATTRIBUTES:
-    sddl = build_user_pipe_sddl()
-    sd_compiled = win32security.ConvertStringSecurityDescriptorToSecurityDescriptor(
-        sddl, win32security.SDDL_REVISION_1
-    )
-    sa = win32security.SECURITY_ATTRIBUTES()
-    sa.SECURITY_DESCRIPTOR = sd_compiled
-    sa.bInheritHandle = 0
-    return sa
+    return build_user_pipe_security_attributes()
 
 
 class CMDServer:
@@ -78,43 +78,17 @@ class CMDServer:
         self._thread: Optional[threading.Thread] = None
 
     def _is_expected_client(self, client_pid: int) -> bool:
-        if client_pid <= 0 or self._expected_client_pid is None:
-            return False
-        try:
-            expected_pid = self._expected_client_pid()
-        except Exception:
-            log.exception("CMDServer failed to resolve owned UI PID")
-            return False
-        if not expected_pid:
-            return False
-        if client_pid == expected_pid:
-            return self._client_pid_is_stable(client_pid)
-        try:
-            import psutil
-            proc = psutil.Process(client_pid)
-            if proc.ppid() == expected_pid:
-                return self._client_pid_is_stable(client_pid)
-        except Exception:
-            pass
-        return False
+        return is_expected_pipe_client(
+            client_pid,
+            self._expected_client_pid,
+            self._client_pid_is_stable,
+            label="CMDServer",
+        )
 
     @staticmethod
     def _client_pid_is_stable(client_pid: int) -> bool:
-        """Is the client process still alive and readable? Fails closed on any error.
-
-        This is a liveness check, not a PID-reuse defence: both reads below happen back to back,
-        so they cannot observe a recycled PID. The real protection is that the pipe connection
-        itself belongs to the client process - if that process exits, the pipe breaks before a
-        recycled PID could speak on it - plus the restricted pipe ACL and the parent/child PID
-        match performed by the caller.
-        """
-        try:
-            import psutil
-            psutil.Process(client_pid).create_time()
-        except Exception:
-            log.warning("CMDServer failed to verify PID %d - rejecting", client_pid)
-            return False
-        return True
+        """Verify the client user SID and reject a process change during that check."""
+        return verify_client_identity(client_pid, label="CMDServer")
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -146,69 +120,105 @@ class CMDServer:
             self._thread.join(timeout=3.0)
         log.info("CMDServer stopped")
 
-    def _loop(self, sa: win32security.SECURITY_ATTRIBUTES) -> None:
-        while not self._stop.is_set():
-            handle = None
+    def _create_pipe(self, sa: win32security.SECURITY_ATTRIBUTES):
+        return win32pipe.CreateNamedPipe(
+            self.pipe_name,
+            win32pipe.PIPE_ACCESS_INBOUND | _FILE_FLAG_FIRST_PIPE_INSTANCE,
+            win32pipe.PIPE_TYPE_MESSAGE
+            | win32pipe.PIPE_READMODE_MESSAGE
+            | win32pipe.PIPE_WAIT
+            | _PIPE_REJECT_REMOTE_CLIENTS,
+            1,
+            4096,
+            4096,
+            0,
+            sa,
+        )
+
+    @staticmethod
+    def _close_handle(handle) -> None:
+        if handle is None:
+            return
+        try:
+            win32pipe.DisconnectNamedPipe(handle)
+        except pywintypes.error:
+            pass
+        try:
+            win32file.CloseHandle(handle)
+        except pywintypes.error:
+            pass
+
+    def _loop(self, sa: Optional[win32security.SECURITY_ATTRIBUTES] = None) -> None:
+        if sa is None:
             try:
-                handle = win32pipe.CreateNamedPipe(
-                    self.pipe_name,
-                    win32pipe.PIPE_ACCESS_INBOUND,
-                    win32pipe.PIPE_TYPE_MESSAGE
-                    | win32pipe.PIPE_READMODE_MESSAGE
-                    | win32pipe.PIPE_WAIT
-                    | _PIPE_REJECT_REMOTE_CLIENTS,
-                    2,
-                    4096,
-                    4096,
-                    0,
-                    sa,
-                )
+                sa = _build_sa()
+            except Exception:
+                log.error("CMDServer cannot start without user-bound pipe security; failing closed")
+                return
+
+        handle = None
+        try:
+            while not self._stop.is_set():
                 try:
-                    win32pipe.ConnectNamedPipe(handle, None)
-                except pywintypes.error as exc:
-                    if getattr(exc, "winerror", None) != 535:
-                        raise
-                if self._stop.is_set():
-                    break
-                try:
-                    client_pid = int(win32pipe.GetNamedPipeClientProcessId(handle))
-                except (TypeError, ValueError, pywintypes.error):
-                    log.warning("CMDServer rejected client with unknown PID")
-                    continue
-                if not self._is_expected_client(client_pid):
-                    log.warning("CMDServer rejected unowned client PID %d", client_pid)
-                    continue
-                try:
-                    _flags, avail, _message = win32pipe.PeekNamedPipe(handle, 0)
-                    if avail == 0:
-                        time.sleep(0.05)
+                    if handle is None:
+                        handle = self._create_pipe(sa)
+                    try:
+                        win32pipe.ConnectNamedPipe(handle, None)
+                    except pywintypes.error as exc:
+                        winerr = getattr(exc, "winerror", None)
+                        if winerr == _ERROR_PIPE_CONNECTED:
+                            pass
+                        elif winerr == _ERROR_NO_DATA:
+                            try:
+                                win32pipe.DisconnectNamedPipe(handle)
+                            except pywintypes.error:
+                                pass
+                            continue
+                        else:
+                            raise
+                    if self._stop.is_set():
+                        break
+                    try:
+                        client_pid = int(win32pipe.GetNamedPipeClientProcessId(handle))
+                    except (TypeError, ValueError, pywintypes.error):
+                        log.warning("CMDServer rejected client with unknown PID")
+                        continue
+                    if not self._is_expected_client(client_pid):
+                        log.warning("CMDServer rejected unowned client PID %d", client_pid)
+                        continue
+                    try:
                         _flags, avail, _message = win32pipe.PeekNamedPipe(handle, 0)
                         if avail == 0:
-                            log.warning("CMDServer client PID %d connected without sending data", client_pid)
-                            continue
-                except pywintypes.error:
-                    continue
-                _hr, raw = win32file.ReadFile(handle, 4096)
+                            time.sleep(0.05)
+                            _flags, avail, _message = win32pipe.PeekNamedPipe(handle, 0)
+                            if avail == 0:
+                                log.warning("CMDServer client PID %d connected without sending data", client_pid)
+                                continue
+                    except pywintypes.error:
+                        continue
+                    _hr, raw = win32file.ReadFile(handle, 4096)
 
-                parsed = parse_cmd(raw.decode("utf-8", errors="replace"))
-                if parsed is None:
-                    log.warning("CMDServer ignored invalid command")
-                    continue
-                self._on_command(*parsed)
-            except pywintypes.error as exc:
-                if not self._stop.is_set():
-                    log.warning("CMDServer pipe error: %s", exc)
-                    time.sleep(0.2)
-            except Exception:
-                log.exception("CMDServer unexpected error")
-                time.sleep(0.5)
-            finally:
-                if handle is not None:
-                    try:
-                        win32pipe.DisconnectNamedPipe(handle)
-                    except pywintypes.error:
-                        pass
-                    try:
-                        win32file.CloseHandle(handle)
-                    except pywintypes.error:
-                        pass
+                    parsed = parse_cmd(raw.decode("utf-8", errors="replace"))
+                    if parsed is None:
+                        log.warning("CMDServer ignored invalid command")
+                        continue
+                    self._on_command(*parsed)
+                except pywintypes.error as exc:
+                    if not self._stop.is_set():
+                        log.warning("CMDServer pipe error: %s", exc)
+                        self._close_handle(handle)
+                        handle = None
+                        time.sleep(0.2)
+                except Exception:
+                    log.exception("CMDServer unexpected error")
+                    self._close_handle(handle)
+                    handle = None
+                    time.sleep(0.5)
+                finally:
+                    if handle is not None:
+                        try:
+                            win32pipe.DisconnectNamedPipe(handle)
+                        except pywintypes.error:
+                            pass
+        finally:
+            self._close_handle(handle)

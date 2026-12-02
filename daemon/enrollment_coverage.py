@@ -403,11 +403,20 @@ class CoverageCollector:
             return "no_embedding"
         if obs.framing:
             return obs.framing
-        if obs.det_score < c.min_det:
+        if not (
+            math.isfinite(obs.t)
+            and math.isfinite(obs.yaw)
+            and math.isfinite(obs.pitch)
+            and math.isfinite(obs.roll)
+            and math.isfinite(obs.height_frac)
+            and math.isfinite(obs.illumination)
+        ):
+            return "pose"
+        if not math.isfinite(obs.det_score) or obs.det_score < c.min_det:
             return "detection"
-        if obs.quality < c.min_quality:
+        if not math.isfinite(obs.quality) or obs.quality < c.min_quality:
             return "quality"
-        if obs.live_score is None or obs.live_score < c.liveness_threshold:
+        if obs.live_score is None or not math.isfinite(obs.live_score) or obs.live_score < c.liveness_threshold:
             return "liveness"
         return ""
 
@@ -448,22 +457,24 @@ class CoverageCollector:
     def _finish_calibration(self) -> bool:
         c = self.config
         embs = np.stack([o.embedding for o in self._cal]).astype(np.float32)
-        centre = _unit(embs.mean(axis=0))
-        sims = embs @ centre
-        if float(sims.min()) < c.calibration_min_identity_cos:
+        try:
+            centre = _unit(embs.mean(axis=0))
+            sims = embs @ centre
+            if float(sims.min()) < c.calibration_min_identity_cos:
+                return False
+            self._base_emb = centre
+            self._base_yaw = float(np.median([o.yaw for o in self._cal]))
+            self._base_pitch = float(np.median([o.pitch for o in self._cal]))
+            self._base_roll = float(np.median([o.roll for o in self._cal]))
+            self._base_height = float(np.median([o.height_frac for o in self._cal]))
+            self._base_illum = float(np.median([o.illumination for o in self._cal]))
+            pitch_spread = max(o.pitch for o in self._cal) - min(o.pitch for o in self._cal)
+            self.pitch_reliable = pitch_spread <= c.pitch_noise_max
+            self.state = COLLECTING
+            return True
+        finally:
+            _zero(embs)
             self._drop_calibration(None)
-            return False
-        self._base_emb = centre
-        self._base_yaw = float(np.median([o.yaw for o in self._cal]))
-        self._base_pitch = float(np.median([o.pitch for o in self._cal]))
-        self._base_roll = float(np.median([o.roll for o in self._cal]))
-        self._base_height = float(np.median([o.height_frac for o in self._cal]))
-        self._base_illum = float(np.median([o.illumination for o in self._cal]))
-        pitch_spread = max(o.pitch for o in self._cal) - min(o.pitch for o in self._cal)
-        self.pitch_reliable = pitch_spread <= c.pitch_noise_max
-        self._drop_calibration(None)
-        self.state = COLLECTING
-        return True
 
     # ---- collecting ------------------------------------------------------
 
@@ -560,15 +571,18 @@ class CoverageCollector:
         if not self.samples:
             return ""
         mat = np.stack([s.embedding for s in self.samples])
-        sims = mat @ emb
-        if float(sims.max()) >= c.dup_similarity:
-            return "duplicate_embedding"
-        for s, sim in zip(self.samples, sims):
-            if s.bucket != bucket:
-                continue
-            if math.hypot(ry - s.rel_yaw, rp - s.rel_pitch) < c.bucket_pose_gap and float(sim) > c.bucket_emb_gap_sim:
-                return "too_similar"
-        return ""
+        try:
+            sims = mat @ emb
+            if float(sims.max()) >= c.dup_similarity:
+                return "duplicate_embedding"
+            for s, sim in zip(self.samples, sims):
+                if s.bucket != bucket:
+                    continue
+                if math.hypot(ry - s.rel_yaw, rp - s.rel_pitch) < c.bucket_pose_gap and float(sim) > c.bucket_emb_gap_sim:
+                    return "too_similar"
+            return ""
+        finally:
+            _zero(mat)
 
     # ---- feedback --------------------------------------------------------
 
@@ -634,7 +648,7 @@ class CoverageCollector:
         base = dict(captured_count=captured, pitch_reliable=self.pitch_reliable)
         if self.state != COMPLETE:
             return CoverageResult(False, "coverage_incomplete", **base)
-        if any(s.live_score < c.liveness_threshold for s in self.samples):
+        if any(not math.isfinite(s.live_score) or s.live_score < c.liveness_threshold for s in self.samples):
             return CoverageResult(False, "liveness_failed", **base)
 
         pool = self._prune(list(self.samples))
@@ -658,11 +672,14 @@ class CoverageCollector:
             return CoverageResult(False, "selection_undercovered", pruned_count=pruned,
                                   bucket_counts=sel_counts, **base)
         mat = np.stack([s.embedding for s in selected])
-        gram = mat @ mat.T
-        np.fill_diagonal(gram, -1.0)
-        if float(gram.max()) >= c.dup_similarity:
-            return CoverageResult(False, "duplicate_templates", pruned_count=pruned,
-                                  bucket_counts=sel_counts, **base)
+        try:
+            gram = mat @ mat.T
+            np.fill_diagonal(gram, -1.0)
+            if float(gram.max()) >= c.dup_similarity:
+                return CoverageResult(False, "duplicate_templates", pruned_count=pruned,
+                                      bucket_counts=sel_counts, **base)
+        finally:
+            _zero(mat)
 
         for s in self.samples:
             s.selected = False
@@ -676,13 +693,16 @@ class CoverageCollector:
         if len(pool) <= 1:
             return pool
         mat = np.stack([s.embedding for s in pool])
-        sims = mat @ mat.T
-        np.fill_diagonal(sims, -1.0)
-        k = min(c.cohesion_top_k, max(1, len(pool) - 1))
-        coh = np.mean(np.sort(sims, axis=1)[:, -k:], axis=1)
-        for s, v in zip(pool, coh.tolist()):
-            s.cohesion = float(v)
-        return [s for s in pool if s.cohesion >= c.min_cohesion]
+        try:
+            sims = mat @ mat.T
+            np.fill_diagonal(sims, -1.0)
+            k = min(c.cohesion_top_k, max(1, len(pool) - 1))
+            coh = np.mean(np.sort(sims, axis=1)[:, -k:], axis=1)
+            for s, v in zip(pool, coh.tolist()):
+                s.cohesion = float(v)
+            return [s for s in pool if s.cohesion >= c.min_cohesion]
+        finally:
+            _zero(mat)
 
 
 # --------------------------------------------------------------------------
@@ -701,43 +721,46 @@ def select_diverse(
         return []
     limit = max(1, min(int(max_templates), len(pool)))
     mat = np.stack([s.embedding for s in pool])
-    chosen: list[int] = []
+    try:
+        chosen: list[int] = []
 
-    def max_sim(idx: int) -> float:
-        if not chosen:
-            return 0.0
-        return float(np.max(mat[chosen] @ mat[idx]))
+        def max_sim(idx: int) -> float:
+            if not chosen:
+                return 0.0
+            return float(np.max(mat[chosen] @ mat[idx]))
 
-    def best(candidates: list[int]) -> Optional[int]:
-        top, top_rank = None, -1e9
-        for i in candidates:
-            if i in chosen:
-                continue
-            ms = max_sim(i)
-            if chosen and ms >= dup_similarity:
-                continue
-            rank = pool[i].quality * 0.65 + (1.0 - ms) * 0.35
-            if rank > top_rank:
-                top, top_rank = i, rank
-        return top
+        def best(candidates: list[int]) -> Optional[int]:
+            top, top_rank = None, -1e9
+            for i in candidates:
+                if i in chosen:
+                    continue
+                ms = max_sim(i)
+                if chosen and ms >= dup_similarity:
+                    continue
+                rank = pool[i].quality * 0.65 + (1.0 - ms) * 0.35
+                if rank > top_rank:
+                    top, top_rank = i, rank
+            return top
 
-    by_bucket: dict[str, list[int]] = {}
-    for i, s in enumerate(pool):
-        by_bucket.setdefault(s.bucket, []).append(i)
+        by_bucket: dict[str, list[int]] = {}
+        for i, s in enumerate(pool):
+            by_bucket.setdefault(s.bucket, []).append(i)
 
-    for bucket, need in min_per_bucket.items():
-        members = by_bucket.get(bucket, [])
-        for _ in range(need):
-            if len(chosen) >= limit:
-                break
-            pick = best(members)
+        for bucket, need in min_per_bucket.items():
+            members = by_bucket.get(bucket, [])
+            for _ in range(need):
+                if len(chosen) >= limit:
+                    break
+                pick = best(members)
+                if pick is None:
+                    break
+                chosen.append(pick)
+
+        while len(chosen) < limit:
+            pick = best(list(range(len(pool))))
             if pick is None:
                 break
             chosen.append(pick)
-
-    while len(chosen) < limit:
-        pick = best(list(range(len(pool))))
-        if pick is None:
-            break
-        chosen.append(pick)
-    return [pool[i] for i in chosen]
+        return [pool[i] for i in chosen]
+    finally:
+        _zero(mat)

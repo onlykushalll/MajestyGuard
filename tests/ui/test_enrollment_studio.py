@@ -438,3 +438,38 @@ def test_enrollment_studio_public_abort_and_profile_switch(qapp):
 
     win.abort()
     assert win.aborted is True
+
+
+def test_close_and_abort_zero_preview_image_and_wait_for_workers(qapp):
+    win = EnrollmentStudioWindow(angles=["Front"], profile="quick")
+    frame = np.full((120, 160, 3), 180, dtype=np.uint8)
+    win.update_preview_frame(frame)
+    img_ref = win.canvas._frame_image
+    assert img_ref is not None and img_ref.pixelColor(20, 20).red() == 180
+
+    called = []
+    orig_wait = win._worker_pool.waitForDone
+    win._worker_pool.waitForDone = lambda msecs=-1: (called.append(msecs), orig_wait(msecs))[1]
+
+    win.close()
+    assert called, "closeEvent must wait for worker pool completion"
+    assert win.canvas._frame_image is None
+    assert img_ref.pixelColor(20, 20) == QColor(0, 0, 0)
+
+
+def test_readonly_frames_do_not_crash_zeroing_helpers(qapp):
+    win = EnrollmentStudioWindow(angles=["Front"], profile="quick")
+    try:
+        ro = np.full((120, 160, 3), 90, dtype=np.uint8)
+        ro.setflags(write=False)
+
+        win.update_preview_frame(ro)
+        win.analyze_live_frame_async(ro, lambda _f: (None, False, "no face", 0.0))
+        assert _wait_for(qapp, lambda: not win.analysis_in_progress)
+        assert int(ro[0, 0, 0]) == 90
+    finally:
+        win.close()
+
+
+def test_dead_paint_legacy_method_removed():
+    assert not hasattr(FaceIdRingCanvas, "_paint_legacy")

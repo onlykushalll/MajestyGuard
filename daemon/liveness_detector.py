@@ -187,10 +187,16 @@ class LivenessDetector:
             daemon=True,
         ).start()
 
+    def _clear_last_raw_roi(self) -> None:
+        roi = getattr(self, "_last_raw_roi", None)
+        if isinstance(roi, np.ndarray) and roi.flags.writeable:
+            roi.fill(0)
+        self._last_raw_roi = None
+
     def reset_temporal_buffers(self) -> None:
         """Reset temporal scoring buffers (score smoothing, blink tracking,
         face-center tracking, landmark ratios, histogram/ONNX history,
-        rPPG) for a fresh deliberate verification attempt -- but
+        rPPG, attention) for a fresh deliberate verification attempt -- but
         deliberately does NOT touch anti-replay evidence (_frame_hashes,
         _duplicate_frame_count, _replay_flagged_at).
 
@@ -219,10 +225,12 @@ class LivenessDetector:
         self._hist_history.clear()
         if hasattr(self, "_last_layer_breakdown"):
             self._last_layer_breakdown.clear()
-        self._last_raw_roi = None
+        self._clear_last_raw_roi()
         self._onnx_score_history.clear()
         if self._rppg is not None:
             self._rppg.reset()
+        if getattr(self, "_attention", None) is not None and hasattr(self._attention, "reset"):
+            self._attention.reset()
         self._onnx_consecutive_failures = 0
 
     def reset_session(self) -> None:
@@ -243,10 +251,12 @@ class LivenessDetector:
         self._hist_history.clear()
         if hasattr(self, "_last_layer_breakdown"):
             self._last_layer_breakdown.clear()
-        self._last_raw_roi = None
+        self._clear_last_raw_roi()
         self._onnx_score_history.clear()
         if self._rppg is not None:
             self._rppg.reset()
+        if getattr(self, "_attention", None) is not None and hasattr(self._attention, "reset"):
+            self._attention.reset()
         self._onnx_consecutive_failures = 0  # E-2: proper field reset
 
     def get_layer_breakdown(self) -> dict[str, float | None]:
@@ -266,14 +276,17 @@ class LivenessDetector:
         spoof rarely produces duplicate frames on every frame, only
         intermittently (e.g. at a video loop boundary), so one clean frame
         is not reliable evidence the earlier detection was a false alarm."""
-        if self._replay_flagged_at is None:
+        flagged_at = getattr(self, "_replay_flagged_at", None)
+        if flagged_at is None:
             return False
-        if (time.monotonic() - self._replay_flagged_at) > self._replay_taint_decay_seconds:
+        decay_s = getattr(self, "_replay_taint_decay_seconds", 300.0)
+        if (time.monotonic() - flagged_at) > decay_s:
             return False
         return True
 
     def close(self) -> None:
         """Release optional detector resources. Non-blocking — never hangs."""
+        self._clear_last_raw_roi()
         if self._attention is not None:
             try:
                 self._attention.close()
@@ -306,6 +319,19 @@ class LivenessDetector:
             return
 
         try:
+            model_input: Any = model_path
+            if os.path.isfile(model_path):
+                import face_engine
+
+                verified_bytes = face_engine._read_verified_onnx_bytes(model_path)
+                if verified_bytes is None:
+                    logger.critical(
+                        "Refusing to load unverified anti-spoof model: %s", model_path
+                    )
+                    self._antispoof_session = None
+                    return
+                model_input = verified_bytes
+
             opts = _ort.SessionOptions()
             opts.inter_op_num_threads = 1   # keep it lean — single thread for 600KB model
             opts.intra_op_num_threads = 2
@@ -324,7 +350,7 @@ class LivenessDetector:
                 if _provider_env else ["CPUExecutionProvider"]
             )
             self._antispoof_session = _ort.InferenceSession(
-                model_path,
+                model_input,
                 sess_options=opts,
                 providers=_providers,
             )
@@ -589,8 +615,9 @@ class LivenessDetector:
 
         self._score_history.append(combined)
 
-        # Require minimum frames before allowing high scores
-        if self._frame_index < self._MIN_FRAMES_FOR_PASS:
+        # Require minimum full-path frames before allowing high scores (fast-path
+        # _frame_index increments must never bypass full-liveness warm-up).
+        if len(self._score_history) < self._MIN_FRAMES_FOR_PASS:
             # MG-D-01: warm-up cap lowered 0.75 -> 0.65 so the first
             # _MIN_FRAMES_FOR_PASS frames can never clear the 0.70
             # full-path liveness gate. Before temporal evidence
@@ -1234,6 +1261,7 @@ class LivenessDetector:
             if 0.8 <= diff_val <= 12.0:
                 # Characteristic microscopic CMOS shot/thermal noise of live sensor
                 cmos_noise = True
+        self._clear_last_raw_roi()
         self._last_raw_roi = roi.copy()
 
         # Count how many recent frames have very low hamming distance (perceptually identical)
@@ -1248,8 +1276,15 @@ class LivenessDetector:
             self._duplicate_frame_count = max(0, self._duplicate_frame_count - 1)
             return 0.95
 
-        if cmos_noise:
-            self._duplicate_frame_count = max(0, min(self._duplicate_frame_count, 1))
+        # Do not let CMOS sensor noise wipe accumulated duplicate counts or
+        # excuse sustained matching hashes / an already-tripped replay taint.
+        if (
+            cmos_noise
+            and not self.replay_flagged_this_session()
+            and self._duplicate_frame_count < 2
+            and matches <= 2
+        ):
+            self._duplicate_frame_count = max(self._duplicate_frame_count, 1)
             return 0.85
 
         self._duplicate_frame_count += 1

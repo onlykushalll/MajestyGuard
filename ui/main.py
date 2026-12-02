@@ -10,16 +10,17 @@ Usage:
 from __future__ import annotations
 
 import ctypes
-import ctypes.wintypes
+import ctypes.wintypes as wintypes
 import json
 import logging
 import os
+import queue
 import signal
 import sys
 import threading
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from PyQt6.QtCore import Qt, QTimer, QObject, QSettings, pyqtSignal
 from PyQt6.QtWidgets import QApplication
@@ -28,6 +29,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 if not getattr(sys, "frozen", False):
     sys.path.insert(1, str(Path(__file__).resolve().parents[1]))
 from island import IslandWidget
+from parent_watch import (
+    OrphanGuard,
+    configured_daemon_create_time,
+    configured_daemon_pid,
+    quit_flag_path,
+    quit_requested,
+)
 from soft_lock import SoftLockOverlay
 from states import get_state, COMMAND_PIPE_NAME, PIPE_NAME
 from verification_feedback import request_verification_with_feedback
@@ -39,6 +47,195 @@ logging.basicConfig(
     handlers=[logging.StreamHandler(sys.stdout)],
 )
 
+# ── Win32 Pipe & Server Identity Prototypes ───────────────────────────────────
+
+_INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+_SECURITY_SQOS_PRESENT = 0x00100000
+_SECURITY_IDENTIFICATION = 0x00010000
+_PIPE_CLIENT_FLAGS = _SECURITY_SQOS_PRESENT | _SECURITY_IDENTIFICATION
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_TOKEN_QUERY = 0x0008
+_TOKEN_USER_CLASS = 1
+_OPEN_EXISTING = 3
+_GENERIC_WRITE_FLAG = 0x40000000
+
+
+class _SID_AND_ATTRIBUTES(ctypes.Structure):
+    _fields_ = [("Sid", ctypes.c_void_p), ("Attributes", wintypes.DWORD)]
+
+
+class _TOKEN_USER(ctypes.Structure):
+    _fields_ = [("User", _SID_AND_ATTRIBUTES)]
+
+
+def _is_invalid_handle(handle) -> bool:
+    return handle in (None, 0, -1, _INVALID_HANDLE_VALUE)
+
+
+def _bind_kernel32_pipe_api(k32) -> None:
+    specs = {
+        "WaitNamedPipeW": ([wintypes.LPCWSTR, wintypes.DWORD], wintypes.BOOL),
+        "CreateFileW": (
+            [
+                wintypes.LPCWSTR,
+                wintypes.DWORD,
+                wintypes.DWORD,
+                ctypes.c_void_p,
+                wintypes.DWORD,
+                wintypes.DWORD,
+                wintypes.HANDLE,
+            ],
+            wintypes.HANDLE,
+        ),
+        "ReadFile": (
+            [
+                wintypes.HANDLE,
+                ctypes.c_void_p,
+                wintypes.DWORD,
+                ctypes.POINTER(wintypes.DWORD),
+                ctypes.c_void_p,
+            ],
+            wintypes.BOOL,
+        ),
+        "WriteFile": (
+            [
+                wintypes.HANDLE,
+                ctypes.c_void_p,
+                wintypes.DWORD,
+                ctypes.POINTER(wintypes.DWORD),
+                ctypes.c_void_p,
+            ],
+            wintypes.BOOL,
+        ),
+        "FlushFileBuffers": ([wintypes.HANDLE], wintypes.BOOL),
+        "CloseHandle": ([wintypes.HANDLE], wintypes.BOOL),
+        "CancelIoEx": ([wintypes.HANDLE, ctypes.c_void_p], wintypes.BOOL),
+        "GetNamedPipeServerProcessId": (
+            [wintypes.HANDLE, ctypes.POINTER(wintypes.ULONG)],
+            wintypes.BOOL,
+        ),
+        "OpenProcess": ([wintypes.DWORD, wintypes.BOOL, wintypes.DWORD], wintypes.HANDLE),
+        "GetCurrentProcess": ([], wintypes.HANDLE),
+    }
+    for name, (argtypes, restype) in specs.items():
+        fn = getattr(k32, name, None)
+        if fn is None:
+            continue
+        try:
+            fn.argtypes = argtypes
+            fn.restype = restype
+        except AttributeError:
+            pass
+
+
+def _bind_advapi32_api(advapi32) -> None:
+    specs = {
+        "OpenProcessToken": (
+            [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)],
+            wintypes.BOOL,
+        ),
+        "GetTokenInformation": (
+            [
+                wintypes.HANDLE,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                wintypes.DWORD,
+                ctypes.POINTER(wintypes.DWORD),
+            ],
+            wintypes.BOOL,
+        ),
+        "IsValidSid": ([ctypes.c_void_p], wintypes.BOOL),
+        "GetLengthSid": ([ctypes.c_void_p], wintypes.DWORD),
+    }
+    for name, (argtypes, restype) in specs.items():
+        fn = getattr(advapi32, name, None)
+        if fn is None:
+            continue
+        try:
+            fn.argtypes = argtypes
+            fn.restype = restype
+        except AttributeError:
+            pass
+
+
+def _process_user_sid_bytes(proc_handle, k32, advapi32) -> Optional[bytes]:
+    tok = wintypes.HANDLE()
+    if not advapi32.OpenProcessToken(proc_handle, _TOKEN_QUERY, ctypes.byref(tok)):
+        return None
+    try:
+        needed = wintypes.DWORD(0)
+        advapi32.GetTokenInformation(tok, _TOKEN_USER_CLASS, None, 0, ctypes.byref(needed))
+        if needed.value <= 0:
+            return None
+        buf = ctypes.create_string_buffer(needed.value)
+        if not advapi32.GetTokenInformation(
+            tok, _TOKEN_USER_CLASS, buf, needed.value, ctypes.byref(needed)
+        ):
+            return None
+        token_user = ctypes.cast(buf, ctypes.POINTER(_TOKEN_USER)).contents
+        sid_ptr = token_user.User.Sid
+        if not sid_ptr or not advapi32.IsValidSid(sid_ptr):
+            return None
+        sid_len = int(advapi32.GetLengthSid(sid_ptr))
+        if sid_len <= 0:
+            return None
+        return ctypes.string_at(sid_ptr, sid_len)
+    finally:
+        k32.CloseHandle(tok)
+
+
+def _verify_pipe_server(
+    handle,
+    expected_pid: Optional[int] = None,
+    *,
+    k32=None,
+    advapi32=None,
+) -> bool:
+    """Verify the connected named-pipe server PID and user SID before trusting I/O."""
+    if _is_invalid_handle(handle):
+        return False
+    try:
+        if k32 is None:
+            k32 = ctypes.windll.kernel32
+        if advapi32 is None:
+            advapi32 = ctypes.windll.advapi32
+        _bind_kernel32_pipe_api(k32)
+        _bind_advapi32_api(advapi32)
+
+        server_pid = wintypes.ULONG(0)
+        if not k32.GetNamedPipeServerProcessId(handle, ctypes.byref(server_pid)):
+            log.warning("Rejecting pipe: GetNamedPipeServerProcessId failed")
+            return False
+        pid = int(server_pid.value)
+        if pid <= 0:
+            log.warning("Rejecting pipe: invalid server PID %d", pid)
+            return False
+        if expected_pid is not None and pid != int(expected_pid):
+            log.warning("Rejecting pipe: server PID %d != expected daemon PID %d", pid, expected_pid)
+            return False
+
+        current_sid = _process_user_sid_bytes(k32.GetCurrentProcess(), k32, advapi32)
+        if not current_sid:
+            log.warning("Rejecting pipe: unable to query current user SID")
+            return False
+
+        server_proc = k32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if _is_invalid_handle(server_proc):
+            log.warning("Rejecting pipe: unable to open server PID %d", pid)
+            return False
+        try:
+            server_sid = _process_user_sid_bytes(server_proc, k32, advapi32)
+        finally:
+            k32.CloseHandle(server_proc)
+
+        if not server_sid or server_sid != current_sid:
+            log.warning("Rejecting pipe: server PID %d SID mismatch", pid)
+            return False
+        return True
+    except Exception:
+        log.warning("Rejecting pipe: server identity verification raised", exc_info=True)
+        return False
+
 
 # ── IPC bridge ────────────────────────────────────────────────────────────────
 
@@ -46,53 +243,96 @@ class StateSignal(QObject):
     state_changed = pyqtSignal(object)
 
 
+class _ShutdownBridge(QObject):
+    requested = pyqtSignal()
+
+
 class PipeReader(threading.Thread):
     """
     Background thread: polls MajestyGuard_UI named pipe.
-    Each connection delivers one JSON line then closes.
+    Each connection delivers newline-terminated JSON states.
     Emits via StateSignal → Qt main thread (thread-safe).
     """
 
-    def __init__(self, signal_obj: StateSignal, stop_event: threading.Event):
+    def __init__(
+        self,
+        signal_obj: StateSignal,
+        stop_event: threading.Event,
+        *,
+        expected_server_pid: Optional[int] = None,
+        server_verifier: Optional[Callable[[object, Optional[int]], bool]] = None,
+    ):
         super().__init__(name="mg-ui-pipe", daemon=True)
-        self._sig  = signal_obj
+        self._sig = signal_obj
         # NOT ``_stop``: that name belongs to threading.Thread internals and
         # shadowing it breaks Thread.join().
         self._stop_event = stop_event
-        self._last_state_dict = {}
+        self._state_lock = threading.Lock()
+        self._last_state_dict: dict = {}
+        self._last_seq: Optional[int] = None
+        self._last_generation: Optional[int] = None
         self._pending = b""
+        self._expected_server_pid = (
+            configured_daemon_pid() if expected_server_pid is None else expected_server_pid
+        )
+        self._verify_server = server_verifier or _verify_pipe_server
+
+    def invalidate_state_cache(self) -> None:
+        """Clear last-state dedup so a daemon re-emit after optimistic UI state is not dropped."""
+        with self._state_lock:
+            self._last_state_dict = {}
+
+    def reset_stream(self) -> None:
+        with self._state_lock:
+            self._pending = b""
+            self._last_state_dict = {}
+            self._last_seq = None
+            self._last_generation = None
 
     def run(self) -> None:
-        GENERIC_READ  = 0x80000000
-        OPEN_EXISTING = 3
-        INVALID       = 18446744073709551615
-        k32           = ctypes.windll.kernel32
+        GENERIC_READ = 0x80000000
+        k32 = ctypes.windll.kernel32
+        _bind_kernel32_pipe_api(k32)
 
         log.info("Pipe reader started — connecting to %s", PIPE_NAME)
 
         while not self._stop_event.is_set():
             # Wait up to 2s for pipe to become available
-            available = k32.WaitNamedPipeW(ctypes.create_unicode_buffer(PIPE_NAME), 2000)
+            available = k32.WaitNamedPipeW(PIPE_NAME, 2000)
             if not available:
                 time.sleep(0.3)
                 continue
 
             handle = k32.CreateFileW(
-                PIPE_NAME, GENERIC_READ,
-                0, None, OPEN_EXISTING, 0, None
+                PIPE_NAME,
+                GENERIC_READ,
+                0,
+                None,
+                _OPEN_EXISTING,
+                _PIPE_CLIENT_FLAGS,
+                None,
             )
-            if handle in (-1, 0, INVALID):
+            if _is_invalid_handle(handle):
                 time.sleep(0.3)
                 continue
 
+            if not self._verify_server(handle, self._expected_server_pid):
+                k32.CloseHandle(handle)
+                time.sleep(0.3)
+                continue
 
-            self._pending = b""
+            self.reset_stream()
             try:
                 while not self._stop_event.is_set():
-                    buf        = ctypes.create_string_buffer(4096)
-                    bytes_read = ctypes.wintypes.DWORD(0)
-                    ok = k32.ReadFile(handle, buf, ctypes.sizeof(buf) - 1,
-                                      ctypes.byref(bytes_read), None)
+                    buf = ctypes.create_string_buffer(4096)
+                    bytes_read = wintypes.DWORD(0)
+                    ok = k32.ReadFile(
+                        handle,
+                        buf,
+                        ctypes.sizeof(buf) - 1,
+                        ctypes.byref(bytes_read),
+                        None,
+                    )
                     if not ok or bytes_read.value == 0:
                         break  # Server disconnected or pipe closed
                     self.feed(buf.raw[:bytes_read.value])
@@ -121,9 +361,36 @@ class PipeReader(threading.Thread):
             if not isinstance(data, dict):
                 log.warning("Ignoring non-object state payload: %r", raw[:80])
                 return
-            if data == self._last_state_dict:
+
+            has_seq = "seq" in data and data["seq"] is not None
+            has_gen = "generation" in data and data["generation"] is not None
+            seq = data.get("seq")
+            gen = data.get("generation")
+            if has_seq and (not isinstance(seq, int) or isinstance(seq, bool)):
+                log.warning("Ignoring state payload with non-integer seq: %r", raw[:80])
                 return
-            self._last_state_dict = data
+            if has_gen and (not isinstance(gen, int) or isinstance(gen, bool)):
+                log.warning("Ignoring state payload with non-integer generation: %r", raw[:80])
+                return
+
+            with self._state_lock:
+                if has_gen:
+                    if self._last_generation is not None and gen < self._last_generation:
+                        return
+                    if self._last_generation is None or gen > self._last_generation:
+                        self._last_generation = gen
+                        self._last_seq = None
+                        self._last_state_dict = {}
+
+                if has_seq:
+                    if self._last_seq is not None and seq <= self._last_seq:
+                        return
+                    self._last_seq = seq
+                    self._last_state_dict = data
+                else:
+                    if data == self._last_state_dict:
+                        return
+                    self._last_state_dict = data
 
             state = get_state(
                 data.get("state", "idle"),
@@ -145,76 +412,193 @@ class PipeReader(threading.Thread):
 
 # ── Main ──────────────────────────────────────────────────────────────────────
 
-class CommandWriter:
-    """Best-effort UI-to-daemon command sender."""
 
-    def __init__(self):
+class _QueuedCommand:
+    def __init__(self, payload: str) -> None:
+        self.payload = payload
+        self.done = threading.Event()
+        self.cancelled = threading.Event()
+        self.ok = False
+        self.handle_lock = threading.Lock()
+        self.active_handle: Optional[int] = None
+
+
+class CommandWriter:
+    """Cancellable queued UI-to-daemon command sender."""
+
+    def __init__(
+        self,
+        *,
+        expected_server_pid: Optional[int] = None,
+        server_verifier: Optional[Callable[[object, Optional[int]], bool]] = None,
+        write_timeout: float = 0.4,
+    ):
         self._last_verify_at = 0.0
+        self._verify_lock = threading.Lock()
+        self._expected_server_pid = (
+            configured_daemon_pid() if expected_server_pid is None else expected_server_pid
+        )
+        self._verify_server = server_verifier or _verify_pipe_server
+        self._write_timeout = max(0.05, float(write_timeout))
+        self._queue: queue.Queue[Optional[_QueuedCommand]] = queue.Queue(maxsize=16)
+        self._stop_event = threading.Event()
+        self._worker_lock = threading.Lock()
+        self._worker: Optional[threading.Thread] = None
+        self._active_lock = threading.Lock()
+        self._active_item: Optional[_QueuedCommand] = None
+
+    def _ensure_worker(self) -> None:
+        with self._worker_lock:
+            if self._stop_event.is_set():
+                return
+            if self._worker is None or not self._worker.is_alive():
+                self._worker = threading.Thread(
+                    target=self._worker_loop, name="mg-cmd-writer", daemon=True
+                )
+                self._worker.start()
+
+    def _worker_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                item = self._queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if item is None:
+                break
+            if self._stop_event.is_set() or item.cancelled.is_set():
+                item.ok = False
+                item.done.set()
+                continue
+            with self._active_lock:
+                self._active_item = item
+            try:
+                item.ok = bool(self._sync_write_command(item.payload, item=item))
+            except Exception:
+                log.debug("Command pipe write raised", exc_info=True)
+                item.ok = False
+            finally:
+                with self._active_lock:
+                    if self._active_item is item:
+                        self._active_item = None
+                item.done.set()
+
+    def _cancel_item(self, item: _QueuedCommand) -> None:
+        item.cancelled.set()
+        with item.handle_lock:
+            handle = item.active_handle
+        if not _is_invalid_handle(handle):
+            try:
+                k32 = ctypes.windll.kernel32
+                _bind_kernel32_pipe_api(k32)
+                k32.CancelIoEx(handle, None)
+            except Exception:
+                pass
+
+    def cancel_pending(self) -> None:
+        """Cancel any queued or in-flight command writes."""
+        with self._active_lock:
+            active = self._active_item
+        if active is not None:
+            self._cancel_item(active)
+        while True:
+            try:
+                queued = self._queue.get_nowait()
+            except queue.Empty:
+                break
+            if queued is not None:
+                queued.cancelled.set()
+                queued.ok = False
+                queued.done.set()
+
+    def close(self) -> None:
+        self._stop_event.set()
+        self.cancel_pending()
+        try:
+            self._queue.put_nowait(None)
+        except queue.Full:
+            pass
+        with self._worker_lock:
+            worker = self._worker
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=0.5)
 
     def verify_requested(self, source: str) -> bool:
-        now = time.monotonic()
-        if now - self._last_verify_at < 0.35:
-            return False
-        self._last_verify_at = now
-        payload = json.dumps({"cmd": "verify_requested", "source": source}, separators=(",", ":")) + "\n"
-        return self._write_command(payload)
+        with self._verify_lock:
+            now = time.monotonic()
+            if now - self._last_verify_at < 0.35:
+                return False
+            payload = json.dumps({"cmd": "verify_requested", "source": source}, separators=(",", ":")) + "\n"
+            ok = self._write_command(payload)
+            if ok:
+                self._last_verify_at = time.monotonic()
+            return ok
 
     def emergency_lock(self, source: str = "ui") -> bool:
         payload = json.dumps({"cmd": "emergency_lock", "source": source}, separators=(",", ":")) + "\n"
-        return self._write_command(payload)
+        return self._write_command(payload, cancel_pending=True)
 
     def windows_lock_used(self, source: str = "ui") -> bool:
         payload = json.dumps({"cmd": "windows_lock_used", "source": source}, separators=(",", ":")) + "\n"
-        return self._write_command(payload)
+        return self._write_command(payload, cancel_pending=True)
 
-    def _write_command(self, payload: str) -> bool:
-        """Write a command to the daemon's pipe and report whether it
-        actually reached the pipe. The blocking Win32 I/O still runs on a
-        background thread (WaitNamedPipeW alone can take up to 250ms,
-        which would visibly stall the UI thread) but this now waits
-        briefly for the real outcome instead of assuming success —
-        callers that show UI feedback based on this return value need
-        that feedback to be honest, especially when the daemon isn't
-        actually running to receive the command."""
-        result: dict[str, bool] = {"ok": False}
-        done = threading.Event()
+    def _write_command(self, payload: str, *, cancel_pending: bool = False) -> bool:
+        """Queue a command write onto the dedicated pipe worker and wait briefly
+        for completion. Timed-out or superseded writes are cancelled so stale
+        commands cannot fire later after state transitions."""
+        if self._stop_event.is_set():
+            return False
+        if cancel_pending:
+            self.cancel_pending()
+        self._ensure_worker()
+        item = _QueuedCommand(payload=payload)
+        try:
+            self._queue.put_nowait(item)
+        except queue.Full:
+            log.warning("Command writer queue full; dropping command")
+            return False
 
-        def _run() -> None:
-            try:
-                result["ok"] = self._sync_write_command(payload)
-            except Exception:
-                log.debug("Command pipe write raised", exc_info=True)
-            finally:
-                done.set()
+        if not item.done.wait(timeout=self._write_timeout):
+            self._cancel_item(item)
+            return False
+        if item.cancelled.is_set():
+            return False
+        return bool(item.ok)
 
-        threading.Thread(target=_run, daemon=True).start()
-        # Slightly above the pipe's own 250ms connect timeout so a slow-
-        # but-working pipe isn't misreported as failed.
-        done.wait(timeout=0.4)
-        return result["ok"]
-
-    def _sync_write_command(self, payload: str) -> bool:
-        GENERIC_WRITE = 0x40000000
-        OPEN_EXISTING = 3
-        INVALID = 18446744073709551615
+    def _sync_write_command(self, payload: str, item: Optional[_QueuedCommand] = None) -> bool:
+        if item is not None and item.cancelled.is_set():
+            return False
         k32 = ctypes.windll.kernel32
+        _bind_kernel32_pipe_api(k32)
 
-        k32.WaitNamedPipeW(ctypes.create_unicode_buffer(COMMAND_PIPE_NAME), 250)
+        k32.WaitNamedPipeW(COMMAND_PIPE_NAME, 250)
+        if item is not None and item.cancelled.is_set():
+            return False
+
         handle = k32.CreateFileW(
             COMMAND_PIPE_NAME,
-            GENERIC_WRITE,
+            _GENERIC_WRITE_FLAG,
             0,
             None,
-            OPEN_EXISTING,
-            0,
+            _OPEN_EXISTING,
+            _PIPE_CLIENT_FLAGS,
             None,
         )
-        if handle in (-1, 0, INVALID):
+        if _is_invalid_handle(handle):
             log.debug("Command pipe unavailable")
             return False
         try:
+            if not self._verify_server(handle, self._expected_server_pid):
+                return False
+            if item is not None and item.cancelled.is_set():
+                return False
+            if item is not None:
+                with item.handle_lock:
+                    item.active_handle = handle
+                    if item.cancelled.is_set():
+                        item.active_handle = None
+                        return False
             data = payload.encode("utf-8")
-            written = ctypes.wintypes.DWORD(0)
+            written = wintypes.DWORD(0)
             ok = k32.WriteFile(
                 handle,
                 ctypes.create_string_buffer(data),
@@ -224,10 +608,28 @@ class CommandWriter:
             )
             if not ok:
                 log.debug("Command pipe write failed")
-            return bool(ok)
+            return bool(ok) and int(written.value) == len(data)
         finally:
+            if item is not None:
+                with item.handle_lock:
+                    item.active_handle = None
             k32.CloseHandle(handle)
 
+
+def _make_signal_shutdown_handler(
+    stop_event: threading.Event,
+    schedule_shutdown: Callable[[], None],
+) -> Callable[[int, object], None]:
+    """Signal handler that only sets stop_event and schedules Qt teardown."""
+
+    def _handler(_signum: int, _frame: object = None) -> None:
+        stop_event.set()
+        try:
+            schedule_shutdown()
+        except Exception:
+            pass
+
+    return _handler
 
 
 def main() -> None:
@@ -239,10 +641,16 @@ def main() -> None:
     shield: Optional[SoftLockOverlay] = None
     widget: Optional[IslandWidget] = None
 
+    sig = StateSignal()
+    stop_event = threading.Event()
+    reader = PipeReader(sig, stop_event)
+
     def _request_verification(source: str) -> None:
         if widget is None:
             return
-        if not request_verification_with_feedback(command_writer, shield, widget, source):
+        if not request_verification_with_feedback(
+            command_writer, shield, widget, source, pipe_reader=reader
+        ):
             log.warning(
                 "Verify-now request from %r did not reach the daemon (pipe unavailable) "
                 "- no UI feedback was shown, since showing 'verifying' here would be "
@@ -287,14 +695,31 @@ def main() -> None:
     widget.hide()
 
     try:
-        from soft_lock import recover_gestures_after_crash
+        from soft_lock import recover_accessibility_after_crash, recover_gestures_after_crash
         recover_gestures_after_crash()
+        recover_accessibility_after_crash()
     except Exception:
         pass
 
-    sig        = StateSignal()
-    stop_event = threading.Event()
-    reader     = PipeReader(sig, stop_event)
+    shutdown_started = threading.Event()
+
+    def _shutdown() -> None:
+        if shutdown_started.is_set():
+            return
+        shutdown_started.set()
+        log.info("Shutting down UI")
+        stop_event.set()
+        command_writer.close()
+        try:
+            from soft_lock import _uninstall_hooks, _set_taskbar_visible
+            _uninstall_hooks()
+            _set_taskbar_visible(True)
+        except Exception:
+            pass
+        if shield is not None:
+            shield._allow_close = True
+            shield.close()
+        app.quit()
 
     def _apply_state(state):
         if state.name == "exit":
@@ -310,24 +735,14 @@ def main() -> None:
     reader.start()
     log.info("MajestyGuard Dynamic Island running")
 
-    def _shutdown(*_):
-        log.info("Shutting down UI")
-        stop_event.set()
-        try:
-            from soft_lock import _uninstall_hooks, _set_taskbar_visible
-            _uninstall_hooks()
-            _set_taskbar_visible(True)
-        except Exception:
-            pass
-        app.quit()
-
-    signal.signal(signal.SIGINT,  _shutdown)
-    signal.signal(signal.SIGTERM, _shutdown)
+    shutdown_bridge = _ShutdownBridge()
+    shutdown_bridge.requested.connect(_shutdown, Qt.ConnectionType.QueuedConnection)
+    signal_handler = _make_signal_shutdown_handler(stop_event, shutdown_bridge.requested.emit)
+    signal.signal(signal.SIGINT, signal_handler)
+    signal.signal(signal.SIGTERM, signal_handler)
 
     # Exit when the daemon that launched this UI is gone (see parent_watch).
-    from parent_watch import OrphanGuard, configured_daemon_pid, quit_flag_path, quit_requested
-
-    guard = OrphanGuard(configured_daemon_pid())
+    guard = OrphanGuard(configured_daemon_pid(), create_time=configured_daemon_create_time())
     orphan_timer = QTimer()
     orphan_timer.setInterval(3000)
 
@@ -357,7 +772,7 @@ def main() -> None:
 
     # Let Ctrl+C propagate through Qt event loop
     timer = QTimer()
-    timer.start(500)
+    timer.start(250)
     timer.timeout.connect(lambda: None)
 
     sys.exit(app.exec())

@@ -107,10 +107,12 @@ def test_rppg_confident_no_pulse_snr_veto_heavily_penalizes_liveness():
     frame = np.zeros((200, 200, 3), dtype=np.uint8)
 
     det_veto = make_detector(rppg_snr=1.05, rppg_score=0.0)
-    score_veto = det_veto.score_full(frame, face)
+    for _ in range(LivenessDetector._MIN_FRAMES_FOR_PASS):
+        score_veto = det_veto.score_full(frame, face)
 
     det_soft = make_detector(rppg_snr=1.25, rppg_score=0.0)
-    score_soft = det_soft.score_full(frame, face)
+    for _ in range(LivenessDetector._MIN_FRAMES_FOR_PASS):
+        score_soft = det_soft.score_full(frame, face)
 
     assert score_soft - score_veto >= 0.15
 

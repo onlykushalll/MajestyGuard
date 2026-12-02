@@ -221,3 +221,61 @@ def test_camera_privacy_probe_checks_desktop_and_current_app(monkeypatch):
     assert windows_camera_privacy_blocked() is False
     rules.clear()
     assert windows_camera_privacy_blocked() is None
+
+
+def test_no_frames_escalates_backoff_and_status():
+    health, clock = _health(base_delay_s=1.0, max_delay_s=8.0)
+    delays = []
+    for _ in range(4):
+        assert health.record_no_frames() is CameraFault.NO_FRAMES
+        delays.append(round(health.seconds_until_retry(), 3))
+        clock.now += 100.0
+
+    assert delays == [1.0, 2.0, 4.0, 8.0]
+    assert health.consecutive_open_failures == 4
+    assert health.status is CameraStatus.RECOVERING
+
+
+def test_windows_camera_privacy_blocked_checks_nonpackaged_and_app_subkey(monkeypatch):
+    import builtins
+    import types
+    import camera_health
+
+    def run_probe(tree):
+        class FakeKey:
+            def __init__(self, path):
+                self.path = path
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        fake_winreg = types.SimpleNamespace(
+            HKEY_LOCAL_MACHINE="HKLM",
+            HKEY_CURRENT_USER="HKCU",
+            OpenKey=lambda hive, sub: FakeKey((hive, sub)) if (hive, sub) in tree else (_ for _ in ()).throw(OSError("missing")),
+            QueryValueEx=lambda key, name: (tree[key.path]["Value"], 1) if "Value" in tree[key.path] else (_ for _ in ()).throw(OSError("missing")),
+            EnumKey=lambda key, idx: tree[key.path]["subkeys"][idx] if idx < len(tree[key.path].get("subkeys", [])) else (_ for _ in ()).throw(OSError("end")),
+        )
+        orig_import = builtins.__import__
+        monkeypatch.setattr(builtins, "__import__", lambda n, *a, **kw: fake_winreg if n == "winreg" else orig_import(n, *a, **kw))
+        return camera_health.windows_camera_privacy_blocked(executable=r"C:\MG\MajestyGuardDaemon.exe")
+
+    base = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\webcam"
+    assert run_probe({
+        ("HKCU", base): {"Value": "Allow"},
+        ("HKCU", base + r"\NonPackaged"): {"Value": "Deny"},
+    }) is True
+
+    subkey_name = r"C:#MG#MajestyGuardDaemon.exe"
+    assert run_probe({
+        ("HKCU", base): {"Value": "Allow"},
+        ("HKCU", base + r"\NonPackaged"): {"Value": "Allow", "subkeys": [subkey_name]},
+        ("HKCU", rf"{base}\NonPackaged\{subkey_name}"): {"Value": "Deny"},
+    }) is True
+
+    assert run_probe({
+        ("HKCU", base): {"Value": "Allow"},
+        ("HKCU", base + r"\NonPackaged"): {"Value": "Allow", "subkeys": [subkey_name]},
+        ("HKCU", rf"{base}\NonPackaged\{subkey_name}"): {"Value": "Allow"},
+    }) is False

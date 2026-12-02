@@ -38,9 +38,19 @@ import win32pipe   # type: ignore
 import win32security  # type: ignore
 import pywintypes  # type: ignore
 
+from pipe_security import (
+    build_user_pipe_security_attributes,
+    current_user_sid_str,
+    verify_client_identity,
+)
+
 log = logging.getLogger(__name__)
 
 PIPE_NAME = r"\\.\pipe\MajestyGuard_WHCDF"
+_PIPE_REJECT_REMOTE_CLIENTS = getattr(win32pipe, "PIPE_REJECT_REMOTE_CLIENTS", 0x00000008)
+_FILE_FLAG_FIRST_PIPE_INSTANCE = getattr(win32file, "FILE_FLAG_FIRST_PIPE_INSTANCE", 0x00080000)
+_ERROR_PIPE_CONNECTED = 535
+_ERROR_NO_DATA = 232
 
 # ---------------------------------------------------------------------------
 # Shared face-state — updated by the daemon's recognition loop
@@ -151,21 +161,45 @@ def _local_pipe_clients_allowed() -> bool:
     return _env_enabled("MG_WHCDF_ALLOW_LOCAL_PIPE_CLIENTS")
 
 
-def _build_security_attributes() -> Optional[win32security.SECURITY_ATTRIBUTES]:
-    """Bind WHCDF pipe to SYSTEM, Administrators, and current user SID."""
+def _build_security_attributes() -> win32security.SECURITY_ATTRIBUTES:
+    """Bind WHCDF pipe to SYSTEM, Administrators, and current user SID (fail closed)."""
+    return build_user_pipe_security_attributes()
+
+
+def _is_allowed_whcdf_client(client_pid: int) -> bool:
+    """Verify connected client PID is stable and runs as current user or SYSTEM."""
     try:
-        from pipe_security import build_user_pipe_sddl
-        sddl = build_user_pipe_sddl()
-        sd = win32security.ConvertStringSecurityDescriptorToSecurityDescriptor(
-            sddl, win32security.SDDL_REVISION_1
-        )
-        sa = win32security.SECURITY_ATTRIBUTES()
-        sa.SECURITY_DESCRIPTOR = sd
-        sa.bInheritHandle = 0
-        return sa
+        allowed = {current_user_sid_str(), "S-1-5-18"}
     except Exception:
-        log.warning("Failed to build custom SDDL for WHCDF pipe; using process default DACL")
-        return None
+        return False
+    return verify_client_identity(client_pid, allowed_sids=allowed, label="WHCDF")
+
+
+def _create_whcdf_pipe_handle(pipe_name: str = PIPE_NAME):
+    sa = _build_security_attributes()
+    return win32pipe.CreateNamedPipe(
+        pipe_name,
+        win32pipe.PIPE_ACCESS_DUPLEX | _FILE_FLAG_FIRST_PIPE_INSTANCE,
+        win32pipe.PIPE_TYPE_MESSAGE
+        | win32pipe.PIPE_READMODE_MESSAGE
+        | win32pipe.PIPE_WAIT
+        | _PIPE_REJECT_REMOTE_CLIENTS,
+        1,
+        4096, 4096, 0, sa,
+    )
+
+
+def _close_pipe_handle(handle) -> None:
+    if handle is None:
+        return
+    try:
+        win32pipe.DisconnectNamedPipe(handle)
+    except pywintypes.error:
+        pass
+    try:
+        win32file.CloseHandle(handle)
+    except pywintypes.error:
+        pass
 
 
 def _authorize_hmac_request() -> tuple[Optional[bytes], Optional[str]]:
@@ -189,22 +223,34 @@ def _authorize_hmac_request() -> tuple[Optional[bytes], Optional[str]]:
     return key, None
 
 
-def _serve_one_connection_sync() -> None:
-    """Block until one client connects, handle the HMAC exchange, disconnect."""
-    sa = _build_security_attributes()
-    _PIPE_REJECT_REMOTE_CLIENTS = getattr(win32pipe, "PIPE_REJECT_REMOTE_CLIENTS", 0x00000008)
-    handle = win32pipe.CreateNamedPipe(
-        PIPE_NAME,
-        win32pipe.PIPE_ACCESS_DUPLEX,
-        win32pipe.PIPE_TYPE_MESSAGE
-        | win32pipe.PIPE_READMODE_MESSAGE
-        | win32pipe.PIPE_WAIT
-        | _PIPE_REJECT_REMOTE_CLIENTS,
-        2,
-        4096, 4096, 0, sa,
-    )
+def _serve_one_connection_sync(handle=None, *, close_on_exit: bool = True) -> None:
+    """Block until one client connects, verify PID/SID, handle HMAC exchange, disconnect."""
+    owns_handle = handle is None
+    if owns_handle:
+        handle = _create_whcdf_pipe_handle(PIPE_NAME)
     try:
-        win32pipe.ConnectNamedPipe(handle, None)
+        try:
+            win32pipe.ConnectNamedPipe(handle, None)
+        except pywintypes.error as exc:
+            winerr = getattr(exc, "winerror", None)
+            if winerr == _ERROR_PIPE_CONNECTED:
+                pass
+            elif winerr == _ERROR_NO_DATA:
+                return
+            else:
+                raise
+
+        try:
+            client_pid = int(win32pipe.GetNamedPipeClientProcessId(handle))
+        except (TypeError, ValueError, pywintypes.error):
+            log.warning("WHCDF: rejected client with unknown PID")
+            _reply(handle, "HMAC_DENIED\nclient-pid-unknown")
+            return
+
+        if not _is_allowed_whcdf_client(client_pid):
+            log.warning("WHCDF: rejected unauthorized client PID %d", client_pid)
+            _reply(handle, "HMAC_DENIED\nunauthorized-client")
+            return
 
         # Read all lines (up to 4096 bytes covers 4 lines of hex easily)
         _hr, raw = win32file.ReadFile(handle, 4096)
@@ -237,7 +283,13 @@ def _serve_one_connection_sync() -> None:
         _reply(handle, f"HMAC_OK\n{mac}")
 
     except pywintypes.error as e:
+        winerr = getattr(e, "winerror", None)
+        if winerr in (109, 232):  # ERROR_BROKEN_PIPE / ERROR_NO_DATA (premature client disconnect)
+            log.debug("WHCDF client disconnected before exchange: %s", e)
+            return
         log.error("WHCDF pipe error: %s", e)
+        if not close_on_exit:
+            raise
     finally:
         try:
             win32file.FlushFileBuffers(handle)
@@ -247,7 +299,11 @@ def _serve_one_connection_sync() -> None:
             win32pipe.DisconnectNamedPipe(handle)
         except pywintypes.error:
             pass
-        win32file.CloseHandle(handle)
+        if owns_handle and close_on_exit:
+            try:
+                win32file.CloseHandle(handle)
+            except pywintypes.error:
+                pass
 
 
 def _build_nonce_message(*nonce_hexes: str):
@@ -284,14 +340,25 @@ async def run_companion_ipc_server(stop_event: Optional[asyncio.Event] = None) -
     """
     log.info("WHCDF companion IPC server starting on %s", PIPE_NAME)
     loop = asyncio.get_running_loop()
-
-    while stop_event is None or not stop_event.is_set():
-        try:
-            # Run one blocking pipe accept+exchange in thread pool
-            await loop.run_in_executor(None, _serve_one_connection_sync)
-        except Exception:
-            log.exception("WHCDF: unexpected error in connection handler")
-            await asyncio.sleep(0.5)
+    handle = None
+    try:
+        while stop_event is None or not stop_event.is_set():
+            try:
+                if handle is None:
+                    handle = _create_whcdf_pipe_handle(PIPE_NAME)
+                await loop.run_in_executor(None, lambda h=handle: _serve_one_connection_sync(h, close_on_exit=False))
+            except pywintypes.error as exc:
+                log.warning("WHCDF pipe error; recreating handle: %s", exc)
+                _close_pipe_handle(handle)
+                handle = None
+                await asyncio.sleep(0.2)
+            except Exception:
+                log.exception("WHCDF: unexpected error in connection handler")
+                _close_pipe_handle(handle)
+                handle = None
+                await asyncio.sleep(0.5)
+    finally:
+        _close_pipe_handle(handle)
 
     log.info("WHCDF companion IPC server stopped")
 
@@ -302,12 +369,26 @@ def start_companion_ipc_thread(stop_event: threading.Event) -> threading.Thread:
     The daemon's main.py can use this if it's not async-first.
     """
     def _loop():
-        while not stop_event.is_set():
-            try:
-                _serve_one_connection_sync()
-            except Exception:
-                log.exception("WHCDF thread: connection handler error")
-                time.sleep(0.5)
+        handle = None
+        try:
+            while not stop_event.is_set():
+                try:
+                    if handle is None:
+                        handle = _create_whcdf_pipe_handle(PIPE_NAME)
+                    _serve_one_connection_sync(handle, close_on_exit=False)
+                except pywintypes.error as exc:
+                    if not stop_event.is_set():
+                        log.warning("WHCDF thread pipe error; recreating handle: %s", exc)
+                    _close_pipe_handle(handle)
+                    handle = None
+                    time.sleep(0.2)
+                except Exception:
+                    log.exception("WHCDF thread: connection handler error")
+                    _close_pipe_handle(handle)
+                    handle = None
+                    time.sleep(0.5)
+        finally:
+            _close_pipe_handle(handle)
         log.info("WHCDF companion IPC thread exited")
 
     t = threading.Thread(target=_loop, name="whcdf-ipc", daemon=True)

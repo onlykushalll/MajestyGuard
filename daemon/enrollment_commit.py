@@ -13,9 +13,11 @@ import io
 import json
 import os
 import shutil
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+import sys
 from typing import Callable, Optional
 
 import numpy as np
@@ -27,8 +29,45 @@ except ImportError:  # run as a script from daemon/
 
 SELECTION_POLICY = "continuous_coverage_then_quality_diversity"
 METADATA_VERSION = 6
+EXPECTED_EMBEDDING_DIM = 512
 GALLERY_DESCRIPTION = "MajestyGuard biometric embeddings"
 META_DESCRIPTION = "MajestyGuard enrollment metadata"
+
+
+@contextmanager
+def _enrollment_write_mutex(timeout_ms: int = 10000):
+    """Serialize enrollment gallery/metadata backup/commit across processes."""
+    if sys.platform != "win32":
+        yield
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+    k32.CreateMutexW.restype = wintypes.HANDLE
+    k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k32.WaitForSingleObject.restype = wintypes.DWORD
+    k32.ReleaseMutex.argtypes = [wintypes.HANDLE]
+    k32.ReleaseMutex.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+
+    handle = k32.CreateMutexW(None, False, "Local\\MajestyGuardEnrollmentCommit")
+    if not handle:
+        err = ctypes.get_last_error()
+        raise OSError(f"Failed to create enrollment commit mutex (error={err})")
+    acquired = False
+    try:
+        wait_rc = k32.WaitForSingleObject(handle, timeout_ms)
+        acquired = wait_rc in (0, 0x80)  # WAIT_OBJECT_0 or WAIT_ABANDONED
+        if not acquired:
+            raise OSError("Timed out waiting for enrollment commit mutex")
+        yield
+    finally:
+        if acquired:
+            k32.ReleaseMutex(handle)
+        k32.CloseHandle(handle)
 
 
 def _win_protect(data: bytes, description: str) -> bytes:
@@ -92,8 +131,8 @@ def build_metadata(result: CoverageResult, config: Optional[CoverageConfig] = No
     }
 
 
-def _validate(arr: np.ndarray) -> str:
-    if arr.ndim != 2 or arr.shape[0] < 1 or arr.shape[1] < 2:
+def _validate(arr: np.ndarray, *, expected_dim: int = EXPECTED_EMBEDDING_DIM) -> str:
+    if arr.ndim != 2 or arr.shape[0] < 1 or arr.shape[1] != expected_dim:
         return "bad_shape"
     if not np.all(np.isfinite(arr)):
         return "non_finite"
@@ -160,34 +199,36 @@ def commit_gallery(
             return CommitOutcome(False, f"invalid_embeddings:{problem}")
 
         gallery_path.parent.mkdir(parents=True, exist_ok=True)
-        backups = backup_existing([gallery_path, meta_path], protect=protect, is_protected=is_protected)
-        targets = [gallery_path, meta_path]
-        tmp_gallery = gallery_path.with_suffix(gallery_path.suffix + ".tmp")
-        tmp_meta = meta_path.with_suffix(meta_path.suffix + ".tmp")
+        with _enrollment_write_mutex():
+            backups = backup_existing([gallery_path, meta_path], protect=protect, is_protected=is_protected)
+            targets = [gallery_path, meta_path]
+            pid = os.getpid()
+            tmp_gallery = gallery_path.with_name(f"{gallery_path.name}.{pid}.tmp")
+            tmp_meta = meta_path.with_name(f"{meta_path.name}.{pid}.tmp")
 
-        try:
-            buf = io.BytesIO()
-            np.save(buf, arr, allow_pickle=False)
-            raw = buf.getvalue()
             try:
-                payload = protect(raw, GALLERY_DESCRIPTION)
-            except Exception as exc:
-                if not allow_plaintext:
-                    return CommitOutcome(False, f"encryption_failed:{exc}", backups=backups)
-                payload = raw
-            tmp_gallery.write_bytes(payload)
-            os.replace(tmp_gallery, gallery_path)
+                buf = io.BytesIO()
+                np.save(buf, arr, allow_pickle=False)
+                raw = buf.getvalue()
+                try:
+                    payload = protect(raw, GALLERY_DESCRIPTION)
+                except Exception as exc:
+                    if not allow_plaintext:
+                        return CommitOutcome(False, f"encryption_failed:{exc}", backups=backups)
+                    payload = raw
+                tmp_gallery.write_bytes(payload)
+                os.replace(tmp_gallery, gallery_path)
 
-            meta_bytes = json.dumps(metadata, indent=2).encode("utf-8")
-            tmp_meta.write_bytes(protect(meta_bytes, META_DESCRIPTION))
-            os.replace(tmp_meta, meta_path)
-        except Exception as exc:
-            errors = rollback(targets, backups)
-            return CommitOutcome(False, f"write_failed:{exc}", backups=backups,
-                                 rollback_errors=errors, rolled_back=not errors)
-        finally:
-            tmp_gallery.unlink(missing_ok=True)
-            tmp_meta.unlink(missing_ok=True)
+                meta_bytes = json.dumps(metadata, indent=2).encode("utf-8")
+                tmp_meta.write_bytes(protect(meta_bytes, META_DESCRIPTION))
+                os.replace(tmp_meta, meta_path)
+            except Exception as exc:
+                errors = rollback(targets, backups)
+                return CommitOutcome(False, f"write_failed:{exc}", backups=backups,
+                                     rollback_errors=errors, rolled_back=not errors)
+            finally:
+                tmp_gallery.unlink(missing_ok=True)
+                tmp_meta.unlink(missing_ok=True)
         return CommitOutcome(True, backups=backups)
     finally:
         arr.fill(0)

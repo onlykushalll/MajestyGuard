@@ -106,3 +106,47 @@ def test_invalid_existing_journal_never_gets_overwritten(tmp_path):
         assert not guard.engage()
         assert reg.values == USER
         assert path.read_text(encoding="utf-8") == original
+
+
+def test_engage_restore_and_crash_recovery_notify_settings_change(tmp_path):
+    events = []
+
+    class NotifyingReg(FakeReg):
+        def notify(self):
+            events.append("notified")
+
+    reg = NotifyingReg(USER)
+    path = tmp_path / "restore.json"
+    guard = GestureGuard(reg, path)
+    assert guard.engage() is True
+    assert len(events) == 1
+    assert guard.restore() is True
+    assert len(events) == 2
+
+    # Crash path + recovery
+    assert GestureGuard(reg, path).engage() is True
+    assert GestureGuard(reg, path).recover_after_crash() is True
+    assert len(events) == 4
+
+
+def test_win_registry_notify_broadcasts_wm_settingchange(monkeypatch):
+    import gesture_guard
+    from types import SimpleNamespace
+
+    calls = []
+
+    class FakeSend:
+        def __call__(self, hwnd, msg, wparam, lparam, flags, timeout, _result_ref):
+            calls.append((hwnd, msg, wparam, lparam, flags, timeout))
+            return 1
+
+    fake_user32 = SimpleNamespace(SendMessageTimeoutW=FakeSend())
+    monkeypatch.setattr(gesture_guard.ctypes, "windll", SimpleNamespace(user32=fake_user32), raising=False)
+
+    assert gesture_guard.notify_touchpad_settings_changed() is True
+    assert any(
+        c[0] == gesture_guard._HWND_BROADCAST
+        and c[1] == gesture_guard._WM_SETTINGCHANGE
+        and "PrecisionTouchPad" in str(c[3])
+        for c in calls
+    )

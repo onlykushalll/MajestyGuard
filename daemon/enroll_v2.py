@@ -714,9 +714,12 @@ def _write_metadata(
         None,
         0,
     )
-    tmp_meta = OUT_META_FILE.with_suffix(".json.tmp")
-    tmp_meta.write_bytes(protected)
-    os.replace(tmp_meta, OUT_META_FILE)
+    tmp_meta = OUT_META_FILE.with_name(f"{OUT_META_FILE.name}.{os.getpid()}.tmp")
+    try:
+        tmp_meta.write_bytes(protected)
+        os.replace(tmp_meta, OUT_META_FILE)
+    finally:
+        tmp_meta.unlink(missing_ok=True)
 
 
 def _backup_existing_artifacts() -> dict[Path, Path]:
@@ -832,6 +835,18 @@ def main() -> int:
         print("Use good lighting and keep your face centered.")
     print()
 
+    print("Verifying model integrity...")
+    from face_engine import _verify_model_pack_tofu
+
+    if not _verify_model_pack_tofu(str(MODELS_DIR), require_models=True):
+        print(f"ERROR: Model integrity verification failed for {MODELS_DIR}.")
+        _audit_event("enroll_rejected", reason="model_integrity_failed")
+        return 1
+    if not _verify_model_pack_tofu(str(LIVENESS_MODELS_DIR), require_models=True):
+        print(f"ERROR: Auxiliary model integrity verification failed for {LIVENESS_MODELS_DIR}.")
+        _audit_event("enroll_rejected", reason="liveness_model_integrity_failed")
+        return 1
+
     print("Loading InsightFace...")
     app = FaceAnalysis(
         name="buffalo_l",
@@ -844,7 +859,7 @@ def main() -> int:
     print()
 
     print("Loading liveness detector...")
-    liveness = LivenessDetector(model_dir=str(LIVENESS_MODELS_DIR))
+    liveness = LivenessDetector(model_dir=str(LIVENESS_MODELS_DIR), defer_heavy_models=True)
     print("Liveness detector loaded.")
     print()
 
@@ -964,8 +979,10 @@ def main() -> int:
             angle = studio.current_angle()
             try:
                 def _analyze_live_frame(analysis_frame):
-                    processed = _enhance_frame(analysis_frame)
+                    processed = None
+                    faces: list = []
                     try:
+                        processed = _enhance_frame(analysis_frame)
                         faces = app.get(processed)
                         face = _single_enrollment_face(faces)
                         if face is not None:
@@ -979,8 +996,15 @@ def main() -> int:
                         status = "one face only" if len(faces) > 1 else "no face"
                         return None, False, status, 0.0
                     finally:
-                        if processed is not analysis_frame:
+                        for detected_face in faces:
+                            for attr in ("normed_embedding", "embedding"):
+                                buf = getattr(detected_face, attr, None)
+                                if isinstance(buf, np.ndarray) and buf.flags.writeable:
+                                    buf.fill(0)
+                        if isinstance(processed, np.ndarray) and processed is not analysis_frame and processed.flags.writeable:
                             processed[:] = 0
+                        if isinstance(analysis_frame, np.ndarray) and analysis_frame.flags.writeable:
+                            analysis_frame[:] = 0
 
                 _schedule_studio_analysis(studio, raw_frame, _analyze_live_frame)
             except Exception:
@@ -1026,80 +1050,96 @@ def main() -> int:
                 ret, raw_frame = cap.read()
                 if not ret or raw_frame is None:
                     continue
-                frame = _enhance_frame(raw_frame)
+                frame = None
+                display = None
+                faces: list = []
+                try:
+                    frame = _enhance_frame(raw_frame)
 
-                faces = app.get(frame)
-                face = _single_enrollment_face(faces)
-                display = frame.copy()
-                status = "one face only" if len(faces) > 1 else "no face"
-                ready = False
-                height_frac = 0.0
+                    faces = app.get(frame)
+                    face = _single_enrollment_face(faces)
+                    display = frame.copy()
+                    status = "one face only" if len(faces) > 1 else "no face"
+                    ready = False
+                    height_frac = 0.0
 
-                if face is not None:
-                    x1, y1, x2, y2 = [int(v) for v in face.bbox]
-                    ready, status, quality = _face_readiness(frame, face, min_quality=min_quality)
-                    color = (0, 220, 0) if ready else (0, 165, 255)
-                    cv2.rectangle(display, (x1, y1), (x2, y2), color, 2)
-                    cv2.putText(
-                        display,
-                        f"{status} q={quality.score:.2f} det={face.det_score:.2f} h={quality.height_frac:.2f}",
-                        (max(0, x1), max(20, y1 - 10)),
-                        cv2.FONT_HERSHEY_SIMPLEX,
-                        0.55,
-                        color,
-                        1,
-                    )
-
-                label = f"{i}/{len(angles)} {angle} | SPACE=burst Q=quit"
-                cv2.putText(display, label, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 255, 255), 1)
-                cv2.putText(display, status, (10, 455), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 1)
-                cv2.imshow("MajestyGuard Enrollment", display)
-
-                key = cv2.waitKey(1) & 0xFF
-                if key == ord("q"):
-                    print("Aborted.")
-                    cap.release()
-                    cv2.destroyAllWindows()
-                    return 1
-
-                if key == ord(" "):
-                    if face is None:
-                        print("  No usable face detected. Reposition and try again.")
-                        continue
-
-                    ready, status, quality = _face_readiness(frame, face, min_quality=min_quality)
-                    if not ready:
-                        print(f"  Not ready: {status}. Reposition and try again.")
-                        continue
-
-                    burst = _capture_burst(
-                        cap,
-                        app,
-                        angle,
-                        i,
-                        samples_per_angle,
-                        min_quality,
-                        liveness,
-                        enrollment_deadline,
-                    )
-                    if _enrollment_deadline_expired(enrollment_deadline):
-                        return abort_with_cleanup("Enrollment timed out before all poses were captured; nothing was saved.")
-                    if len(burst) < samples_per_angle:
-                        print(
-                            f"  Only captured {len(burst)}/{samples_per_angle} good samples. "
-                            "Reposition and try again."
+                    if face is not None:
+                        x1, y1, x2, y2 = [int(v) for v in face.bbox]
+                        ready, status, quality = _face_readiness(frame, face, min_quality=min_quality)
+                        color = (0, 220, 0) if ready else (0, 165, 255)
+                        cv2.rectangle(display, (x1, y1), (x2, y2), color, 2)
+                        cv2.putText(
+                            display,
+                            f"{status} q={quality.score:.2f} det={face.det_score:.2f} h={quality.height_frac:.2f}",
+                            (max(0, x1), max(20, y1 - 10)),
+                            cv2.FONT_HERSHEY_SIMPLEX,
+                            0.55,
+                            color,
+                            1,
                         )
-                        continue
 
-                    samples.extend(burst)
-                    print(
-                        f"  CAPTURED {len(burst)} samples "
-                        f"det_score={face.det_score:.3f} height={quality.height_frac:.2f} "
-                        f"quality={quality.score:.2f}"
-                    )
-                    print()
-                    captured = True
-                    time.sleep(0.3)
+                    label = f"{i}/{len(angles)} {angle} | SPACE=burst Q=quit"
+                    cv2.putText(display, label, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 255, 255), 1)
+                    cv2.putText(display, status, (10, 455), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 1)
+                    cv2.imshow("MajestyGuard Enrollment", display)
+
+                    key = cv2.waitKey(1) & 0xFF
+                    if key == ord("q"):
+                        print("Aborted.")
+                        cap.release()
+                        cv2.destroyAllWindows()
+                        return 1
+
+                    if key == ord(" "):
+                        if face is None:
+                            print("  No usable face detected. Reposition and try again.")
+                            continue
+
+                        ready, status, quality = _face_readiness(frame, face, min_quality=min_quality)
+                        if not ready:
+                            print(f"  Not ready: {status}. Reposition and try again.")
+                            continue
+
+                        burst = _capture_burst(
+                            cap,
+                            app,
+                            angle,
+                            i,
+                            samples_per_angle,
+                            min_quality,
+                            liveness,
+                            enrollment_deadline,
+                        )
+                        if _enrollment_deadline_expired(enrollment_deadline):
+                            return abort_with_cleanup("Enrollment timed out before all poses were captured; nothing was saved.")
+                        if len(burst) < samples_per_angle:
+                            print(
+                                f"  Only captured {len(burst)}/{samples_per_angle} good samples. "
+                                "Reposition and try again."
+                            )
+                            continue
+
+                        samples.extend(burst)
+                        print(
+                            f"  CAPTURED {len(burst)} samples "
+                            f"det_score={face.det_score:.3f} height={quality.height_frac:.2f} "
+                            f"quality={quality.score:.2f}"
+                        )
+                        print()
+                        captured = True
+                        time.sleep(0.3)
+                finally:
+                    for detected_face in faces:
+                        for attr in ("normed_embedding", "embedding"):
+                            buf = getattr(detected_face, attr, None)
+                            if isinstance(buf, np.ndarray) and buf.flags.writeable:
+                                buf.fill(0)
+                    if isinstance(display, np.ndarray) and display.flags.writeable:
+                        display[:] = 0
+                    if isinstance(frame, np.ndarray) and frame is not raw_frame and frame.flags.writeable:
+                        frame[:] = 0
+                    if isinstance(raw_frame, np.ndarray) and raw_frame.flags.writeable:
+                        raw_frame[:] = 0
 
         cap.release()
         cv2.destroyAllWindows()
@@ -1133,70 +1173,77 @@ def main() -> int:
 
     import enrollment_gate as _gate
 
-    verdict = _gate.check_continuity(arr, OUT_FILE)
-    if not verdict.allowed:
-        outcome, message = _gate.refusal(verdict.reason)
-        print(message)
-        _gate.write_result(OUT_DIR, outcome, message)
-        _audit_event("enroll_rejected", reason=verdict.reason)
-        return 1
-    if verdict.reason == "continuity_waived":
-        print("Starting over: the previous profile will be replaced (identity check waived after Windows re-authentication).")
-
-    backups = _backup_existing_artifacts()
-    for original, backup in backups.items():
-        print(f"Backed up {original.name} to {backup}")
-    buf = io.BytesIO()
-    np.save(buf, arr, allow_pickle=False)
-    tmp_out = OUT_FILE.with_suffix(".npy.tmp")
+    tmp_out = OUT_FILE.with_name(f"{OUT_FILE.name}.{os.getpid()}.tmp")
     try:
-        import win32crypt
-        encrypted = win32crypt.CryptProtectData(
-            buf.getvalue(), "MajestyGuard biometric embeddings", None, None, None, 0
-        )
-        tmp_out.write_bytes(encrypted)
-        os.replace(tmp_out, OUT_FILE)
-        print(f"Wrote DPAPI-encrypted embeddings to {OUT_FILE}")
-    except Exception as e:
-        if os.environ.get("MG_ALLOW_PLAINTEXT_EMBEDDINGS", "0") == "1":
-            print(f"WARNING: DPAPI encryption failed ({e}); writing plaintext (MG_ALLOW_PLAINTEXT_EMBEDDINGS=1)")
-            tmp_out.write_bytes(buf.getvalue())
-            os.replace(tmp_out, OUT_FILE)
-        else:
-            print(f"ERROR: DPAPI encryption failed ({e}) — refusing to write plaintext biometric gallery.")
+        verdict = _gate.check_continuity(arr, OUT_FILE)
+        if not verdict.allowed:
+            outcome, message = _gate.refusal(verdict.reason)
+            print(message)
+            _gate.write_result(OUT_DIR, outcome, message)
+            _audit_event("enroll_rejected", reason=verdict.reason)
             return 1
-    try:
-        _write_metadata(
-            profile=args.profile,
-            angles=angles,
-            samples_per_angle=samples_per_angle,
-            all_samples=samples,
-            selected=selected,
-            max_templates=max_templates,
-            min_cohesion=min_cohesion,
-            duplicate_similarity=duplicate_similarity,
-            min_quality=min_quality,
-            min_selected_per_angle=min_selected_per_angle,
-        )
-    except Exception as exc:
-        print(f"ERROR: Could not write enrollment metadata ({exc}); rolling artifacts back.")
-        rollback_errors = _rollback_enrollment_artifacts(backups)
-        if rollback_errors:
-            print("ERROR: Enrollment rollback was incomplete:")
-            for error in rollback_errors:
-                print(f"  - {error}")
-        else:
-            print("Enrollment artifacts restored to their prior state.")
-        return 1
-    _gate.prune_backups([OUT_FILE, OUT_META_FILE])
-    _gate.write_result(OUT_DIR, "ok", f"{len(arr)} templates")
-    _audit_event("enroll_completed", templates=len(arr), identity=verdict.reason)
-    print("Enrollment complete.")
-    print(f"Captured {len(samples)} embeddings; selected {len(arr)} gallery templates.")
-    print(f"Saved gallery to {OUT_FILE}")
-    print(f"Saved metadata to {OUT_META_FILE}")
-    print("Next: python daemon/mg_recog_diag.py --seconds 30")
-    return 0
+        if verdict.reason == "continuity_waived":
+            print("Starting over: the previous profile will be replaced (identity check waived after Windows re-authentication).")
+
+        backups = _backup_existing_artifacts()
+        for original, backup in backups.items():
+            print(f"Backed up {original.name} to {backup}")
+        buf = io.BytesIO()
+        np.save(buf, arr, allow_pickle=False)
+        try:
+            import win32crypt
+            encrypted = win32crypt.CryptProtectData(
+                buf.getvalue(), "MajestyGuard biometric embeddings", None, None, None, 0
+            )
+            tmp_out.write_bytes(encrypted)
+            os.replace(tmp_out, OUT_FILE)
+            print(f"Wrote DPAPI-encrypted embeddings to {OUT_FILE}")
+        except Exception as e:
+            if os.environ.get("MG_ALLOW_PLAINTEXT_EMBEDDINGS", "0") == "1":
+                print(f"WARNING: DPAPI encryption failed ({e}); writing plaintext (MG_ALLOW_PLAINTEXT_EMBEDDINGS=1)")
+                tmp_out.write_bytes(buf.getvalue())
+                os.replace(tmp_out, OUT_FILE)
+            else:
+                print(f"ERROR: DPAPI encryption failed ({e}) — refusing to write plaintext biometric gallery.")
+                return 1
+        try:
+            _write_metadata(
+                profile=args.profile,
+                angles=angles,
+                samples_per_angle=samples_per_angle,
+                all_samples=samples,
+                selected=selected,
+                max_templates=max_templates,
+                min_cohesion=min_cohesion,
+                duplicate_similarity=duplicate_similarity,
+                min_quality=min_quality,
+                min_selected_per_angle=min_selected_per_angle,
+            )
+        except Exception as exc:
+            print(f"ERROR: Could not write enrollment metadata ({exc}); rolling artifacts back.")
+            rollback_errors = _rollback_enrollment_artifacts(backups)
+            if rollback_errors:
+                print("ERROR: Enrollment rollback was incomplete:")
+                for error in rollback_errors:
+                    print(f"  - {error}")
+            else:
+                print("Enrollment artifacts restored to their prior state.")
+            return 1
+        _gate.prune_backups([OUT_FILE, OUT_META_FILE])
+        _gate.write_result(OUT_DIR, "ok", f"{len(arr)} templates")
+        _audit_event("enroll_completed", templates=len(arr), identity=verdict.reason)
+        print("Enrollment complete.")
+        print(f"Captured {len(samples)} embeddings; selected {len(arr)} gallery templates.")
+        print(f"Saved gallery to {OUT_FILE}")
+        print(f"Saved metadata to {OUT_META_FILE}")
+        print("Next: python daemon/mg_recog_diag.py --seconds 30")
+        return 0
+    finally:
+        tmp_out.unlink(missing_ok=True)
+        arr.fill(0)
+        for sample in samples:
+            if isinstance(getattr(sample, "embedding", None), np.ndarray):
+                sample.embedding.fill(0)
 
 
 if __name__ == "__main__":

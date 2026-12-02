@@ -16,6 +16,11 @@ def test_parse_cmd_normalizes_non_string_source():
     assert parse_cmd('{"cmd":"verify_requested","source":42}') == ("verify_requested", "")
 
 
+def test_parse_cmd_rejects_malformed_names_and_normalizes_log_text():
+    assert parse_cmd('{"cmd":[]}') is None
+    assert parse_cmd(r'{"cmd":"verify_requested","source":"a\r\nb\tc"}') == ("verify_requested", "abc")
+
+
 def test_parse_cmd_rejects_test_only_crash_command():
     assert parse_cmd('{"cmd":"simulate_crash","source":"attacker"}') is None
 

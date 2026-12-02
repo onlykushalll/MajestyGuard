@@ -57,7 +57,7 @@ _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _TOKEN_QUERY = 0x0008
 _TOKEN_USER_CLASS = 1
 _OPEN_EXISTING = 3
-_GENERIC_WRITE_FLAG = 0x40000000
+_FILE_WRITE_DATA = 0x00000002
 
 
 class _SID_AND_ATTRIBUTES(ctypes.Structure):
@@ -576,7 +576,7 @@ class CommandWriter:
 
         handle = k32.CreateFileW(
             COMMAND_PIPE_NAME,
-            _GENERIC_WRITE_FLAG,
+            _FILE_WRITE_DATA,
             0,
             None,
             _OPEN_EXISTING,

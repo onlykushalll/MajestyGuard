@@ -72,6 +72,34 @@ def test_control_center_start_action_starts_stopped_supervisor(qapp, tmp_path):
     view.close()
 
 
+def test_control_center_lock_blocks_tray_actions_until_windows_verifies(qapp, tmp_path, monkeypatch):
+    from PyQt6.QtCore import QSettings
+
+    appearance = QSettings(str(tmp_path / "appearance.ini"), QSettings.Format.IniFormat)
+    appearance.setValue("appAccessLock", True)
+    appearance.sync()
+    decisions = iter((False, True))
+    monkeypatch.setattr(control_center_module, "verify_windows_password", lambda *_, **__: next(decisions), raising=False)
+    supervisor = FakeSupervisor(RuntimeStatus.RUNNING)
+    view = ControlCenter(supervisor, tmp_path / "settings.json")
+    try:
+        view.show_center()
+        assert view._access_stack.currentWidget() is view._access_panel
+        view._tray_primary_action.trigger()
+        assert supervisor.stop_calls == 0
+        view._unlock_access.click()
+        assert view._access_stack.currentWidget() is view._access_panel
+        view._unlock_access.click()
+        assert view._access_stack.currentWidget() is not view._access_panel
+        view._tray_primary_action.trigger()
+        assert supervisor.stop_calls == 1
+        view.hide()
+        view.show_center()
+        assert view._access_stack.currentWidget() is view._access_panel
+    finally:
+        view.hide()
+
+
 def test_hide_overview_history_persists_without_touching_the_log(qapp, tmp_path):
     path = tmp_path / "settings.json"
     view = ControlCenter(FakeSupervisor(RuntimeStatus.STOPPED), path)

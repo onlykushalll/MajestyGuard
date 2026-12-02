@@ -1,11 +1,13 @@
 """Hardening tests for IPCServer and CMDServer persistent handles and monotonic seq."""
 import inspect
 import json
+import os
 import uuid
 
 import pywintypes
 import win32file
 import win32pipe
+from winnt import FILE_WRITE_DATA
 
 from cmd_server import CMDServer
 from ipc_server import IPCServer
@@ -49,7 +51,7 @@ def test_cmd_server_reuses_persistent_handle_across_connections(monkeypatch):
                     win32pipe.WaitNamedPipe(pipe_name, 100)
                     h = win32file.CreateFile(
                         pipe_name,
-                        win32file.GENERIC_WRITE,
+                        FILE_WRITE_DATA,
                         0,
                         None,
                         win32file.OPEN_EXISTING,
@@ -57,6 +59,7 @@ def test_cmd_server_reuses_persistent_handle_across_connections(monkeypatch):
                         None,
                     )
                     try:
+                        assert win32pipe.GetNamedPipeServerProcessId(h) == os.getpid()
                         win32file.WriteFile(h, b'{"cmd":"verify_requested","source":"test"}\n')
                     finally:
                         win32file.CloseHandle(h)

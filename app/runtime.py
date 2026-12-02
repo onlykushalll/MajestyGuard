@@ -234,6 +234,8 @@ class Supervisor:
             return False
         if self._worker_children and self._owned_daemon_children():
             return False
+        if self._has_daemon_record() and self._orphan_state() != process_identity.STALE:
+            return False  # a live or unqueryable recorded worker must not be duplicated
 
         source_entrypoint = self._root / "daemon" / "main.py"
         daemon_command: list[str]
@@ -286,6 +288,17 @@ class Supervisor:
     def _state_dir(self) -> Path:
         return self._settings_path.parent
 
+    def _has_daemon_record(self) -> bool:
+        for name in (process_identity.RECORD_NAME, "daemon.pid"):
+            try:
+                (self._state_dir() / name).stat()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return True  # an inaccessible record is not absent
+            return True
+        return False
+
     def _daemon_record(self) -> tuple[int, Optional[int]]:
         """(pid, creation time) the daemon recorded about itself; legacy daemon.pid has no creation time."""
         pid, created = process_identity.read_record(self._state_dir() / process_identity.RECORD_NAME)
@@ -306,9 +319,11 @@ class Supervisor:
         """True while the daemon reports the overlay lock as engaged."""
         try:
             text = (self._settings_path.parent / "lock_state.txt").read_text(encoding="utf-8")
-        except OSError:
+        except FileNotFoundError:
             return False
-        return text.strip().upper() == "LOCKED"
+        except (OSError, UnicodeError):
+            return True
+        return text.strip().upper() != "UNLOCKED"
 
     def controls_locked(self) -> bool:
         """Lifecycle and settings controls are unavailable while locked.
@@ -339,7 +354,7 @@ class Supervisor:
         if state == process_identity.STALE:
             return True
         if state == process_identity.UNKNOWN:
-            return False  # absence of a readable identity is not proof the worker is gone
+            return not self._has_daemon_record() and not self.session_locked()
         pid, created = self._daemon_record()
         if self.controls_locked():
             return False

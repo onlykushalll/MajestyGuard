@@ -13,7 +13,7 @@ from time import monotonic
 from typing import Protocol
 
 from concurrent.futures import ThreadPoolExecutor
-from PyQt6.QtCore import QPoint, QRect, QSettings, QSize, Qt, QTimer, QUrl
+from PyQt6.QtCore import QEvent, QPoint, QRect, QSettings, QSize, Qt, QTimer, QUrl
 from PyQt6.QtGui import QAction, QColor, QCursor, QDesktopServices, QIcon, QKeySequence, QPainter, QPixmap, QShortcut
 from PyQt6.QtWidgets import (
     QApplication,
@@ -47,6 +47,7 @@ from app.motion_preview import MotionPreview
 from app.recovery_practice import RecoveryPractice
 from app.quick_controls import QuickControls
 from app.runtime import RuntimeStatus
+from daemon.enroll_reauth import verify_windows_password
 from ui.brand import BrandTrace
 
 
@@ -194,6 +195,9 @@ class ControlCenter(QMainWindow):
         self._supervisor = supervisor
         self._settings_path = Path(settings_path)
         self._appearance = QSettings(str(self._settings_path.with_name("appearance.ini")), QSettings.Format.IniFormat)
+        self._app_lock_enabled = self._appearance.value("appAccessLock", False, type=bool)
+        self._app_access_granted = False
+        self._app_auth_pending = False
         theme = self._appearance.value("theme", "daylight")
         self.setProperty("ccReduceMotion", self._appearance.value("reduceMotion", False, type=bool))
         self.setProperty("ccTheme", theme if isinstance(theme, str) and theme in THEMES else "daylight")
@@ -222,6 +226,7 @@ class ControlCenter(QMainWindow):
         self._history_poll.timeout.connect(lambda: self._refresh_history(self._state_dir() / "audit.log"))
         self._integrity: tuple[bool, int, str] = (True, 0, "")
         self._build_window()
+        self._build_access_panel()
         self._build_tray()
         self._setup_shortcuts()
         self._refresh_timer = QTimer(self)
@@ -233,6 +238,83 @@ class ControlCenter(QMainWindow):
     # ------------------------------------------------------------------ build
     def _state_dir(self) -> Path:
         return self._settings_path.parent
+
+    def _build_access_panel(self) -> None:
+        self._access_stack = QStackedWidget(self)
+        self._access_stack.addWidget(self.takeCentralWidget())
+        self._access_panel = QWidget(self._access_stack)
+        layout = QVBoxLayout(self._access_panel)
+        layout.setContentsMargins(32, 24, 32, 24)
+        layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(_label("Control Center locked", "pageTitle", self._access_panel))
+        self._unlock_access = QPushButton("Verify with Windows password", self._access_panel)
+        self._unlock_access.setObjectName("secondary")
+        self._unlock_access.clicked.connect(self._unlock_control_center)
+        layout.addWidget(self._unlock_access)
+        self._access_status = _label("", "detail", self._access_panel, True)
+        self._access_status.setAccessibleName("Control Center verification status")
+        layout.addWidget(self._access_status)
+        self._access_stack.addWidget(self._access_panel)
+        self.setCentralWidget(self._access_stack)
+        self._relock_control_center()
+
+    def _app_gate_locked(self) -> bool:
+        return self._app_lock_enabled and not self._app_access_granted
+
+    def _relock_control_center(self) -> None:
+        self._app_access_granted = False
+        if hasattr(self, "_access_stack"):
+            self._access_status.clear()
+            self._access_stack.setCurrentIndex(int(self._app_gate_locked()))
+        if hasattr(self, "_quick"):
+            self._quick.hide()
+
+    def _verify_app_access(self) -> bool:
+        if self._app_auth_pending or self._controls_locked() or self._operation is not None:
+            return False
+        self._app_auth_pending = True
+        try:
+            verified = verify_windows_password(
+                int(self.winId()), message="Enter your Windows account password to manage MajestyGuard."
+            )
+            return verified and not self._controls_locked() and self.isVisible() and not self.isMinimized()
+        finally:
+            self._app_auth_pending = False
+
+    def _unlock_control_center(self) -> None:
+        if not self._app_gate_locked():
+            return
+        if self._verify_app_access():
+            self._app_access_granted = True
+            self._access_stack.setCurrentIndex(0)
+            self.refresh()
+        elif self._app_gate_locked():
+            self._access_status.setText("Not verified. Use this Windows account's password, not its PIN.")
+
+    def _save_app_lock(self, enabled: bool) -> None:
+        if not self._app_gate_locked() and self._verify_app_access():
+            self._appearance.setValue("appAccessLock", enabled)
+            self._appearance.sync()
+            if self._appearance.status() == QSettings.Status.NoError:
+                self._app_lock_enabled = enabled
+                self._app_access_granted = enabled
+                self._app_lock_note.setText("Control Center will lock when hidden or minimized." if enabled
+                                            else "Control Center lock is off.")
+                return
+        prior = self._app_lock_switch.blockSignals(True)
+        self._app_lock_switch.setChecked(self._app_lock_enabled)
+        self._app_lock_switch.blockSignals(prior)
+        self._app_lock_note.setText("Control Center lock was not changed.")
+
+    def hideEvent(self, event) -> None:  # type: ignore[override]
+        if self._app_lock_enabled:
+            self._relock_control_center()
+        super().hideEvent(event)
+
+    def changeEvent(self, event) -> None:  # type: ignore[override]
+        if self._app_lock_enabled and event.type() == QEvent.Type.WindowStateChange and self.isMinimized():
+            self._relock_control_center()
+        super().changeEvent(event)
 
     def _setup_shortcuts(self) -> None:
         QShortcut(QKeySequence("Ctrl+R"), self, activated=self.start_reenrollment)
@@ -518,6 +600,19 @@ class ControlCenter(QMainWindow):
         self._media_note.hide()
         media_box.addWidget(self._media_note)
         box.addWidget(media)
+
+        access, access_box = _card(page)
+        access_row = QHBoxLayout()
+        access_row.addWidget(_label("Lock Control Center", "rowTitle", access), 1)
+        self._app_lock_switch = Toggle(access)
+        self._app_lock_switch.setAccessibleName("Require Windows password to open Control Center")
+        self._app_lock_switch.setChecked(self._app_lock_enabled)
+        self._app_lock_switch.toggled.connect(self._save_app_lock)
+        access_row.addWidget(self._app_lock_switch)
+        access_box.addLayout(access_row)
+        self._app_lock_note = _label("Requires your Windows account password, not your PIN.", "detail", access, True)
+        access_box.addWidget(self._app_lock_note)
+        box.addWidget(access)
 
         pause, pause_box = _card(page)
         pause_box.addWidget(_label("Pause protection", "cardTitle", pause))
@@ -1155,6 +1250,9 @@ class ControlCenter(QMainWindow):
         self._quick.hide()
         if self._operation is not None or self._controls_locked():
             return
+        if self._app_gate_locked():
+            self.show_center()
+            return
         index = next(i for i, (key, _, _) in enumerate(_PAGES) if key == kind)
         self.show_page(index)
         self.show_center()
@@ -1176,6 +1274,9 @@ class ControlCenter(QMainWindow):
             return
         self.refresh()
         if self._controls_locked():
+            return
+        if self._app_gate_locked():
+            self.show_center()
             return
         screen = QApplication.screenAt(anchor.center()) or self.screen()
         if screen is not None:
@@ -1222,11 +1323,13 @@ class ControlCenter(QMainWindow):
     # --------------------------------------------------------------- refresh
     def _apply_lock_state(self, locked: bool) -> None:
         for widget in (self._reenroll_btn, self._startover_btn, self._timeout_input,
-                       self._save_timeout_button, self._info_button, self._media_stop_switch,
+                       self._save_timeout_button, self._info_button, self._media_stop_switch, self._app_lock_switch,
                        self._history_visibility, self._practice_button, self._display_choice,
                        self._release_alert, *self._preset_buttons):
             widget.setEnabled(not locked)
         if locked:
+            if self._app_access_granted:
+                self._relock_control_center()
             if self._practice is not None:
                 self._practice.reject()
             if self._about_dialog is not None:
@@ -1242,6 +1345,9 @@ class ControlCenter(QMainWindow):
 
     def _refuse_while_locked(self) -> bool:
         if self._operation is not None:
+            return True
+        if self._app_gate_locked():
+            self.show_center()
             return True
         if not self._controls_locked():
             return False
@@ -1647,6 +1753,11 @@ class ControlCenter(QMainWindow):
     def start_protection(self) -> None:
         if self._refuse_while_locked():
             return
+        self.start_background_protection()
+
+    def start_background_protection(self) -> None:
+        if self._operation is not None or self._controls_locked():
+            return
         self._run_lifecycle("Starting protection...", self._supervisor.start,
                             lambda ok: self._result_note(ok, "Protection could not start. Check Diagnostics."),
                             protection_start=True)
@@ -1703,6 +1814,9 @@ class ControlCenter(QMainWindow):
                             lambda: self._supervisor.start_enrollment(start_over=True), self._enrollment_result)
 
     def open_diagnostics(self) -> None:
+        if self._app_gate_locked():
+            self.show_center()
+            return
         try:
             directory = self._supervisor.open_log_directory()
             opened = QDesktopServices.openUrl(QUrl.fromLocalFile(str(directory)))
@@ -1733,7 +1847,7 @@ class ControlCenter(QMainWindow):
             self._camera_hint.setText("Open Windows Settings > Privacy & security > Camera.")
 
     def copy_diagnostics(self) -> None:
-        if self._operation is not None:
+        if self._operation is not None or self._app_gate_locked():
             return
         self._refresh_diagnostics()
         # Share curated fields only. Do not copy paths, logs, enrollment info,

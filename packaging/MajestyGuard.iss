@@ -5,13 +5,15 @@
 [Setup]
 AppId={{4F4B2A97-2C2B-4F4A-930E-D1CDE2DC90D3}
 AppName=MajestyGuard
-AppVersion=0.1.0
+AppVersion=0.1.1
 AppPublisher=MajestyGuard
 DefaultDirName={localappdata}\Programs\MajestyGuard
 DefaultGroupName=MajestyGuard
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
-AppMutex=Global\MajestyGuardDaemon,Global\MajestyGuardMonitor
+ArchitecturesAllowed=x64os
+MinVersion=10.0.22000
+AppMutex=Local\MajestyGuardControlCenter,Global\MajestyGuardDaemon,Global\MajestyGuardMonitor
 CloseApplications=no
 RestartApplications=no
 OutputDir=..\dist\installer
@@ -27,8 +29,15 @@ UninstallDisplayIcon={app}\MajestyGuard\MajestyGuard.exe
 [Files]
 Source: "{#BundleRoot}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
+[Tasks]
+Name: "startup"; Description: "Start MajestyGuard when I sign in"; Flags: unchecked
+
 [Icons]
 Name: "{autoprograms}\MajestyGuard"; Filename: "{app}\MajestyGuard\MajestyGuard.exe"
+Name: "{userstartup}\MajestyGuard"; Filename: "{app}\MajestyGuard\MajestyGuard.exe"; Parameters: "--background"; Tasks: startup
+
+[InstallDelete]
+Type: files; Name: "{userstartup}\MajestyGuard.lnk"; Tasks: not startup
 
 [Code]
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

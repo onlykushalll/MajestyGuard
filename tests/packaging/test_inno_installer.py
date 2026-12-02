@@ -12,7 +12,12 @@ def test_installer_is_current_user_only_and_requires_manual_start():
     assert "{localappdata}\\Programs\\MajestyGuard" in text
     assert 'UninstallDisplayIcon={app}\\MajestyGuard\\MajestyGuard.exe' in text
     assert 'Name: "{autoprograms}\\MajestyGuard"' in text
-    assert "--background" not in text
+    assert 'Name: "startup"; Description: "Start MajestyGuard when I sign in"; Flags: unchecked' in text
+    assert 'Name: "{userstartup}\\MajestyGuard";' in text
+    assert 'Parameters: "--background"; Tasks: startup' in text
+    assert 'Type: files; Name: "{userstartup}\\MajestyGuard.lnk"; Tasks: not startup' in text
+    assert "ArchitecturesAllowed=x64os" in text
+    assert "MinVersion=10.0.22000" in text
     assert "[Registry]" not in text
     assert "[Run]" not in text
 
@@ -28,7 +33,7 @@ def test_installer_does_not_contain_legacy_privileged_integrations():
 
 def test_installer_waits_for_protection_to_exit_without_shutting_apps_down():
     text = (ROOT / "packaging" / "MajestyGuard.iss").read_text(encoding="utf-8")
-    assert "AppMutex=Global\\MajestyGuardDaemon,Global\\MajestyGuardMonitor" in text
+    assert "AppMutex=Local\\MajestyGuardControlCenter,Global\\MajestyGuardDaemon,Global\\MajestyGuardMonitor" in text
     assert "CloseApplications=no" in text and "RestartApplications=no" in text
     assert "taskkill" not in text.lower()
     assert "SetupIconFile={#BrandIcon}" in text

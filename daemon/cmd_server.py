@@ -18,6 +18,7 @@ import pywintypes  # type: ignore
 import win32file  # type: ignore
 import win32pipe  # type: ignore
 import win32security  # type: ignore
+from winnt import FILE_WRITE_DATA
 
 from pipe_security import (
     build_user_pipe_security_attributes,
@@ -50,15 +51,16 @@ def parse_cmd(raw: str) -> tuple[str, str] | None:
         return None
     cmd = payload.get("cmd")
     source = payload.get("source", "")
-    if cmd not in VALID_COMMANDS:
+    if not isinstance(cmd, str) or cmd not in VALID_COMMANDS:
         return None
     if not isinstance(source, str):
         source = ""
-    return cmd, source[:80]
+    return cmd, "".join(ch for ch in source if ch.isprintable())[:80]
 
 
 def _build_sa() -> win32security.SECURITY_ATTRIBUTES:
-    return build_user_pipe_security_attributes()
+    # FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE, without FILE_APPEND_DATA.
+    return build_user_pipe_security_attributes("0x00100082")
 
 
 class CMDServer:
@@ -106,7 +108,7 @@ class CMDServer:
         try:
             handle = win32file.CreateFile(
                 self.pipe_name,
-                win32file.GENERIC_WRITE,
+                FILE_WRITE_DATA,
                 0,
                 None,
                 win32file.OPEN_EXISTING,

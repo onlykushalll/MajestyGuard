@@ -18,6 +18,8 @@ BufferLike = Union[str, ctypes.Array, bytearray, memoryview]
 Credentials = tuple[BufferLike, BufferLike, BufferLike]
 Prompt = Callable[[], Optional[Credentials]]
 Logon = Callable[[BufferLike, BufferLike, BufferLike], bool]
+_RESET_PROMPT = ("Starting your face profile over replaces who can unlock this PC. "
+                 "Enter your Windows password to continue.")
 
 
 def _secure_zero_buffer(buf: Any) -> None:
@@ -65,18 +67,18 @@ def authenticate(prompt: Prompt, logon: Logon) -> bool:
         user = domain = ""
 
 
-def verify_windows_password(parent_hwnd: int = 0) -> bool:
+def verify_windows_password(parent_hwnd: int = 0, *, message: str = _RESET_PROMPT) -> bool:
     """Show the Windows 'Make sure it's you' dialog. Always False off Windows or on any error."""
     if sys.platform != "win32":
         return False
     try:
-        return authenticate(lambda: _prompt_buffers(parent_hwnd), _logon_buffers)
+        return authenticate(lambda: _prompt_buffers(parent_hwnd, message=message), _logon_buffers)
     except Exception:
         return False
 
 
 # --------------------------------------------------------------------------- Windows glue
-def _prompt_buffers(parent_hwnd: int) -> Optional[Credentials]:  # pragma: no cover - needs Windows
+def _prompt_buffers(parent_hwnd: int, *, message: str = _RESET_PROMPT) -> Optional[Credentials]:  # pragma: no cover
     from ctypes import wintypes
 
     credui = ctypes.WinDLL("credui", use_last_error=True)
@@ -118,10 +120,7 @@ def _prompt_buffers(parent_hwnd: int) -> Optional[Credentials]:  # pragma: no co
     ]
     credui.CredUnPackAuthenticationBufferW.restype = wintypes.BOOL
 
-    info = CREDUI_INFOW(ctypes.sizeof(CREDUI_INFOW), parent_hwnd or None,
-                        "Starting your face profile over replaces who can unlock this PC. "
-                        "Enter your Windows password to continue.",
-                        "MajestyGuard", None)
+    info = CREDUI_INFOW(ctypes.sizeof(CREDUI_INFOW), parent_hwnd or None, message, "MajestyGuard", None)
     auth_package = wintypes.ULONG(0)
     out_buf = ctypes.c_void_p()
     out_size = wintypes.ULONG(0)

@@ -36,19 +36,19 @@ def current_user_sid_str() -> str:
                 pass
 
 
-def build_user_pipe_sddl() -> str:
-    """Construct an SDDL string granting SYSTEM/BA full access and current user R/W.
+def build_user_pipe_sddl(user_rights: str = "GWGR") -> str:
+    """Construct an SDDL string granting SYSTEM/BA full access and scoped user access.
 
     Fails closed by raising ``RuntimeError`` if the current user's SID cannot
     be resolved (never widens access to Interactive Users / Everyone).
     """
     user_sid_str = current_user_sid_str()
-    return f"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GWGR;;;{user_sid_str})"
+    return f"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;{user_rights};;;{user_sid_str})"
 
 
-def build_user_pipe_security_attributes() -> win32security.SECURITY_ATTRIBUTES:
+def build_user_pipe_security_attributes(user_rights: str = "GWGR") -> win32security.SECURITY_ATTRIBUTES:
     """Build SECURITY_ATTRIBUTES bound to SYSTEM, Administrators, and current user SID."""
-    sddl = build_user_pipe_sddl()
+    sddl = build_user_pipe_sddl(user_rights)
     try:
         sd_compiled = win32security.ConvertStringSecurityDescriptorToSecurityDescriptor(
             sddl, win32security.SDDL_REVISION_1

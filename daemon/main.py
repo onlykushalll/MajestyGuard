@@ -1459,6 +1459,10 @@ class MajestyGuardDaemon:
         self._launch_overlay()
 
     def _launch_ui(self) -> None:
+        with self._state_gate().lock:
+            self._launch_ui_locked()
+
+    def _launch_ui_locked(self) -> None:
         ui_path = _ROOT_DIR / "ui" / "main.py"
         if self._overlay_proc is not None and self._overlay_proc.poll() is None:
             return

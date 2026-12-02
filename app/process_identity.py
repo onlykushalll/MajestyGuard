@@ -110,7 +110,7 @@ def parse_record(text: str) -> tuple[int, Optional[int]]:
 def read_record(path: Path) -> tuple[int, Optional[int]]:
     try:
         return parse_record(Path(path).read_text(encoding="utf-8"))
-    except OSError:
+    except (OSError, UnicodeError):
         return 0, None
 
 

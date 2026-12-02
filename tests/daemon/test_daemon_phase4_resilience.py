@@ -248,6 +248,41 @@ def test_launch_ui_prefers_explicit_packaged_ui_executable(monkeypatch, tmp_path
     assert started["command"] == [str(packaged_ui)]
 
 
+def test_watchdog_and_foreground_share_one_overlay_process(monkeypatch, tmp_path):
+    import threading
+    from types import SimpleNamespace
+
+    daemon = _bare_daemon()
+    daemon._overlay_proc = None
+    daemon._state_gate()
+    monkeypatch.setattr(daemon_main, "_MG_STATE_DIR", tmp_path)
+    started = []
+    first_spawn = threading.Event()
+    unblock = threading.Event()
+
+    def spawn(*args, **kwargs):
+        started.append(1)
+        first_spawn.set()
+        unblock.wait(2)
+        return SimpleNamespace(poll=lambda: None)
+
+    monkeypatch.setattr(daemon_main.subprocess, "Popen", spawn)
+    first = threading.Thread(target=daemon._launch_ui)
+    second = threading.Thread(target=daemon._launch_overlay)
+    first.start()
+    try:
+        assert first_spawn.wait(1)
+        second.start()
+        second.join(timeout=0.15)
+        assert started == [1]
+    finally:
+        unblock.set()
+        first.join(timeout=2)
+        if second.ident is not None:
+            second.join(timeout=2)
+    assert started == [1]
+
+
 # ---------------------------------------------------------------------------
 # Camera self-healing: a camera fault never forces a Windows lock.
 # ---------------------------------------------------------------------------

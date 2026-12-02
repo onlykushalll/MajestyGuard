@@ -153,6 +153,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             return open_foreground(app, root, settings_path, default_daemon_executable)
 
+        from app.config import load_settings
         from app.control_center import ControlCenter
         from app.runtime import Supervisor
 
@@ -165,10 +166,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         center = ControlCenter(supervisor, settings_path, async_actions=True)
         app.setWindowIcon(center.windowIcon())
         center.show_tray()
-        if center.enrollment_present():
-            QTimer.singleShot(0, center.start_protection)
-        else:
-            center.show_center()
+        if center.enrollment_present() and not load_settings(settings_path).paused:
+            QTimer.singleShot(0, center.start_background_protection)
 
         return app.exec()
     finally:

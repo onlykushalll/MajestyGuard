@@ -75,7 +75,7 @@ VALID_STATES = frozenset({
 
 
 def _build_sa() -> win32security.SECURITY_ATTRIBUTES:
-    return build_user_pipe_security_attributes()
+    return build_user_pipe_security_attributes("GR")
 
 
 def _sanitize_metric(value: Optional[float]) -> Optional[float]:
@@ -198,7 +198,7 @@ class IPCServer:
         try:
             h = win32file.CreateFile(
                 PIPE_NAME,
-                win32file.GENERIC_READ | win32file.GENERIC_WRITE,
+                win32file.GENERIC_READ,
                 0, None, win32file.OPEN_EXISTING, 0, None,
             )
             win32file.CloseHandle(h)

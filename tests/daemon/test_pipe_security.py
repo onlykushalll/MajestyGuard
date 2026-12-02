@@ -23,6 +23,16 @@ def test_build_user_pipe_sddl_format():
     assert "IU" not in sddl
 
 
+def test_active_pipe_acl_grants_only_the_client_direction():
+    import cmd_server
+    import ipc_server
+
+    for build, mask in ((cmd_server._build_sa, 0x00100082), (ipc_server._build_sa, 0x80000000)):
+        dacl = build().SECURITY_DESCRIPTOR.GetSecurityDescriptorDacl()
+        _, user_mask, _ = dacl.GetAce(2)
+        assert user_mask & 0xFFFFFFFF == mask
+
+
 def test_pipe_servers_refuse_to_start_when_user_sid_is_unavailable(monkeypatch):
     from cmd_server import CMDServer
     from ipc_server import IPCServer

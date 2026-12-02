@@ -803,6 +803,36 @@ def test_stop_reports_unknown_orphan_as_unconfirmed_not_stopped(tmp_path, monkey
     assert (tmp_path / "daemon.proc").read_text(encoding="utf-8") == "500:111"
 
 
+def test_stop_succeeds_on_a_clean_profile_without_a_worker(tmp_path):
+    supervisor = Supervisor(tmp_path, Path("python.exe"), tmp_path / "settings.json")
+
+    assert supervisor.stop() is True
+
+
+def test_start_declines_to_spawn_beside_an_unqueryable_worker(tmp_path, monkeypatch):
+    from app import process_identity
+
+    (tmp_path / "daemon").mkdir()
+    (tmp_path / "daemon" / "main.py").touch()
+    supervisor = _orphan_supervisor(tmp_path, locked=False, record="500:111", probe_table={})
+    monkeypatch.setattr(process_identity, "_pid_absent", lambda pid: False)
+    spawned = []
+    monkeypatch.setattr(supervisor, "_spawn", lambda *args: spawned.append(args) or FakeProcess())
+
+    assert supervisor.start() is False
+    assert spawned == []
+
+
+def test_corrupt_worker_and_lock_records_keep_pause_from_weakening_protection(tmp_path):
+    (tmp_path / "daemon.proc").write_bytes(b"\xff")
+    (tmp_path / "lock_state.txt").write_bytes(b"\xff")
+    supervisor = Supervisor(tmp_path, Path("python.exe"), tmp_path / "settings.json")
+
+    assert supervisor.controls_locked()
+    assert not supervisor.pause()
+    assert (tmp_path / "lock_state.txt").read_bytes() == b"\xff"
+
+
 def test_known_dead_child_but_live_replacement_daemon_still_holds_the_lock(tmp_path):
     supervisor = _orphan_supervisor(tmp_path, locked=True, record="501:222", probe_table={501: 222})
     supervisor._process = FakeProcess(returncode=1)

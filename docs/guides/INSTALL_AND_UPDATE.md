@@ -2,10 +2,16 @@
 
 ## What the Installer Provides
 
-The installer deploys the active current-user MajestyGuard application to
+The installer supports Windows 11 x64 and deploys the current-user MajestyGuard application to
 `%LOCALAPPDATA%\Programs\MajestyGuard` and adds a Start menu shortcut.
-It does not enable automatic startup, install a service, modify Windows sign-in,
-or activate a real Windows lock automatically.
+It does not install a service, modify Windows sign-in, or activate a real Windows
+lock automatically. **Start MajestyGuard when I sign in** is an unchecked setup
+option. When selected, the current user's Startup shortcut opens MajestyGuard
+in the notification area at sign-in and leaves paused protection paused.
+
+The private local installer bundles six hash-verified model files and does not
+download them during installation. Do not redistribute this installer unless
+the model and dependency redistribution terms have been resolved.
 
 Open MajestyGuard from Start. If enrollment is missing, select **Enroll face**
 and follow the moving dot until the coverage ring fills. A normal update does
@@ -30,6 +36,11 @@ The Control Center owns the local daemon lifecycle. Its notification-area menu
 lets you start or pause protection, change the bounded soft-lock timeout,
 re-enroll, and open the local diagnostics directory. Pausing and quitting stop
 only MajestyGuard-owned processes; neither action deletes biometric data.
+
+In **Protection**, **Lock Control Center** can require the current Windows
+account password to open the controls. It relocks when hidden or minimized and
+does not change Windows sign-in, store a password, or defeat software running
+under the same Windows account. A Windows Hello PIN is not the account password.
 
 The soft-lock overlay is a user-space UI layer. Background applications can
 continue running while it is shown. It is not equivalent to the Windows lock

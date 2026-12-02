@@ -17,6 +17,8 @@ param(
     [switch]$CreateInstaller,
     [switch]$FinalizeExistingBundle,
     [string]$VCRedistDir,
+    [ValidatePattern("^[0-9A-Fa-f]{40}$")]
+    [string]$SigningCertificateThumbprint,
     [ValidateRange(5, 600)]
     [int]$SmokeTimeoutSeconds = 90
 )
@@ -40,6 +42,22 @@ function Require-File {
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
         throw "Missing ${Description}: $Path"
     }
+}
+
+$SigningCertificate = if ($SigningCertificateThumbprint) {
+    $cert = Get-Item -LiteralPath "Cert:\CurrentUser\My\$SigningCertificateThumbprint"
+    if (-not $cert.HasPrivateKey) { throw "The selected signing certificate has no private key." }
+    $cert
+}
+
+function Set-ReleaseSignature {
+    param([string]$Path)
+    if (-not $SigningCertificate) { return }
+    $signature = Set-AuthenticodeSignature -LiteralPath $Path -Certificate $SigningCertificate -HashAlgorithm SHA256
+    if ($signature.Status -ne "Valid" -or $signature.SignerCertificate.Thumbprint -ne $SigningCertificate.Thumbprint) {
+        throw "Signature verification failed for $Path : $($signature.Status)"
+    }
+    Write-Host "Signature verified: $Path"
 }
 
 function Invoke-PyInstaller {
@@ -156,6 +174,7 @@ $resources = Join-Path (Split-Path -Parent $Daemon) "_internal"
 & $PythonPath (Join-Path $PSScriptRoot "verify_model_bundle.py") $resources (Join-Path $Root "models\model_hashes.reference.json")
 if ($LASTEXITCODE -ne 0) { throw "Packaged model verification failed." }
 & (Join-Path $PSScriptRoot "install_bundle_crt.ps1") -DaemonDir (Split-Path -Parent $Daemon) -VCRedistDir $VCRedistDir
+foreach ($binary in @($ControlCenter, $Daemon, $Island)) { Set-ReleaseSignature $binary }
 
 & $PythonPath (Join-Path $PSScriptRoot "verify_bundle_smoke.py") `
     --bundle-root $BundleRoot `
@@ -177,7 +196,9 @@ if ($CreateInstaller) {
     if ($LASTEXITCODE -ne 0) {
         throw "Inno Setup failed with exit code $LASTEXITCODE."
     }
-    Require-File (Join-Path $installerDir "MajestyGuard-Setup.exe") "compiled installer"
+    $installer = Join-Path $installerDir "MajestyGuard-Setup.exe"
+    Require-File $installer "compiled installer"
+    Set-ReleaseSignature $installer
 }
 
 Write-Host "Bundle ready: $BundleRoot"

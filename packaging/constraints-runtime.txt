@@ -8,10 +8,8 @@
 # causes dual-cv2 DLL conflict and runtime corruption (AttributeError: module 'cv2' has no attribute 'CV_8U').
 #
 # Installation Procedure for Fresh Venv:
-# 1. Install opencv-contrib-python==4.10.0.84 first.
-# 2. Install pinned dependencies from requirements.txt using:
-#    pip install --no-deps albucore==0.0.24 albumentations==2.0.8 insightface==0.7.3
-# 3. Install remaining requirements from requirements.txt.
+# From the repo root, use the explicit runtime list without resolving extra wheels:
+#    python -m pip install --no-deps --require-hashes -r requirements.lock.txt
 # MediaPipe's published metadata also includes JAX/JAXLIB/SentencePiece for
 # unrelated task APIs. MajestyGuard uses only the legacy FaceMesh path; its
 # import and synthetic frame smoke test pass without those unused packages.

@@ -14,7 +14,7 @@ PIN = re.compile(r"([A-Za-z0-9_.-]+)==([A-Za-z0-9_.+!-]+)(?:\s*;\s*\S.*)?")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 HEADER = (
     "# Hash-pinned lock for requirements.txt (every wheel/sdist PyPI lists for each pinned version).",
-    "# Install with:  python -m pip install --require-hashes -r requirements.lock.txt",
+    "# Install with:  python -m pip install --no-deps --require-hashes -r requirements.lock.txt",
     "# Regenerate after changing requirements.txt:  python tools/gen_requirements_lock.py",
     "# Hard rules in requirements.txt (single opencv, protobuf bound, ...) still apply.",
 )

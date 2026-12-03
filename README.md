@@ -43,14 +43,17 @@ Create an isolated environment and install the hash-pinned runtime dependencies:
 ```powershell
 py -3.11 -m venv .venv
 .\.venv\Scripts\Activate.ps1
-python -m pip install --require-hashes -r requirements.lock.txt
+python -m pip install --no-deps --require-hashes -r requirements.lock.txt
 python -m pip install -r packaging\requirements-build.txt
 ```
 
-Run the automated suite from the repository root:
+The lockfile supplies the runtime dependencies explicitly. Keep `--no-deps` so the resolver does not add a second, incompatible `cv2` wheel.
+
+Run the active automated suite from the repository root:
 
 ```powershell
-python -m pytest tests daemon -q --tb=short
+python -m pip install pytest
+python -m pytest tests -q --tb=short
 ```
 
 Build a local bundle with model directories you are authorized to use:

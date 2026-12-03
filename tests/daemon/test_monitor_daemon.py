@@ -211,6 +211,7 @@ def test_tick_terminates_prewarmed_daemon_if_user_active_before_full_idle(monkey
     memory until the next uninterrupted idle stretch."""
     monitor = _load_monitor_module()
     monkeypatch.setattr(monitor, "_MG_STATE_DIR", tmp_path)
+    monkeypatch.setattr(monitor, "_read_lock_state", lambda: "UNLOCKED")
     result_file = tmp_path / "idle_check_result.txt"
     result_file.write_text("PREWARMING", encoding="utf-8")
     monkeypatch.setattr(monitor, "IDLE_CHECK_RESULT_FILE", result_file)
@@ -309,6 +310,7 @@ def _watchdog_monitor(monkeypatch, tmp_path, *, record, locked=True, probe=None,
     monitor = _load_monitor_module()
     for name, value in (
         ("_MG_STATE_DIR", tmp_path),
+        ("MONITOR_PID_FILE", tmp_path / "monitor.pid"),
         ("LOCK_STATE_FILE", tmp_path / "lock_state.txt"),
         ("DAEMON_PID_FILE", tmp_path / "daemon.pid"),
         ("DAEMON_RECORD_FILE", tmp_path / "daemon.proc"),
@@ -402,13 +404,13 @@ def test_watchdog_attempts_resume_once_the_window_clears(monkeypatch, tmp_path):
     assert watcher._watchdog_wait_s(clock[0]) == 0.0
 
 
-def test_startup_keeps_a_locked_marker_for_a_live_or_unqueryable_daemon_and_clears_a_dead_one(monkeypatch, tmp_path):
+def test_startup_preserves_a_locked_marker_even_without_a_live_daemon(monkeypatch, tmp_path):
     cases = (
         ("500:111", {500: 111}, True, "LOCKED"),     # live: keep
         ("500:111", {}, False, "LOCKED"),            # exists but cannot be queried: keep
-        ("500:111", {500: 999}, True, "UNLOCKED"),   # PID recycled: dead, clear
-        ("500:111", {}, True, "UNLOCKED"),           # gone: clear
-        (None, {}, True, "UNLOCKED"),                # nothing recorded (fresh logon): clear
+        ("500:111", {500: 999}, True, "LOCKED"),     # PID recycled: the overlay may still exist
+        ("500:111", {}, True, "LOCKED"),             # daemon gone is not proof of unlock
+        (None, {}, True, "LOCKED"),                  # no PID record is not proof either
     )
     for record, probe, absent, expected in cases:
         monitor = _watchdog_monitor(monkeypatch, tmp_path, record=record, probe=probe, absent=absent)
@@ -422,6 +424,18 @@ def test_startup_keeps_a_locked_marker_for_a_live_or_unqueryable_daemon_and_clea
         watcher.run()
 
         assert (tmp_path / "lock_state.txt").read_text(encoding="utf-8").strip() == expected, (record, probe, absent)
+
+
+@pytest.mark.parametrize("lock_text", [b"LOCKED\n", b"partial\n", b"\xff"])
+def test_idle_tick_waits_when_protection_state_cannot_be_resolved(monkeypatch, tmp_path, lock_text):
+    monitor = _watchdog_monitor(monkeypatch, tmp_path, record=None)
+    monitor.LOCK_STATE_FILE.write_bytes(lock_text)
+    monkeypatch.setattr(monitor, "get_idle_seconds", lambda: 9999.0)
+    monkeypatch.setattr(monitor, "_launch_full_daemon", lambda: pytest.fail("Unexpected normal idle launch"))
+
+    monitor.MonitorDaemon()._tick()
+
+    assert monitor.LOCK_STATE_FILE.read_bytes() == lock_text
 
 
 def test_tick_does_not_let_a_recycled_live_pid_defer_the_idle_launch(monkeypatch, tmp_path):
@@ -452,12 +466,12 @@ def test_tick_defers_to_a_separately_launched_worker_whose_identity_matches(monk
     assert launches == []
 
 
-@pytest.mark.parametrize("lock_text", ["LOCKED\n", None, "corrupt\n"])
+@pytest.mark.parametrize("lock_text", ["LOCKED\n", None, "corrupt\n", b"\xff"])
 def test_monitor_cleanup_preserves_worker_unless_unlock_is_confirmed(monkeypatch, tmp_path, lock_text):
     monitor = _load_monitor_module()
     monkeypatch.setattr(monitor, "LOCK_STATE_FILE", tmp_path / "lock_state.txt")
     if lock_text is not None:
-        monitor.LOCK_STATE_FILE.write_text(lock_text, encoding="utf-8")
+        monitor.LOCK_STATE_FILE.write_bytes(lock_text if isinstance(lock_text, bytes) else lock_text.encode())
     process = type("Worker", (), {
         "pid": 501,
         "poll": lambda self: None,

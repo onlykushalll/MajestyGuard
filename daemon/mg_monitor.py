@@ -194,13 +194,14 @@ def _daemon_identity_state() -> tuple[str, int]:
 
 
 def _read_lock_state() -> str:
-    """Read lock_state.txt, return 'UNLOCKED' if missing."""
+    """Keep a missing marker distinct from an unreadable or invalid marker."""
     try:
-        if LOCK_STATE_FILE.exists():
-            return LOCK_STATE_FILE.read_text(encoding="utf-8").strip()
-    except OSError:
-        pass
-    return "UNLOCKED"
+        state = LOCK_STATE_FILE.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        return "MISSING"
+    except (OSError, UnicodeError):
+        return "UNKNOWN"
+    return state if state in {"LOCKED", "UNLOCKED"} else "UNKNOWN"
 
 
 def _write_idle_check_result(result: str) -> None:
@@ -279,21 +280,16 @@ class MonitorDaemon:
         _MG_STATE_DIR.mkdir(parents=True, exist_ok=True)
         
         recorded_state, recorded_pid = _daemon_identity_state()
-        # Keep state for a worker that is alive, or that we merely cannot query (not evidence it is
-        # dead). Clear it only for a worker that is positively gone (missing, or PID recycled) or when
-        # nothing was ever recorded. A PID that is merely "alive" is not enough: it may be a recycled one.
-        if recorded_state == process_identity.LIVE or (
-            recorded_state == process_identity.UNKNOWN and recorded_pid > 0
-        ):
-            log.info("Preserving state for live worker PID %d on monitor startup", recorded_pid)
-        else:
+        # A worker's exit does not prove the overlay has released the desktop.
+        # Only initialize a fresh marker; never replace one set by a worker.
+        if recorded_state == process_identity.STALE or recorded_pid == 0:
             try:
-                LOCK_STATE_FILE.write_text("UNLOCKED\n", encoding="utf-8")
-                DAEMON_PID_FILE.unlink(missing_ok=True)
-                DAEMON_RECORD_FILE.unlink(missing_ok=True)
-            except OSError:
+                with LOCK_STATE_FILE.open("x", encoding="utf-8") as marker:
+                    marker.write("UNLOCKED\n")
+            except FileExistsError:
                 pass
-            log.info("Cleared stale lock state on startup")
+            except OSError:
+                log.warning("Could not initialize monitor lock state", exc_info=True)
 
         _write_pid(MONITOR_PID_FILE, os.getpid())
         log.info(
@@ -336,9 +332,12 @@ class MonitorDaemon:
             return
 
         # ── Watchdog: relaunch daemon if it died while LOCKED ──────────
-        if not daemon_running and _read_lock_state() == "LOCKED":
+        lock_state = _read_lock_state()
+        if lock_state == "UNKNOWN":
+            return
+        if lock_state == "LOCKED":
             # Relaunch only on proof the recorded daemon is gone (missing process or recycled PID).
-            if daemon_pid > 0 and identity_state == process_identity.STALE:
+            if not daemon_running and daemon_pid > 0 and identity_state == process_identity.STALE:
                 now = time.monotonic()
                 wait_s = self._watchdog_wait_s(now)
                 if wait_s is None:
@@ -350,7 +349,7 @@ class MonitorDaemon:
                 self._last_watchdog_launch = now
                 self._relaunch_times.append(now)
                 self._daemon_proc = _launch_full_daemon()
-                return
+            return
 
         # ── Normal idle monitoring ─────────────────────────────────────
         idle_seconds = get_idle_seconds()
@@ -366,7 +365,7 @@ class MonitorDaemon:
                 # and leave the daemon alone rather than tear down a live
                 # owner probe mid-verification.
                 idle_phase = _read_idle_check_result()
-                if idle_phase in _PRE_CAMERA_IDLE_PHASES:
+                if idle_phase in _PRE_CAMERA_IDLE_PHASES and _read_lock_state() == "UNLOCKED":
                     log.info(
                         "User active again before full idle timeout — "
                         "terminating pre-camera daemon (PID %d, phase=%s).",
@@ -449,10 +448,7 @@ class MonitorDaemon:
         # Only stop our worker after the persisted state explicitly confirms it is unlocked.
         # Missing/corrupt/unreadable state is not proof that the shield can be removed.
         if self._daemon_proc is not None and self._daemon_proc.poll() is None:
-            try:
-                lock_state = LOCK_STATE_FILE.read_text(encoding="utf-8").strip()
-            except OSError:
-                lock_state = ""
+            lock_state = _read_lock_state()
             if lock_state != "UNLOCKED":
                 log.warning("Leaving daemon running during monitor shutdown; lock state is %r", lock_state)
                 return

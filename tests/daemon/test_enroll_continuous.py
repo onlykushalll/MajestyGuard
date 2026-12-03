@@ -342,12 +342,57 @@ def test_finish_refuses_to_replace_a_different_persons_gallery(tmp_path, monkeyp
     gallery.write_bytes(buf.getvalue())
     before = gallery.read_bytes()
 
-    def boom(*a, **k):
-        raise AssertionError("must not commit over a different person")
-
-    res = run.finish(collector, dry_run=False, gallery_path=gallery, meta_path=meta, commit=boom)
+    res = run.finish(collector, dry_run=False, gallery_path=gallery, meta_path=meta)
     assert not res.ok and "did not match" in res.message
     assert gallery.read_bytes() == before
+    assert gate.read_result(tmp_path)["outcome"] == "rejected_different_person"
+
+
+def test_finish_rechecks_identity_after_waiting_for_commit_lock(tmp_path, monkeypatch):
+    import io
+
+    import enrollment_gate as gate
+
+    monkeypatch.setattr(gate, "_default_unprotect", lambda b: b)
+    gallery, meta = tmp_path / "g.npy", tmp_path / "m.json"
+
+    seed = ec.CoverageCollector()
+    session(FakeCap(), ScriptedAnalyzer(seed), seed)
+    seed_result = seed.finalize()
+    seed_embeddings = seed_result.embeddings()
+    try:
+        with gallery.open("wb") as stream:
+            np.save(stream, seed_embeddings, allow_pickle=False)
+    finally:
+        seed_embeddings.fill(0)
+        seed.discard()
+
+    stranger = np.random.default_rng(777).standard_normal((6, DIM)).astype(np.float32)
+    stranger /= np.linalg.norm(stranger, axis=1, keepdims=True)
+    buf = io.BytesIO()
+    np.save(buf, stranger, allow_pickle=False)
+    stranger_gallery = buf.getvalue()
+    stranger.fill(0)
+
+    collector = ec.CoverageCollector()
+    session(FakeCap(), ScriptedAnalyzer(collector), collector)
+
+    def concurrent_enrollment_wins(result, config, **kwargs):
+        # Simulate another writer completing after the earlier preflight check
+        # but before this writer acquires the shared commit lock.
+        gallery.write_bytes(stranger_gallery)
+        return ecm.commit_result(
+            result, config, protect=fake_protect,
+            is_protected=fake_is_protected, **kwargs,
+        )
+
+    res = run.finish(
+        collector, dry_run=False, gallery_path=gallery, meta_path=meta,
+        commit=concurrent_enrollment_wins,
+    )
+
+    assert not res.ok and "did not match" in res.message
+    assert gallery.read_bytes() == stranger_gallery
     assert gate.read_result(tmp_path)["outcome"] == "rejected_different_person"
 
 

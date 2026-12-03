@@ -241,10 +241,21 @@ def finish(
         if dry_run:
             return FinishResult(True, f"Dry run: {len(result.selected)} templates validated; nothing was saved.",
                                 len(result.selected))
-        verdict = _check_owner_continuity(result, gallery_path)
-        if verdict is not None:
-            return verdict
-        outcome = commit(result, collector.config, gallery_path=gallery_path, meta_path=meta_path)
+        continuity_refusal: list[FinishResult] = []
+
+        def check_owner_continuity() -> Optional[str]:
+            refusal = _check_owner_continuity(result, gallery_path)
+            if refusal is not None:
+                continuity_refusal.append(refusal)
+                return "owner_continuity"
+            return None
+
+        outcome = commit(
+            result, collector.config, gallery_path=gallery_path, meta_path=meta_path,
+            pre_commit_check=check_owner_continuity,
+        )
+        if continuity_refusal:
+            return continuity_refusal[0]
         if not outcome.ok:
             tail = "" if getattr(outcome, "rolled_back", True) else " Restoring the previous gallery failed."
             return FinishResult(False, f"Could not save the gallery ({outcome.error}).{tail}")

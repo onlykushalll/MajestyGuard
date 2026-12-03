@@ -187,6 +187,7 @@ def commit_gallery(
     protect: Optional[Callable[[bytes, str], bytes]] = None,
     is_protected: Optional[Callable[[bytes], bool]] = None,
     allow_plaintext: bool = False,
+    pre_commit_check: Optional[Callable[[], Optional[str]]] = None,
 ) -> CommitOutcome:
     protect = protect or _win_protect
     is_protected = is_protected or _win_is_protected
@@ -200,6 +201,13 @@ def commit_gallery(
 
         gallery_path.parent.mkdir(parents=True, exist_ok=True)
         with _enrollment_write_mutex():
+            if pre_commit_check is not None:
+                try:
+                    refusal = pre_commit_check()
+                except Exception:
+                    return CommitOutcome(False, "precondition_failed:check_error")
+                if refusal:
+                    return CommitOutcome(False, f"precondition_failed:{str(refusal)[:80]}")
             backups = backup_existing([gallery_path, meta_path], protect=protect, is_protected=is_protected)
             targets = [gallery_path, meta_path]
             pid = os.getpid()

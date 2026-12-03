@@ -41,3 +41,25 @@ jobs:
 
       - name: Compile CV engine
         run: python -m compileall -q .\src\MajestyGuard.CVEngine
+
+  offline-release-checks:
+    name: Windows installer and monitor checks
+    runs-on: windows-2025
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      MG_ENABLE_LOCK: "0"
+      MG_AUDIT_LOG: "0"
+      MG_TEST_INNO_LIFECYCLE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install the minimal test dependencies
+        run: python -m pip install pytest==9.0.3 psutil==7.2.2
+      - name: Test without camera or models
+        run: >-
+          python -m pytest -q --tb=short tests/packaging
+          tests/daemon/test_monitor_daemon.py tests/daemon/test_session_monitor.py

@@ -5,7 +5,7 @@ import time
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
-from PyQt6.QtCore import Qt, QUrl
+from PyQt6.QtCore import QCoreApplication, QEvent, Qt, QUrl
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication
 
@@ -56,9 +56,22 @@ class FakeSupervisor:
         return True
 
 
-@pytest.fixture
-def qapp():
+@pytest.fixture(scope="module")
+def qt_app():
     return QApplication.instance() or QApplication([])
+
+
+@pytest.fixture
+def qapp(qt_app):
+    existing = set(qt_app.topLevelWidgets())
+    yield qt_app
+
+    # Control Center close minimizes or hides it. Destroy the test windows on
+    # the GUI thread before another test pumps events or a worker triggers GC.
+    for widget in qt_app.topLevelWidgets():
+        if widget not in existing and widget.parent() is None:
+            widget.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
 
 def test_control_center_start_action_starts_stopped_supervisor(qapp, tmp_path):

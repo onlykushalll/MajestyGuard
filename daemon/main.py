@@ -51,7 +51,7 @@ _ACTIVE_DAEMON: Optional[MajestyGuardDaemon] = None
 
 from companion_ipc import FaceState, start_companion_ipc_thread
 from face_engine import FaceEngine
-from camera_io import read_bgr_frame, release_capture
+from camera_io import configure_capture, read_bgr_frame, release_capture
 from cmd_server import CMDServer
 from camera_health import (
     BACKEND_ANY,
@@ -809,9 +809,7 @@ class MajestyGuardDaemon:
     def _adopt_camera(self, cap, backend: str) -> None:
         self._cap = cap
         self._camera_read_failures = 0
-        self._cap.set(cv2.CAP_PROP_FPS, TARGET_FPS)
-        self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-        self._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+        configure_capture(cap, fps=TARGET_FPS)
         self._last_camera_retry_at = time.monotonic()
         log.info(
             "Camera opened (%s): %dx%d @ %.1f FPS",

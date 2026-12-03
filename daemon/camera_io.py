@@ -1,6 +1,19 @@
 """Boundary between OpenCV capture backends and the BGR recognition pipeline."""
+import math
+
 import cv2
 import numpy as np
+
+
+def configure_capture(cap, *, fps):
+    # Setting an unchanged mode can restart the driver's stream negotiation.
+    for prop, target in ((cv2.CAP_PROP_FPS, fps), (cv2.CAP_PROP_FRAME_WIDTH, 640), (cv2.CAP_PROP_FRAME_HEIGHT, 480)):
+        try:
+            current = cap.get(prop)
+        except (cv2.error, OSError):
+            current = None
+        if current is None or not math.isclose(current, target, rel_tol=0, abs_tol=0.01):
+            cap.set(prop, target)
 
 
 def read_bgr_frame(cap):

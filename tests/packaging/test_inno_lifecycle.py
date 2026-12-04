@@ -1,4 +1,5 @@
 """Exercise the real Inno recipe on a disposable hosted Windows runner only."""
+import ctypes
 import os
 from pathlib import Path
 import re
@@ -41,6 +42,7 @@ def build_fixture(compiler, tmp_path, label, *, old=False):
 
 
 def test_per_user_install_upgrade_uninstall_and_reinstall(tmp_path):
+    from ctypes import wintypes
     import winreg
 
     compiler = Path(os.environ["ProgramFiles(x86)"]) / "Inno Setup 6" / "ISCC.exe"
@@ -63,27 +65,45 @@ def test_per_user_install_upgrade_uninstall_and_reinstall(tmp_path):
     previous = build_fixture(compiler, tmp_path, "previous", old=True)
     current = build_fixture(compiler, tmp_path, "current")
     silent = ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]
+    installed_exe = installed / "MajestyGuard" / "MajestyGuard.exe"
 
-    def install(setup, label):
-        subprocess.run([str(setup), "/SP-", *silent], check=True, timeout=60)
-        assert (installed / "MajestyGuard" / "MajestyGuard.exe").read_text(encoding="ascii") == label
-        assert shortcut.is_file() and not startup.exists()
+    def install(setup, label, *, startup_task=None):
+        tasks = [] if startup_task is None else [f"/MERGETASKS={'startup' if startup_task else '!startup'}"]
+        subprocess.run([str(setup), "/SP-", *silent, *tasks], check=True, timeout=60)
+        assert installed_exe.read_text(encoding="ascii") == label
+        assert shortcut.is_file() and startup.exists() == bool(startup_task)
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as entry:
             version = winreg.QueryValueEx(entry, "DisplayVersion")[0]
         assert version == ("0.0.0" if label == "previous" else current_version)
 
     install(previous, "previous")
+    install(previous, "previous", startup_task=True)
     assert not data.exists()
     data.mkdir()
     sample = {"biometric.mgd": b"test enrollment", "settings.json": b'{"test": true}\n'}
     for name, content in sample.items():
         (data / name).write_bytes(content)
-    install(current, "current")
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateMutexW.argtypes = (ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR)
+    kernel.CreateMutexW.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel.CloseHandle.restype = wintypes.BOOL
+    mutex = kernel.CreateMutexW(None, False, r"Local\MajestyGuardControlCenter")
+    assert mutex
+    try:
+        result = subprocess.run([str(current), "/SP-", *silent], timeout=60)
+        assert result.returncode != 0
+        assert installed_exe.read_text(encoding="ascii") == "previous"
+        assert startup.is_file()
+    finally:
+        kernel.CloseHandle(mutex)
+
+    install(current, "current", startup_task=False)
     assert all((data / name).read_bytes() == content for name, content in sample.items())
     uninstaller, = installed.glob("unins*.exe")
     subprocess.run([str(uninstaller), *silent], check=True, timeout=60)
     assert not shortcut.exists() and not startup.exists()
-    assert not (installed / "MajestyGuard" / "MajestyGuard.exe").exists()
+    assert not installed_exe.exists()
     with pytest.raises(FileNotFoundError), winreg.OpenKey(winreg.HKEY_CURRENT_USER, key):
         pass
     assert all((data / name).read_bytes() == content for name, content in sample.items())

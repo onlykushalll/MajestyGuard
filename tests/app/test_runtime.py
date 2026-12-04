@@ -759,12 +759,23 @@ def test_stop_terminates_only_an_orphan_whose_identity_is_proven(tmp_path, monke
     from app import process_identity
     killed = []
     monkeypatch.setattr(process_identity, "_terminate_windows_if_same",
-                        lambda pid, created: killed.append((pid, created)) or True)
+                        lambda pid, created, *, wait_ms: killed.append((pid, created, wait_ms)) or True)
     supervisor = _orphan_supervisor(tmp_path, locked=False, record="500:111", probe_table={500: 111})
 
     assert supervisor.stop() is True
-    assert killed == [(500, 111)]
+    assert len(killed) == 1 and killed[0][:2] == (500, 111) and 0 < killed[0][2] <= 5000
     assert not (tmp_path / "daemon.proc").exists()
+
+
+def test_pause_keeps_orphan_record_when_exit_is_not_confirmed(tmp_path, monkeypatch):
+    from app import process_identity
+
+    monkeypatch.setattr(process_identity, "_terminate_windows_if_same", lambda *_args, **_kwargs: False)
+    supervisor = _orphan_supervisor(tmp_path, locked=False, record="500:111", probe_table={500: 111})
+
+    assert supervisor.pause() is False
+    assert (tmp_path / "daemon.proc").read_text(encoding="utf-8") == "500:111"
+    assert not load_settings(tmp_path / "settings.json").paused
 
 
 def test_stop_refuses_to_kill_a_bare_legacy_pid(tmp_path, monkeypatch):

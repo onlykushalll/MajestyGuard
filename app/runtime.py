@@ -16,6 +16,7 @@ import psutil
 
 from app import process_identity
 from app.config import (
+    BACKGROUND_ACTIVITY_MODES,
     MAX_IDLE_TIMEOUT_SECONDS,
     MIN_IDLE_TIMEOUT_SECONDS,
     RuntimeSettings,
@@ -348,8 +349,8 @@ class Supervisor:
         # alive (relaunched by the monitor, say) still can.
         return state == process_identity.LIVE
 
-    def _stop_orphan(self) -> bool:
-        """Stop a daemon we did not start, but only one whose identity is proven. True = nothing left."""
+    def _stop_orphan(self, deadline: float) -> bool:
+        """Stop a daemon we did not start and confirm that process exited."""
         state = self._orphan_state()
         if state == process_identity.STALE:
             return True
@@ -358,8 +359,9 @@ class Supervisor:
         pid, created = self._daemon_record()
         if self.controls_locked():
             return False
-        if not process_identity.terminate_if_same(pid, created, probe=self._identity_probe):
-            return False  # legacy PID without creation time, or the OS refused: do not guess
+        remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
+        if not process_identity.terminate_if_same(pid, created, probe=self._identity_probe, wait_ms=remaining_ms):
+            return False  # Keep the record when identity or exit could not be confirmed.
         for name in (process_identity.RECORD_NAME, "daemon.pid"):
             try:
                 (self._state_dir() / name).unlink(missing_ok=True)
@@ -407,7 +409,7 @@ class Supervisor:
             self._last_recovery_at = None
             # A process launched and reaped by this Supervisor is accounted for. If this
             # Supervisor adopted a pre-existing daemon, stop it only with proven identity.
-            return True if owned_process else self._stop_orphan()
+            return True if owned_process else self._stop_orphan(deadline)
 
     def _clear_lock_state(self) -> None:
         """After an allowed pause nothing can enforce a stale LOCKED marker."""
@@ -456,10 +458,10 @@ class Supervisor:
         settings = load_settings(self._settings_path)
         return self._save_settings(replace(settings, idle_timeout_seconds=seconds))
 
-    def set_stop_media_on_lock(self, enabled: bool) -> bool:
-        if self.controls_locked() or not isinstance(enabled, bool):
+    def set_background_activity(self, mode: str) -> bool:
+        if mode not in BACKGROUND_ACTIVITY_MODES or self.controls_locked():
             return False
-        return self._save_settings(replace(load_settings(self._settings_path), stop_media_on_lock=enabled))
+        return self._save_settings(replace(load_settings(self._settings_path), background_activity=mode))
 
     def windows_lock_enabled(self) -> bool:
         return load_settings(self._settings_path).enable_windows_lock

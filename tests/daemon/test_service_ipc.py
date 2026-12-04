@@ -1,5 +1,6 @@
 import json
 import threading
+import time
 import uuid
 from types import SimpleNamespace
 
@@ -151,6 +152,16 @@ def test_service_ipc_server_writes_detection_result_to_connected_pipe():
     server.start()
     try:
         assert connected.wait(3.0)
+        # The server sees ConnectNamedPipe finish before the client verifies
+        # the server identity and publishes its handle for broadcast.
+        deadline = time.monotonic() + 3.0
+        while True:
+            with server._lock:
+                ready = server._pipe is not None
+            if ready:
+                break
+            assert time.monotonic() < deadline, "Client did not finish opening the verified pipe"
+            time.sleep(0.01)
         server.broadcast_detection_result(_frame_result(recognition_score=0.75))
         thread.join(timeout=3.0)
     finally:

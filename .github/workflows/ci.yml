@@ -62,4 +62,5 @@ jobs:
       - name: Test without camera or models
         run: >-
           python -m pytest -q --tb=short tests/packaging
+          tests/app/test_process_identity.py tests/app/test_runtime.py
           tests/daemon/test_monitor_daemon.py tests/daemon/test_session_monitor.py

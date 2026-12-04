@@ -30,7 +30,7 @@ def test_relock_cancels_stale_dissolve_and_reinstalls_hooks(monkeypatch, qapp):
     monkeypatch.setattr(soft_lock, "_install_hooks", lambda _overlay: calls.append("install"))
     monkeypatch.setattr(soft_lock, "_uninstall_hooks", lambda: calls.append("uninstall"))
     monkeypatch.setattr(soft_lock, "_set_taskbar_visible", lambda visible: calls.append(f"taskbar:{visible}"))
-    monkeypatch.setattr(soft_lock, "_stop_background_media", lambda: None)
+    monkeypatch.setattr(soft_lock, "_post_media_command", lambda *_: None)
 
     overlay = soft_lock.SoftLockOverlay()
     overlay.apply_state(get_state("soft_locked"))
@@ -82,13 +82,24 @@ def test_windows_request_keeps_screen_guarded_until_observed(monkeypatch, qapp, 
     assert releases == (["dissolve"] if accepted else ["recover", "dissolve"])
 
 
-def test_media_setting_defaults_to_stop_and_respects_explicit_opt_out(tmp_path, monkeypatch):
+def test_lock_entry_respects_media_choice_and_never_repeats_the_command(tmp_path, monkeypatch, qapp):
     from app.config import RuntimeSettings, save_settings
 
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
-    assert soft_lock._should_stop_media()
-    save_settings(tmp_path / "MajestyGuard" / "settings.json", RuntimeSettings(stop_media_on_lock=False))
-    assert not soft_lock._should_stop_media()
+    calls = []
+    monkeypatch.setattr(soft_lock, "_install_hooks", lambda *_: None)
+    monkeypatch.setattr(soft_lock, "_set_taskbar_visible", lambda *_: None)
+    monkeypatch.setattr(soft_lock, "_post_media_command", calls.append)
+    overlay = soft_lock.SoftLockOverlay()
+    try:
+        overlay._resume_lock_state(new_lock=True)
+        assert calls == []
+        save_settings(tmp_path / "MajestyGuard" / "settings.json", RuntimeSettings(background_activity="pause_media"))
+        overlay._resume_lock_state(new_lock=True)
+        overlay._resume_lock_state(new_lock=False)
+        assert calls == [soft_lock.APPCOMMAND_MEDIA_PAUSE]
+    finally:
+        overlay._timer.stop()
 
 
 def test_delayed_backdrop_is_discarded_after_unlock_begins(qapp):

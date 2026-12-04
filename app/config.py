@@ -10,6 +10,7 @@ from pathlib import Path
 DEFAULT_IDLE_TIMEOUT_SECONDS = 60
 MIN_IDLE_TIMEOUT_SECONDS = 15
 MAX_IDLE_TIMEOUT_SECONDS = 1800
+BACKGROUND_ACTIVITY_MODES = ("keep_running", "pause_media", "stop_media")
 
 
 @dataclass(frozen=True)
@@ -17,7 +18,7 @@ class RuntimeSettings:
     idle_timeout_seconds: int = DEFAULT_IDLE_TIMEOUT_SECONDS
     paused: bool = False
     enable_windows_lock: bool = False
-    stop_media_on_lock: bool = True
+    background_activity: str = "keep_running"
 
 
 def _validated_settings(data: object) -> RuntimeSettings:
@@ -37,15 +38,17 @@ def _validated_settings(data: object) -> RuntimeSettings:
     enable_windows_lock = data.get("enable_windows_lock", False)
     if not isinstance(enable_windows_lock, bool):
         enable_windows_lock = False
-    stop_media = data.get("stop_media_on_lock", True)
-    if not isinstance(stop_media, bool):
-        stop_media = True
+    activity = data.get("background_activity")
+    if "background_activity" not in data and data.get("stop_media_on_lock") is True:
+        activity = "stop_media"
+    if activity not in BACKGROUND_ACTIVITY_MODES:
+        activity = "keep_running"
 
     return RuntimeSettings(
         idle_timeout_seconds=idle_timeout,
         paused=paused,
         enable_windows_lock=enable_windows_lock,
-        stop_media_on_lock=stop_media,
+        background_activity=activity,
     )
 
 
@@ -64,10 +67,10 @@ def save_settings(path: Path, settings: RuntimeSettings) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary_path = path.with_name(f"{path.name}.tmp.{os.getpid()}")
     try:
-        temporary_path.write_text(
-            json.dumps(asdict(normalized), sort_keys=True, separators=(",", ":")),
-            encoding="utf-8",
-        )
+        data = asdict(normalized)
+        # An older installer cannot pause. Keep it from defaulting to Stop on rollback.
+        data["stop_media_on_lock"] = normalized.background_activity == "stop_media"
+        temporary_path.write_text(json.dumps(data, sort_keys=True, separators=(",", ":")), encoding="utf-8")
         os.replace(temporary_path, path)
     except Exception:
         try:

@@ -207,6 +207,9 @@ class AdaptiveTemplateStore:
         self._save()
         return True
 
+    def reset_streak(self) -> None:
+        self._steady = 0
+
     def clear(self) -> None:
         for vec in self._pool:
             if isinstance(vec, np.ndarray) and vec.flags.writeable:

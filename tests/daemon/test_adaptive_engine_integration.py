@@ -1,5 +1,7 @@
 """FaceEngine uses the adaptive pool only through the bounded boost, and only teaches it from strong anchor matches."""
 import numpy as np
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import adaptive_templates as A
 from face_engine import FaceEngine
@@ -51,3 +53,24 @@ def test_store_errors_never_break_scoring():
     eng = _engine([base])
     eng._adaptive_store = Boom()
     assert eng._score_vs_enrolled(base)[0] > 0.99
+
+
+def test_adaptive_offer_breaks_the_streak_on_fast_or_replay_suspect_evidence():
+    eng = _engine([_unit(np.ones(512))])
+    eng._adaptive_store = Mock()
+    eng._liveness = SimpleNamespace(replay_flagged_this_session=lambda: True)
+    face = SimpleNamespace(_anchor_best=0.90)
+    for mode in ("full", "fast"):
+        eng._offer_adaptive_template(eng._enrolled_matrix[0], face, True, 0.95, 0.95, 1, mode)
+    eng._adaptive_store.consider.assert_not_called()
+    assert eng._adaptive_store.reset_streak.call_count == 2
+
+
+def test_adaptive_offer_accepts_a_fresh_full_observation():
+    eng = _engine([_unit(np.ones(512))])
+    eng._adaptive_store = Mock()
+    eng._liveness = SimpleNamespace(replay_flagged_this_session=lambda: False)
+    eng._offer_adaptive_template(eng._enrolled_matrix[0], SimpleNamespace(_anchor_best=0.90),
+                                 True, 0.95, 0.95, 1, "full")
+    eng._adaptive_store.consider.assert_called_once()
+    eng._adaptive_store.reset_streak.assert_not_called()

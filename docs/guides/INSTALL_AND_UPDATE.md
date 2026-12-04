@@ -48,9 +48,11 @@ screen, and Ctrl+Alt+Del remains controlled by Windows.
 
 ## Updating
 
-Close or pause MajestyGuard, then run a newer installer. Installation files are
-replaced in the app directory while current-user enrollment and settings remain
-under `%LOCALAPPDATA%\MajestyGuard`.
+Choose **Quit** from the MajestyGuard notification area controls, then run the
+newer installer. Pausing alone leaves the Control Center running, and Setup
+will not replace its files while it is open. If Control Center is locked, unlock
+its controls first. Updates replace the application files while enrollment and
+settings remain under `%LOCALAPPDATA%\MajestyGuard`.
 
 ## Uninstalling
 

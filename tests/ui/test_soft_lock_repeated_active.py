@@ -34,7 +34,7 @@ def hook_calls(monkeypatch):
     monkeypatch.setattr(soft_lock, "_install_hooks", lambda _overlay: calls.append("install"))
     monkeypatch.setattr(soft_lock, "_uninstall_hooks", lambda: calls.append("uninstall"))
     monkeypatch.setattr(soft_lock, "_set_taskbar_visible", lambda visible: calls.append(f"taskbar:{visible}"))
-    monkeypatch.setattr(soft_lock, "_stop_background_media", lambda: None)
+    monkeypatch.setattr(soft_lock, "_post_media_command", lambda *_: None)
     return calls
 
 

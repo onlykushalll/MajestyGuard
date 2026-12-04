@@ -85,6 +85,21 @@ def test_control_center_start_action_starts_stopped_supervisor(qapp, tmp_path):
     view.close()
 
 
+def test_session_close_accepts_without_minimizing_or_stopping_protection(qapp, tmp_path, monkeypatch):
+    from PyQt6.QtGui import QCloseEvent
+
+    supervisor = FakeSupervisor(RuntimeStatus.RUNNING)
+    view = ControlCenter(supervisor, tmp_path / "settings.json")
+    monkeypatch.setattr(QApplication, "isSavingSession", lambda _: True)
+    minimized = []
+    monkeypatch.setattr(view, "showMinimized", lambda: minimized.append(True))
+    event = QCloseEvent()
+    view.closeEvent(event)
+
+    assert event.isAccepted()
+    assert minimized == [] and supervisor.stop_calls == 0
+
+
 def test_control_center_lock_blocks_tray_actions_until_windows_verifies(qapp, tmp_path, monkeypatch):
     from PyQt6.QtCore import QSettings
 
@@ -261,19 +276,22 @@ def test_camera_privacy_button_opens_only_the_fixed_settings_page(qapp, tmp_path
     assert len(opened) == 1
 
 
-def test_media_preference_is_saved_without_starting_or_stopping_protection(qapp, tmp_path):
+def test_background_activity_is_saved_without_starting_or_stopping_protection(qapp, tmp_path):
     from app.runtime import Supervisor
     from app.config import load_settings
 
     settings = tmp_path / "settings.json"
     sup = Supervisor(tmp_path, tmp_path / "python.exe", settings)
     view = ControlCenter(sup, settings)
-    assert view._media_stop_switch.isChecked()
-    view._media_stop_switch.click()
-    assert load_settings(settings).stop_media_on_lock is False
+    choice = view._background_activity
+    assert choice.currentData() == "keep_running"
+    choice.setCurrentIndex(choice.findData("pause_media"))
+    assert load_settings(settings).background_activity == "pause_media"
     assert sup.set_idle_timeout(90)
-    assert load_settings(settings).stop_media_on_lock is False
+    assert load_settings(settings).background_activity == "pause_media"
     assert sup.status() is RuntimeStatus.STOPPED
+    choice.setCurrentIndex(choice.findData("keep_running"))
+    assert load_settings(settings).background_activity == "keep_running"
     view.close()
 
 

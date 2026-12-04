@@ -27,6 +27,7 @@ RECORD_NAME = "daemon.proc"
 
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _PROCESS_TERMINATE = 0x0001
+_SYNCHRONIZE = 0x00100000
 _ERROR_ACCESS_DENIED = 5
 _STILL_ACTIVE = 259
 
@@ -186,23 +187,26 @@ def terminate_if_same(
     *,
     probe: Optional[Callable[[int], Optional[int]]] = None,
     kill: Optional[Callable[[int], bool]] = None,
+    wait_ms: Optional[int] = None,
 ) -> bool:
-    """Terminate ``pid`` only if it still has the recorded creation time. Returns True if sent.
+    """Terminate the recorded process; on Windows, optionally require confirmed exit.
 
     Requires a recorded creation time: a legacy bare PID is never enough to kill anything.
     """
     if pid <= 0 or created is None:
+        return False
+    if wait_ms is not None and (kill is not None or not hasattr(ctypes, "windll")):
         return False
     if kill is not None:
         if (probe or creation_time)(pid) != created:
             return False
         return kill(pid)
     if hasattr(ctypes, "windll"):
-        return _terminate_windows_if_same(pid, created)
+        return _terminate_windows_if_same(pid, created, wait_ms=wait_ms)
     return _terminate_pid_if_same(pid, created, probe or creation_time)
 
 
-def _terminate_windows_if_same(pid: int, created: int, *, kernel32=None) -> bool:
+def _terminate_windows_if_same(pid: int, created: int, *, kernel32=None, wait_ms: Optional[int] = None) -> bool:
     """Check identity and terminate through one handle, avoiding PID-reuse races."""
     try:
         from ctypes import wintypes
@@ -215,8 +219,13 @@ def _terminate_windows_if_same(pid: int, created: int, *, kernel32=None) -> bool
         kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
         kernel32.TerminateProcess.restype = wintypes.BOOL
         kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        access = _PROCESS_QUERY_LIMITED_INFORMATION | _PROCESS_TERMINATE
+        if wait_ms is not None:
+            access |= _SYNCHRONIZE
+            kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            kernel32.WaitForSingleObject.restype = wintypes.DWORD
         handle = kernel32.OpenProcess(
-            _PROCESS_QUERY_LIMITED_INFORMATION | _PROCESS_TERMINATE,
+            access,
             False,
             int(pid),
         )
@@ -235,7 +244,11 @@ def _terminate_windows_if_same(pid: int, created: int, *, kernel32=None) -> bool
             actual = (int(started.dwHighDateTime) << 32) | int(started.dwLowDateTime)
             if actual != int(created):
                 return False
-            return bool(kernel32.TerminateProcess(handle, 1))
+            if not kernel32.TerminateProcess(handle, 1):
+                return False
+            if wait_ms is None:
+                return True
+            return kernel32.WaitForSingleObject(handle, max(0, min(wait_ms, 0xFFFFFFFE))) == 0
         finally:
             kernel32.CloseHandle(handle)
     except Exception:

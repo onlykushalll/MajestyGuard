@@ -84,6 +84,13 @@ def test_windows_termination_checks_and_kills_through_the_same_handle(monkeypatc
     assert pi._terminate_windows_if_same(1234, 0x123456789, kernel32=kernel) is True
     assert calls == [("open", 1234), ("times", 77), ("terminate", 77), ("close", 77)]
 
+    for wait_result in (0, 258, 0xFFFFFFFF):
+        calls.clear()
+        kernel.WaitForSingleObject = Api(lambda handle, ms: calls.append(("wait", handle, ms)) or wait_result)
+        result = pi._terminate_windows_if_same(1234, 0x123456789, kernel32=kernel, wait_ms=125)
+        assert result is (wait_result == 0)
+        assert calls == [("open", 1234), ("times", 77), ("terminate", 77), ("wait", 77, 125), ("close", 77)]
+
     calls.clear()
     kernel = Kernel(0x123456788)
     assert pi._terminate_windows_if_same(1234, 0x123456789, kernel32=kernel) is False

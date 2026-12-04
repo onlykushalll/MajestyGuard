@@ -45,7 +45,7 @@ def overlay(monkeypatch, qapp):
     monkeypatch.setattr(soft_lock, "_install_hooks", lambda _o: None)
     monkeypatch.setattr(soft_lock, "_uninstall_hooks", lambda: None)
     monkeypatch.setattr(soft_lock, "_set_taskbar_visible", lambda visible: None)
-    monkeypatch.setattr(soft_lock, "_stop_background_media", lambda: None)
+    monkeypatch.setattr(soft_lock, "_post_media_command", lambda *_: None)
     monkeypatch.setattr(ctypes, "windll", _FakeWindll, raising=False)
     _FakeWindll.user32.accepted = True
     told = []

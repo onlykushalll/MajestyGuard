@@ -587,14 +587,18 @@ class ControlCenter(QMainWindow):
         media, media_box = _card(page)
         media_row = QHBoxLayout()
         media_copy = QVBoxLayout()
-        media_copy.addWidget(_label("Stop media on overlay lock", "rowTitle", media))
-        media_copy.addWidget(_label("Sends Stop to supported players. Other apps keep running.", "detail", media, True))
+        media_copy.addWidget(_label("Background activity", "rowTitle", media))
+        media_copy.addWidget(_label("Media commands work with supported players. Other apps keep running.", "detail", media, True))
         media_row.addLayout(media_copy, 1)
-        self._media_stop_switch = Toggle(media)
-        self._media_stop_switch.setAccessibleName("Stop media on overlay lock")
-        self._media_stop_switch.setChecked(load_settings(self._settings_path).stop_media_on_lock)
-        self._media_stop_switch.toggled.connect(self._save_media_stop)
-        media_row.addWidget(self._media_stop_switch)
+        self._background_activity = QComboBox(media)
+        self._background_activity.setAccessibleName("Background activity when locked")
+        for mode, label in (("keep_running", "Keep apps running"), ("pause_media", "Pause media"),
+                            ("stop_media", "Stop media")):
+            self._background_activity.addItem(label, mode)
+        self._background_activity.setCurrentIndex(self._background_activity.findData(
+            load_settings(self._settings_path).background_activity))
+        self._background_activity.currentIndexChanged.connect(self._save_background_activity)
+        media_row.addWidget(self._background_activity)
         media_box.addLayout(media_row)
         self._media_note = _label("", "detail", media, True)
         self._media_note.hide()
@@ -1323,7 +1327,7 @@ class ControlCenter(QMainWindow):
     # --------------------------------------------------------------- refresh
     def _apply_lock_state(self, locked: bool) -> None:
         for widget in (self._reenroll_btn, self._startover_btn, self._timeout_input,
-                       self._save_timeout_button, self._info_button, self._media_stop_switch, self._app_lock_switch,
+                       self._save_timeout_button, self._info_button, self._background_activity, self._app_lock_switch,
                        self._history_visibility, self._practice_button, self._display_choice,
                        self._release_alert, *self._preset_buttons):
             widget.setEnabled(not locked)
@@ -1783,16 +1787,17 @@ class ControlCenter(QMainWindow):
         else:
             self._timeout_note.setText("The idle timeout could not be saved.")
 
-    def _save_media_stop(self, enabled: bool) -> None:
-        save = getattr(self._supervisor, "set_stop_media_on_lock", None)
-        if not self._refuse_while_locked() and callable(save) and save(enabled):
+    def _save_background_activity(self, _index: int) -> None:
+        choice = self._background_activity
+        save = getattr(self._supervisor, "set_background_activity", None)
+        if not self._refuse_while_locked() and callable(save) and save(choice.currentData()):
             self._media_note.setText("Saved for the next overlay lock.")
         else:
-            previous = self._media_stop_switch.blockSignals(True)
+            previous = choice.blockSignals(True)
             try:
-                self._media_stop_switch.setChecked(load_settings(self._settings_path).stop_media_on_lock)
+                choice.setCurrentIndex(choice.findData(load_settings(self._settings_path).background_activity))
             finally:
-                self._media_stop_switch.blockSignals(previous)
+                choice.blockSignals(previous)
             self._media_note.setText("The playback preference could not be changed.")
         self._media_note.show()
 
@@ -1943,7 +1948,7 @@ class ControlCenter(QMainWindow):
         QApplication.instance().quit()
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
-        if self._quitting:
+        if self._quitting or QApplication.instance().isSavingSession():
             event.accept()
             return
         if self._tray.isVisible() and QSystemTrayIcon.isSystemTrayAvailable():

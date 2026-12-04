@@ -31,7 +31,7 @@ def test_capture_protection_enabled_while_locked_and_cleared_on_unlock(qapp, mon
     monkeypatch.setattr(soft_lock, "_install_hooks", lambda _o: None)
     monkeypatch.setattr(soft_lock, "_uninstall_hooks", lambda: None)
     monkeypatch.setattr(soft_lock, "_set_taskbar_visible", lambda _v: None)
-    monkeypatch.setattr(soft_lock, "_stop_background_media", lambda: None)
+    monkeypatch.setattr(soft_lock, "_post_media_command", lambda *_: None)
     monkeypatch.setattr(soft_lock.SoftLockOverlay, "_capture_background", lambda self: None)
 
     wda_calls: list[bool] = []
@@ -135,7 +135,7 @@ def test_virtual_desktop_follower_runs_on_qt_main_thread_not_hook_thread(qapp, m
     monkeypatch.setattr(soft_lock, "_install_hooks", lambda _o: None)
     monkeypatch.setattr(soft_lock, "_uninstall_hooks", lambda: None)
     monkeypatch.setattr(soft_lock, "_set_taskbar_visible", lambda _v: None)
-    monkeypatch.setattr(soft_lock, "_stop_background_media", lambda: None)
+    monkeypatch.setattr(soft_lock, "_post_media_command", lambda *_: None)
     monkeypatch.setattr(soft_lock.SoftLockOverlay, "_capture_background", lambda self: None)
 
     overlay = soft_lock.SoftLockOverlay()
@@ -161,7 +161,7 @@ def test_screen_topology_change_rebuilds_backdrop_and_reduced_motion_throttles_t
     monkeypatch.setattr(soft_lock, "_install_hooks", lambda _o: None)
     monkeypatch.setattr(soft_lock, "_uninstall_hooks", lambda: None)
     monkeypatch.setattr(soft_lock, "_set_taskbar_visible", lambda _v: None)
-    monkeypatch.setattr(soft_lock, "_stop_background_media", lambda: None)
+    monkeypatch.setattr(soft_lock, "_post_media_command", lambda *_: None)
 
     overlay = soft_lock.SoftLockOverlay()
     assert overlay._timer.interval() >= 200

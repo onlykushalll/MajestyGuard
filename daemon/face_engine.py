@@ -911,6 +911,7 @@ class FaceEngine:
 
         # ── Virtual camera detection ──────────────────────────────────
         if self._is_virtual_camera():
+            self._reset_adaptive_streak()
             self._reset_recognition_smoother()
             return FrameResult(
                 face_count=0, primary_user_present=False,
@@ -925,6 +926,7 @@ class FaceEngine:
             frame = self._read_frame()
 
         if frame is None or self._is_obstructed(frame):
+            self._reset_adaptive_streak()
             if frame is not None:
                 self._zero_frame(frame)
             self._reset_recognition_smoother()
@@ -939,6 +941,7 @@ class FaceEngine:
         orig_frame = frame
         enhanced_frame: Optional[np.ndarray] = None
         faces: list = []
+        offered_adaptive_sample = False
 
         try:
             # ── CLAHE lighting enhancement (+12% accuracy in <50 lux) ──
@@ -1127,6 +1130,7 @@ class FaceEngine:
                             query_embedding, primary_face, primary_user_present, liveness_score,
                             quality_score, raw_face_count, liveness_mode,
                         )
+                        offered_adaptive_sample = True
                     else:
                         self._consecutive_matches = 0
                         self._consecutive_liveness = 0
@@ -1184,12 +1188,11 @@ class FaceEngine:
                 predicted_iou=selection_meta["predicted_iou"],
                 smoothed_recognition_score=smoothed_score,
                 presence_confidence=presence_confidence,
-                replay_suspected=(
-                    self._liveness.replay_flagged_this_session()
-                    if hasattr(self._liveness, "replay_flagged_this_session") else False
-                ),
+                replay_suspected=self._replay_suspected(),
             )
         finally:
+            if not offered_adaptive_sample:
+                self._reset_adaptive_streak()
             self._zero_face_data(faces)
             if enhanced_frame is not None and enhanced_frame is not orig_frame:
                 self._zero_frame(enhanced_frame)
@@ -1446,12 +1449,24 @@ class FaceEngine:
             logger.debug("Identity scoring failed for candidate face: %s", e)
             return 0.0, -1
 
+    def _replay_suspected(self) -> bool:
+        check = getattr(self._liveness, "replay_flagged_this_session", None)
+        return bool(check()) if check is not None else False
+
+    def _reset_adaptive_streak(self) -> None:
+        store = getattr(self, "_adaptive_store", None)
+        if store is not None:
+            store.reset_streak()
+
     def _offer_adaptive_template(self, embedding, face, owner_confirmed, liveness, quality,
                                  raw_face_count, liveness_mode) -> None:
         store = getattr(self, "_adaptive_store", None)
-        if store is None or embedding is None:
+        if store is None:
             return
         try:
+            if embedding is None or liveness_mode != "full" or self._replay_suspected():
+                store.reset_streak()
+                return
             store.consider(
                 embedding,
                 anchor_score=float(getattr(face, "_anchor_best", 0.0)),
@@ -1459,7 +1474,6 @@ class FaceEngine:
                 quality=float(quality),
                 face_count=int(raw_face_count),
                 owner_confirmed=bool(owner_confirmed),
-                full_liveness=(liveness_mode != "fast"),
             )
         except Exception:
             logger.debug("Adaptive template offer failed", exc_info=True)
@@ -1913,6 +1927,7 @@ class FaceEngine:
         logger.info("FaceEngine shut down")
 
     def reset_session(self) -> None:
+        self._reset_adaptive_streak()
         self._consecutive_matches = 0
         self._consecutive_liveness = 0
         self._last_recognition_score = 0.0
@@ -1932,6 +1947,7 @@ class FaceEngine:
         preserves anti-replay evidence rather than doing a full
         reset_session(): see LivenessDetector.reset_temporal_buffers()
         for why that distinction matters for this specific caller."""
+        self._reset_adaptive_streak()
         self._liveness.reset_temporal_buffers()
     def read_frame(self) -> Optional[np.ndarray]:
         return self._read_frame()

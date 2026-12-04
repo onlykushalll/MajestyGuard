@@ -21,6 +21,13 @@ def test_install_guide_lists_manual_security_release_gates():
     assert "video" in text.lower()
 
 
+def test_update_guide_distinguishes_quit_from_pause():
+    text = (ROOT / "docs" / "guides" / "INSTALL_AND_UPDATE.md").read_text(encoding="utf-8")
+    updating = text.split("## Updating", 1)[1].split("## Uninstalling", 1)[0]
+    assert "Quit" in updating and "notification area" in updating
+    assert "Pausing alone" in updating
+
+
 def test_readme_describes_the_active_user_space_architecture():
     text = (ROOT / "README.md").read_text(encoding="utf-8")
 

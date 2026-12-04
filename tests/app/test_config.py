@@ -1,3 +1,5 @@
+import json
+
 from app.config import RuntimeSettings, load_settings, save_settings
 
 
@@ -27,3 +29,18 @@ def test_save_settings_round_trips_valid_values(tmp_path):
     save_settings(path, RuntimeSettings(idle_timeout_seconds=300, paused=False))
 
     assert load_settings(path) == RuntimeSettings(idle_timeout_seconds=300, paused=False)
+
+
+def test_background_activity_defaults_to_untouched_and_preserves_legacy_choices(tmp_path):
+    path = tmp_path / "settings.json"
+    assert load_settings(path).background_activity == "keep_running"
+    for raw, expected in [('{"stop_media_on_lock": true}', "stop_media"),
+                          ('{"stop_media_on_lock": false}', "keep_running"),
+                          ('{"background_activity": "bad", "stop_media_on_lock": true}', "keep_running"),
+                          ('{"background_activity": "pause_media"}', "pause_media")]:
+        path.write_text(raw, encoding="utf-8")
+        settings = load_settings(path)
+        assert settings.background_activity == expected
+        save_settings(path, settings)
+        assert load_settings(path).background_activity == expected
+        assert json.loads(path.read_text(encoding="utf-8"))["stop_media_on_lock"] is (expected == "stop_media")

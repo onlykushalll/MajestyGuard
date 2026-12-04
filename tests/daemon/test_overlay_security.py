@@ -159,24 +159,11 @@ def test_topmost_reasserted_every_tick_not_only_at_lock_entry():
     assert "self.activateWindow()" in tick_fn
 
 
-def test_media_stopped_on_lock_engage():
-    """Kio's real-world scenario: watching a movie in a background tab,
-    soft-lock engaged, media kept playing (and the spacebar leak on top of
-    that could control it). Stopping media -- not just muting -- must
-    fire on new locks by default and never use a play/pause toggle."""
+def test_background_activity_runs_only_on_lock_entry_and_never_toggles_playback():
     source = (UI / "soft_lock.py").read_text(encoding="utf-8")
-    assert "VK_MEDIA_STOP" in source
-    # PLAY_PAUSE is a toggle: when the media session is already paused it
-    # starts playback. A privacy lock must never create new background output.
-    assert "VK_MEDIA_PLAY_PAUSE" not in source
-    assert "_stop_background_media()" in source
-    # Must actually be called from the lock-engagement sequence, not just
-    # defined and never invoked (exactly the kind of gap already found and
-    # fixed once this session for the exit animation).
-    lock_seq_idx = source.index("_install_hooks(self)")
-    lock_seq_region = source[lock_seq_idx:lock_seq_idx + 300]
-    assert "_stop_background_media()" in lock_seq_region
-    assert "if new_lock and _should_stop_media():" in lock_seq_region
+    assert "APPCOMMAND_MEDIA_STOP" in source
+    assert "APPCOMMAND_MEDIA_PLAY_PAUSE" not in source
+    assert "if new_lock:\n            _apply_background_activity()" in source
 
 def test_modifier_check_includes_shift_and_capture_protection():
     """Shift+Space/Tab must be blocked alongside Ctrl/Alt/Win, and WDA_MONITOR

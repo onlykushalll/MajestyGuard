@@ -30,7 +30,7 @@ def overlay(qapp, monkeypatch):
     monkeypatch.setattr(soft_lock, "_install_hooks", lambda _o: None)
     monkeypatch.setattr(soft_lock, "_uninstall_hooks", lambda: None)
     monkeypatch.setattr(soft_lock, "_set_taskbar_visible", lambda _v: None)
-    monkeypatch.setattr(soft_lock, "_stop_background_media", lambda: None)
+    monkeypatch.setattr(soft_lock, "_post_media_command", lambda *_: None)
     # No real screen grab / worker thread: tests inject the backdrop themselves.
     monkeypatch.setattr(soft_lock.SoftLockOverlay, "_capture_background", lambda self: None)
     o = soft_lock.SoftLockOverlay()
@@ -69,7 +69,7 @@ def test_capture_clears_previous_lens_source(qapp, monkeypatch):
     monkeypatch.setattr(soft_lock, "_install_hooks", lambda _o: None)
     monkeypatch.setattr(soft_lock, "_uninstall_hooks", lambda: None)
     monkeypatch.setattr(soft_lock, "_set_taskbar_visible", lambda _v: None)
-    monkeypatch.setattr(soft_lock, "_stop_background_media", lambda: None)
+    monkeypatch.setattr(soft_lock, "_post_media_command", lambda *_: None)
     o = soft_lock.SoftLockOverlay()
     o._lens_src = _src()
     o._lens_cache[("k",)] = object()

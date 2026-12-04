@@ -107,7 +107,9 @@ VK_CTRL = 0x11
 VK_ALT = 0x12
 VK_LWIN = 0x5B
 VK_RWIN = 0x5C
-VK_MEDIA_STOP = 0xB2
+WM_APPCOMMAND = 0x0319
+APPCOMMAND_MEDIA_PAUSE = 47
+APPCOMMAND_MEDIA_STOP = 13
 WDA_NONE = 0x00000000
 WDA_MONITOR = 0x00000001
 
@@ -253,26 +255,25 @@ def _release_cursor_lock():
     ctypes.windll.user32.ClipCursor(None)
 
 
-def _stop_background_media():
-    """Send a one-way media stop signal when a privacy lock engages.
-
-    Some browser players do not implement a distinct stop action, but a
-    play/pause toggle is unsafe here because it can start previously paused
-    media. The lock must never create background playback as a side effect.
-    """
+def _post_media_command(command: int):
+    """Ask the foreground window without injecting keys into the input hook."""
     try:
-        ctypes.windll.user32.keybd_event(VK_MEDIA_STOP, 0, 0, 0)
-        ctypes.windll.user32.keybd_event(VK_MEDIA_STOP, 0, 2, 0)  # KEYEVENTF_KEYUP
+        import win32gui
+
+        foreground = win32gui.GetForegroundWindow()
+        if foreground:
+            win32gui.PostMessage(foreground, WM_APPCOMMAND, foreground, command << 16)
     except Exception:
-        import logging
-        logging.getLogger("MajestyGuard.UI").warning(
-            "Failed to send media-stop keys on lock engage", exc_info=True,
-        )
+        logging.getLogger("MajestyGuard.UI").debug("Could not send media command %d", command, exc_info=True)
 
 
-def _should_stop_media():
+def _apply_background_activity():
     local = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
-    return load_settings(local / "MajestyGuard" / "settings.json").stop_media_on_lock
+    mode = load_settings(local / "MajestyGuard" / "settings.json").background_activity
+    if mode == "pause_media":
+        _post_media_command(APPCOMMAND_MEDIA_PAUSE)
+    elif mode == "stop_media":
+        _post_media_command(APPCOMMAND_MEDIA_STOP)
 
 
 # --- Accessibility-shortcut lockdown (Sticky/Toggle/Filter Keys) ---
@@ -1022,8 +1023,8 @@ class SoftLockOverlay(QWidget):
         _set_taskbar_visible(False)
         if self.isVisible():
             self._set_capture_protection(True)
-        if new_lock and _should_stop_media():
-            _stop_background_media()
+        if new_lock:
+            _apply_background_activity()
 
     @staticmethod
     def _ambient_image(w: int, h: int) -> QImage:

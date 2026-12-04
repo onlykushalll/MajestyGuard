@@ -149,7 +149,6 @@ function New-FrozenBundle {
         "--hidden-import", "coverage_enrollment_window",
         "--add-data", "$ModelDir;models",
         "--add-data", "$InsightFaceModelDir;models_insightface",
-        "--add-data", "$Root\ui;ui",
         (Join-Path $Root "daemon\main.py")
     ))
 
@@ -171,6 +170,9 @@ Require-File $ControlCenter "Control Center executable"
 Require-File $Daemon "daemon executable"
 Require-File $Island "overlay executable"
 $resources = Join-Path (Split-Path -Parent $Daemon) "_internal"
+if (Test-Path -LiteralPath (Join-Path $resources "ui")) {
+    throw "The daemon bundle must not ship the loose UI source directory. Rebuild into a fresh output folder."
+}
 & $PythonPath (Join-Path $PSScriptRoot "verify_model_bundle.py") $resources (Join-Path $Root "models\model_hashes.reference.json")
 if ($LASTEXITCODE -ne 0) { throw "Packaged model verification failed." }
 & (Join-Path $PSScriptRoot "install_bundle_crt.ps1") -DaemonDir (Split-Path -Parent $Daemon) -VCRedistDir $VCRedistDir

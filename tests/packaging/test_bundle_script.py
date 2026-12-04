@@ -71,3 +71,9 @@ def test_packager_checks_each_entrypoint_without_starting_protection():
     for path in ["daemon/main.py", "ui/main.py"]:
         entry = (ROOT / path).read_text(encoding="utf-8").split('if __name__ == "__main__":')[-1]
         assert entry.index('"--self-test"') < entry.rindex("main()")
+
+
+def test_frozen_enrollment_is_imported_without_shipping_the_ui_source_tree():
+    text = (ROOT / "packaging" / "build_bundle.ps1").read_text(encoding="utf-8")
+    assert '"--hidden-import", "coverage_enrollment_window"' in text
+    assert '$Root\\ui;ui' not in text

@@ -44,6 +44,8 @@ def stylesheet(p):
     QFrame#quickControls {{ background:{p.panel}; border:1px solid {p.line}; }}
     QWidget {{ font-family:{font}; }}
     QWidget#tabUnderline {{ background:{p.accent}; border-radius:1px; }}
+    QProgressBar#confirmationTrack {{ background:{p.raised}; border:0; border-radius:2px; }}
+    QProgressBar#confirmationTrack::chunk {{ background:{p.accent}; border-radius:2px; }}
     QFrame#masthead, QFrame#aperturePlate {{ background:#182026; }}
     QFrame#aperturePlate {{ border-radius:8px; }}
     QLabel#mastBrand {{ color:#F2F5F7; font:700 20px {font}; }}

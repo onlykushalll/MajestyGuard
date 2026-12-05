@@ -9,7 +9,7 @@ from __future__ import annotations
 import math
 import os
 from pathlib import Path
-from time import monotonic
+from time import monotonic, time
 from typing import Protocol
 
 from concurrent.futures import ThreadPoolExecutor
@@ -892,10 +892,17 @@ class ControlCenter(QMainWindow):
         self._alerts_only = QPushButton("Warnings only", card)
         self._alerts_only.setObjectName("filter")
         self._alerts_only.setCheckable(True)
+        self._activity_since = None
+        self._from_now = QPushButton("From now", card)
+        self._from_now.setObjectName("filter")
+        self._from_now.setCheckable(True)
+        self._from_now.setToolTip("Only show new events in this view. Existing history is kept.")
+        self._from_now.toggled.connect(self._mark_activity_start)
         self._activity_search.textChanged.connect(self._filter_activity)
         self._alerts_only.toggled.connect(self._filter_activity)
         filters.addWidget(self._activity_search, 1)
         filters.addWidget(self._alerts_only)
+        filters.addWidget(self._from_now)
         cbox.addLayout(filters)
         self._activity_list = ActivityList(card)
         cbox.addWidget(self._activity_list)
@@ -929,14 +936,22 @@ class ControlCenter(QMainWindow):
         self._release_alert.setText("Cancel release alert" if waiting else "Notify when camera is released")
         self._release_alert.setToolTip("One notification in the next 15 minutes. Other apps may still be using the camera.")
 
+    def _mark_activity_start(self, checked):
+        self._activity_since = time() if checked else None
+        self._filter_activity()
+
     def _filter_activity(self, *_):
         query = self._activity_search.text().casefold().strip()
         alerts = self._alerts_only.isChecked()
         items = [item for item in getattr(self, "_recent_events", ())
                  if (not alerts or item.tone in {"bad", "warn"})
+                 and (self._activity_since is None or item.ts >= self._activity_since)
                  and query in (item.title + " " + item.detail).casefold()]
-        self._activity_list.set_items(items, "No matching events in the latest 40." if query or alerts
-                                      else "No activity recorded yet.")
+        if self._activity_since is not None:
+            empty = "No matching events since your marker." if query or alerts else "Waiting for the next event."
+        else:
+            empty = "No matching events in the latest 40." if query or alerts else "No activity recorded yet."
+        self._activity_list.set_items(items, empty)
 
     def _page_enrollment(self) -> QWidget:
         page, box = self._page()

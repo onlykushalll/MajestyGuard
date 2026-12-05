@@ -176,6 +176,46 @@ def test_practice_space_and_two_tabs_never_change_protection(qapp, tmp_path):
     practice.reject()
 
 
+def test_from_now_filters_new_events_without_discarding_history(qapp, tmp_path, monkeypatch):
+    from app.activity import Activity
+    view = ControlCenter(FakeSupervisor(RuntimeStatus.STOPPED), tmp_path / "settings.json")
+    monkeypatch.setattr(control_center_module, "time", lambda: 100)
+    seen = []
+    monkeypatch.setattr(view._activity_list, "set_items", lambda items, _: seen.append([i.title for i in items]))
+    view._recent_events = [Activity(99, "Old warning", "", "warn")]
+    view._from_now.click()
+    assert seen[-1] == []
+    view._recent_events[:0] = [Activity(102, "New warning", "", "warn"), Activity(101, "New check", "", "ok")]
+    view._filter_activity()
+    assert seen[-1] == ["New warning", "New check"]
+    view._alerts_only.click()
+    assert seen[-1] == ["New warning"]
+    view._from_now.click()
+    assert seen[-1] == ["New warning", "Old warning"]
+
+
+def test_practice_outcomes_and_countdown_cleanup(qapp, tmp_path, monkeypatch):
+    monkeypatch.setenv("MG_UI_REDUCE_MOTION", "0")
+    view = ControlCenter(FakeSupervisor(RuntimeStatus.STOPPED), tmp_path / "settings.json")
+    view._open_practice()
+    dialog = view._practice
+    dialog.setProperty("ccReduceMotion", False)
+    dialog.fallback()
+    assert dialog.expiry.isActive() and dialog.ticks.isActive() and not dialog.track.isHidden()
+    dialog.scenario.setCurrentIndex(dialog.scenario.findData("match"))
+    assert not dialog.gate.armed and not dialog.ticks.isActive() and dialog.track.isHidden()
+    dialog.retry()
+    assert dialog.heading.text() == "Owner verified"
+    dialog.scenario.setCurrentIndex(dialog.scenario.findData("unknown"))
+    dialog.retry()
+    assert dialog.heading.text() == "Still locked"
+    dialog.setProperty("ccReduceMotion", True)
+    dialog.fallback()
+    assert dialog.expiry.isActive() and not dialog.ticks.isActive()
+    dialog.hide()
+    assert not dialog.expiry.isActive() and not dialog.gate.armed
+
+
 def test_camera_release_alert_requires_a_fresh_closed_snapshot_and_only_fires_once(qapp, tmp_path, monkeypatch):
     view = ControlCenter(FakeSupervisor(RuntimeStatus.RUNNING), tmp_path / "settings.json")
     notices = []

@@ -40,6 +40,15 @@ RECOVERY_DELAYS_S = (2.0, 5.0, 15.0, 45.0, 120.0)
 CRASH_WINDOW_S = 600.0
 MAX_CRASHES_IN_WINDOW = 6
 STABLE_AFTER_S = 120.0
+PACKAGED_MODEL_FILES = (
+    "models/model_hashes.reference.json",
+    "models/antispoof_minifasv2.onnx",
+    "models/face_detection_yunet_2023mar.onnx",
+    "models/midas_v21_small_256.onnx",
+    "models_insightface/models/buffalo_l/det_10g.onnx",
+    "models_insightface/models/buffalo_l/w600k_r50.onnx",
+    "models_insightface/models/buffalo_l/2d106det.onnx",
+)
 log = logging.getLogger(__name__)
 
 
@@ -92,6 +101,7 @@ class Supervisor:
         self._next_restart_at: float = 0.0
         self._gave_up = False
         self._last_recovery_at: Optional[float] = None
+        self._protection_start_issue = ""
 
     def status(self) -> RuntimeStatus:
         if self._enrollment_process is not None and self._enrollment_process.poll() is not None:
@@ -134,6 +144,7 @@ class Supervisor:
 
     def start(self) -> bool:
         """Start protection on the user's request (forgives earlier crashes)."""
+        self._protection_start_issue = ""
         if self._process is None and self._orphan_state() == process_identity.LIVE:
             return True  # already protecting (started before this Control Center); never spawn a second
         started = self._launch()
@@ -229,6 +240,7 @@ class Supervisor:
         return ""
 
     def _launch(self) -> bool:
+        self._protection_start_issue = ""
         if self.status() in (RuntimeStatus.STARTING, RuntimeStatus.RUNNING):
             return False
         if self.enrollment_running():
@@ -241,6 +253,13 @@ class Supervisor:
         source_entrypoint = self._root / "daemon" / "main.py"
         daemon_command: list[str]
         packaged_daemon = self._packaged_daemon_executable()
+        packaged_ui = self._packaged_ui_executable()
+        if getattr(sys, "frozen", False):
+            missing = self._missing_packaged_component(packaged_daemon, packaged_ui)
+            if missing:
+                self._protection_start_issue = f"Missing {missing}. Reinstall MajestyGuard to repair it."
+                log.error("%s", self._protection_start_issue)
+                return False
         if packaged_daemon is not None:
             daemon_command = [str(packaged_daemon)]
         elif source_entrypoint.is_file():
@@ -269,7 +288,6 @@ class Supervisor:
                 "PYTHONUNBUFFERED": "1",
             }
         )
-        packaged_ui = self._packaged_ui_executable()
         if packaged_ui is not None:
             environment["MG_UI_EXECUTABLE"] = str(packaged_ui)
         token = uuid.uuid4().hex
@@ -285,6 +303,20 @@ class Supervisor:
         self._startup_token = token
         self._startup_result = None
         return True
+
+    def protection_start_issue(self) -> str:
+        return self._protection_start_issue
+
+    @staticmethod
+    def _missing_packaged_component(daemon: Optional[Path], overlay: Optional[Path]) -> str:
+        if daemon is None:
+            return "protection daemon"
+        if overlay is None:
+            return "privacy overlay"
+        resources = daemon.parent / "_internal"
+        if not all((resources / name).is_file() for name in PACKAGED_MODEL_FILES):
+            return "required face models or model manifest"
+        return ""
 
     def _state_dir(self) -> Path:
         return self._settings_path.parent

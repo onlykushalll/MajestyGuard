@@ -332,6 +332,46 @@ def test_supervisor_uses_packaged_daemon_and_ui_when_both_are_available(tmp_path
     assert launched["env"]["MG_UI_EXECUTABLE"] == str(ui_executable)
 
 
+@pytest.mark.parametrize("missing", [None, "daemon", "overlay", "models"])
+def test_frozen_protection_checks_payload_before_spawning(tmp_path, monkeypatch, missing):
+    from app.runtime import PACKAGED_MODEL_FILES
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    daemon = tmp_path / "MajestyGuardDaemon.exe"
+    overlay = tmp_path / "MajestyGuardUI.exe"
+    for component, path in (("daemon", daemon), ("overlay", overlay)):
+        if missing != component:
+            path.write_bytes(b"fixture")
+    for name in PACKAGED_MODEL_FILES:
+        if missing == "models" and name.endswith("w600k_r50.onnx"):
+            continue
+        path = tmp_path / "_internal" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"fixture")
+    sup = Supervisor(tmp_path, Path("python.exe"), tmp_path / "settings.json")
+    launches = []
+    monkeypatch.setattr(sup, "_spawn", lambda command, env: launches.append((command, env)) or FakeProcess())
+
+    assert sup.start() is (missing is None)
+    if missing is None:
+        command, env = launches[0]
+        assert command == [str(daemon)] and env["MG_UI_EXECUTABLE"] == str(overlay)
+        assert not sup.protection_start_issue()
+    else:
+        assert not launches
+        assert missing in sup.protection_start_issue().lower()
+        assert "reinstall" in sup.protection_start_issue().lower()
+
+
+def test_frozen_model_presence_list_matches_release_manifest():
+    import json
+    from app.runtime import PACKAGED_MODEL_FILES
+
+    path = Path(__file__).resolve().parents[2] / "models" / "model_hashes.reference.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    assert set(PACKAGED_MODEL_FILES) == {name for name in manifest if "/" in name} | {"models/model_hashes.reference.json"}
+
+
 def test_supervisor_uses_packaged_sibling_folder_layout(tmp_path, monkeypatch):
     launched = {}
     daemon_executable = tmp_path / "MajestyGuardDaemon" / "MajestyGuardDaemon.exe"

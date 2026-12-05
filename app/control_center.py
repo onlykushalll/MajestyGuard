@@ -1754,6 +1754,10 @@ class ControlCenter(QMainWindow):
         self._action_note = failure if result is False else ""
         self.refresh()
 
+    def _protection_start_result(self, result, failure):
+        issue = getattr(self._supervisor, "protection_start_issue", lambda: "")()
+        self._result_note(result, issue or failure)
+
     def start_protection(self) -> None:
         if self._refuse_while_locked():
             return
@@ -1763,7 +1767,7 @@ class ControlCenter(QMainWindow):
         if self._operation is not None or self._controls_locked():
             return
         self._run_lifecycle("Starting protection...", self._supervisor.start,
-                            lambda ok: self._result_note(ok, "Protection could not start. Check Diagnostics."),
+                            lambda ok: self._protection_start_result(ok, "Protection could not start. Check Diagnostics."),
                             protection_start=True)
 
     def apply_timeout_preset(self, seconds: int) -> None:
@@ -1901,7 +1905,7 @@ class ControlCenter(QMainWindow):
                                 lambda ok: self._result_note(ok, "Could not pause protection. Check Diagnostics."))
         elif status is RuntimeStatus.PAUSED:
             self._run_lifecycle("Resuming protection...", self._supervisor.resume,
-                                lambda ok: self._result_note(ok, "Protection could not resume. Check Diagnostics."),
+                                lambda ok: self._protection_start_result(ok, "Protection could not resume. Check Diagnostics."),
                                 protection_start=True)
         else:
             self.start_protection()

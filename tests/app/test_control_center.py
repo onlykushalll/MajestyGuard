@@ -85,6 +85,24 @@ def test_control_center_start_action_starts_stopped_supervisor(qapp, tmp_path):
     view.close()
 
 
+def test_failed_start_explains_missing_installed_component(qapp, tmp_path, monkeypatch):
+    import sys
+    from app.runtime import Supervisor
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    settings = tmp_path / "MajestyGuard" / "settings.json"
+    settings.parent.mkdir()
+    (settings.parent / "embeddings_v2.npy").touch()
+    (tmp_path / "MajestyGuardDaemon.exe").touch()
+    supervisor = Supervisor(tmp_path, tmp_path / "MajestyGuard.exe", settings, local_app_data=tmp_path)
+    view = ControlCenter(supervisor, settings)
+
+    view.start_protection()
+
+    assert "Missing privacy overlay" in view._diagnostic_note.text()
+    assert "Reinstall MajestyGuard" in view._detail_label.text()
+
+
 def test_session_close_accepts_without_minimizing_or_stopping_protection(qapp, tmp_path, monkeypatch):
     from PyQt6.QtGui import QCloseEvent
 

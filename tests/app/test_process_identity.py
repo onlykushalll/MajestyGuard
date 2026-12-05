@@ -22,6 +22,23 @@ def test_matching_creation_time_is_live():
     assert pi.classify(10, 555, probe=_probe({10: 555})) == pi.LIVE
 
 
+def test_invalid_identity_record_does_not_become_a_legacy_or_recycled_pid():
+    for text in ("42:", "42:bad", "42:-5", "42:0", "4294967296:55"):
+        assert pi.parse_record(text) == (0, None)
+    assert pi.classify(2**32, 55, probe=lambda _: 55) == pi.UNKNOWN
+    assert not pi.terminate_if_same(2**32, 55, probe=lambda _: 55, kill=lambda _: True)
+
+
+def test_only_missing_process_error_proves_absence_on_windows(monkeypatch):
+    from types import SimpleNamespace
+    api = SimpleNamespace(OpenProcess=lambda *_: 0, CloseHandle=lambda *_: 1)
+    monkeypatch.setattr(ctypes, "windll", object(), raising=False)
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *a, **kw: api, raising=False)
+    for error, absent in ((5, False), (8, False), (0, False), (87, True)):
+        monkeypatch.setattr(ctypes, "get_last_error", lambda: error, raising=False)
+        assert pi._pid_absent(1234) is absent
+
+
 def test_recycled_pid_is_stale_not_live():
     # same PID, but the process now running there started later than the recorded daemon
     assert pi.classify(10, 555, probe=_probe({10: 999})) == pi.STALE

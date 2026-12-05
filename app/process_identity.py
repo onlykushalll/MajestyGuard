@@ -28,7 +28,7 @@ RECORD_NAME = "daemon.proc"
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _PROCESS_TERMINATE = 0x0001
 _SYNCHRONIZE = 0x00100000
-_ERROR_ACCESS_DENIED = 5
+_ERROR_INVALID_PARAMETER = 87
 _STILL_ACTIVE = 259
 
 
@@ -37,7 +37,7 @@ def creation_time(pid: int) -> Optional[int]:
 
     ``None`` when the process does not exist or cannot be queried. Never touches the process.
     """
-    if pid <= 0:
+    if not 0 < pid <= 0xFFFFFFFF:
         return None
     if hasattr(ctypes, "windll"):
         return _creation_time_windows(pid)
@@ -93,19 +93,20 @@ def parse_record(text: str) -> tuple[int, Optional[int]]:
     raw = (text or "").strip()
     if not raw:
         return 0, None
-    head, _, tail = raw.partition(":")
+    head, separator, tail = raw.partition(":")
     try:
         pid = int(head)
     except ValueError:
         return 0, None
-    if pid <= 0:
+    if not 0 < pid <= 0xFFFFFFFF:
         return 0, None
-    if not tail:
+    if not separator:
         return pid, None
     try:
-        return pid, int(tail)
+        created = int(tail)
     except ValueError:
-        return pid, None
+        return 0, None
+    return (pid, created) if 0 < created < 2**64 else (0, None)
 
 
 def read_record(path: Path) -> tuple[int, Optional[int]]:
@@ -146,7 +147,7 @@ def classify(
       and ``LIVE`` keeps protection)
     * process present but unqueryable (access denied) -> UNKNOWN
     """
-    if pid <= 0:
+    if not 0 < pid <= 0xFFFFFFFF:
         return UNKNOWN
     now = (probe or creation_time)(pid)
     if now is None:
@@ -170,7 +171,7 @@ def _pid_absent(pid: int) -> bool:
             if handle:
                 kernel32.CloseHandle(handle)
                 return False  # exists (exited-but-held handles were already mapped to None above)
-            return ctypes.get_last_error() != _ERROR_ACCESS_DENIED
+            return ctypes.get_last_error() == _ERROR_INVALID_PARAMETER
         except Exception:
             return False
     return not Path(f"/proc/{int(pid)}").exists()
@@ -193,7 +194,7 @@ def terminate_if_same(
 
     Requires a recorded creation time: a legacy bare PID is never enough to kill anything.
     """
-    if pid <= 0 or created is None:
+    if not 0 < pid <= 0xFFFFFFFF or created is None:
         return False
     if wait_ms is not None and (kill is not None or not hasattr(ctypes, "windll")):
         return False

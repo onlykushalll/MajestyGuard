@@ -40,7 +40,7 @@ from PyQt6.QtWidgets import (
 from app import activity
 from app.aperture import Aperture
 from app.cc_theme import THEMES, reduced_motion, stylesheet
-from app.cc_widgets import Dot, EventMarker, MemoryTrace, NavButton, Surface, TabStrip, Toggle, TransportButton, WorkspaceBackground, make_tray_icon
+from app.cc_widgets import Dot, EventMarker, MemoryTrace, NavButton, RouteMark, Surface, TabStrip, Toggle, TransportButton, WorkspaceBackground, make_tray_icon
 from app.config import load_settings
 from app.diagnostics import ResourceSampler, TimingSnapshot, format_ms, read_timing_snapshot
 from app.motion_preview import MotionPreview
@@ -453,7 +453,8 @@ class ControlCenter(QMainWindow):
         body.setSpacing(4)
         body.addWidget(_label("This session", "journalTitle", journal))
         values = []
-        for caption, index in (("Idle check", 1), ("Camera", _ACTIVITY_PAGE), ("Last unlock", _ACTIVITY_PAGE)):
+        for caption, index, icon in (("Idle check", 1, "protection"), ("Camera", _ACTIVITY_PAGE, "camera"),
+                                     ("Last unlock", _ACTIVITY_PAGE, "activity")):
             button = QPushButton(journal)
             button.setObjectName("ledgerRow")
             button.setMinimumHeight(40)
@@ -463,6 +464,7 @@ class ControlCenter(QMainWindow):
             button.clicked.connect(lambda _, i=index: self.show_page(i))
             row = QHBoxLayout(button)
             row.setContentsMargins(5, 2, 5, 2)
+            row.addWidget(RouteMark(icon, button))
             row.addWidget(_label(caption, "detail", button), 1)
             value = _label("--", "ledgerValue", button)
             row.addWidget(value)

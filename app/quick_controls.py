@@ -5,7 +5,7 @@ from PyQt6.QtCore import QEasingCurve, QPoint, QPropertyAnimation, QRect, QSize,
 from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from app.aperture import Aperture
-from app.cc_widgets import TransportButton
+from app.cc_widgets import RouteMark, TransportButton
 from app.cc_theme import reduced_motion
 from ui.brand import BrandTrace
 
@@ -71,6 +71,7 @@ class QuickControls(QFrame):
             button.setObjectName("quickRoute")
             row = QHBoxLayout(button)
             row.setContentsMargins(10, 0, 10, 0)
+            row.addWidget(RouteMark(key, button))
             left = self._label(caption, "rowTitle")
             right = self._label("", "rowMeta")
             for label in (left, right):
@@ -80,7 +81,7 @@ class QuickControls(QFrame):
             arrow = self._label("\u203a", "quickArrow")
             arrow.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
             row.addWidget(arrow)
-            button.setMinimumHeight(34)
+            button.setMinimumHeight(38)
             button.setAccessibleName(caption)
             button.clicked.connect(lambda _, k=key: self.destinationRequested.emit(k))
             box.addWidget(button)

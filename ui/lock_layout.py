@@ -152,7 +152,8 @@ def message_for(state_name: str, detail: str = "", tab_armed: bool = False) -> t
         return "Security hold", "Face verification is paused. Use the Windows password"
     if state_name == "camera_fault":
         reason = detail.split(". ")[0].strip().rstrip(".")
-        return "Camera unavailable", (reason + "." if reason else "SPACE retries the camera")
+        explanation = reason + "." if reason and reason.casefold() != "camera unavailable" else "Reconnect the camera, then press SPACE"
+        return "Camera unavailable", explanation
     return "Locked", "Press SPACE to verify it's you"
 
 

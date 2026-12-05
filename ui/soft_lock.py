@@ -1549,10 +1549,16 @@ class SoftLockOverlay(QWidget):
                 painter.setBrush(self._ink(int(95 + 125 * wave)))
                 painter.drawRoundedRect(QRectF(x + i*5*s, rect.center().y()-h/2, 2.7*s, h), 1.35*s, 1.35*s)
         elif mode == "armed":
-            ring = 0.5 + 0.5 * math.sin(self._phase * math.tau * 3.0)
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.setPen(QPen(QColor(*_tok.AMBER, int(110 + 120 * ring)), 2.2))
-            painter.drawRoundedRect(rect.adjusted(-1.0, -1.0, 1.0, 1.0), radius + 1.0, radius + 1.0)
+            # The key's underline drains over the real confirmation window.
+            inset = 5.0 * s
+            left, right = cap.left() + inset, cap.right() - inset
+            y = cap.bottom() + 3.0 * s
+            pen = QPen(self._ink(48), 2.0 * s, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+            painter.setPen(pen)
+            painter.drawLine(QPointF(left, y), QPointF(right, y))
+            pen.setColor(self._ink(205))
+            painter.setPen(pen)
+            painter.drawLine(QPointF(left, y), QPointF(left + (right-left)*self._tab_gate.remaining_fraction, y))
 
     def _paint_corner_status(self, painter: QPainter) -> None:
         lay = self._layout()

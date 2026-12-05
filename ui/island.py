@@ -64,6 +64,16 @@ _PULSE_PERIOD_MS = 1800
 _FLASH_BLINKS = 4
 _FLASH_INTERVAL_MS = 110
 _FRAME_MS = 16
+
+
+def _settle_axis(position, velocity, target, dt, rate):
+    """Critical damping in frame units: same trajectory at any refresh cadence."""
+    offset = position - target
+    tangent = velocity + rate * offset
+    decay = math.exp(-rate * dt)
+    return target + (offset + tangent * dt) * decay, (velocity - rate * tangent * dt) * decay
+
+
 _SCAN_PERIOD_MS = 900
 _PAD = 8
 _VERIFY_REQUEST_STATES = {"locked_passive", "soft_locked", "social_lock", "camera_fault"}
@@ -580,7 +590,7 @@ class IslandWidget(QWidget):
         now = time.monotonic()
         if self._last_tick_ts > 0.0 and self._main_timer.isActive():
             elapsed_ms = (now - self._last_tick_ts) * 1000.0
-            dt_scale = min(1.8, max(0.6, elapsed_ms / _FRAME_MS))
+            dt_scale = min(6., max(.6, elapsed_ms / _FRAME_MS))
         else:
             dt_scale = 1.0
         self._last_tick_ts = now
@@ -658,16 +668,9 @@ class IslandWidget(QWidget):
             updated = True
 
         if self._anim_morph_active:
-            if getattr(self, "_anim_pill_fade_active", False):
-                stiffness = 0.28
-                damping = 0.82  # High damping for butter-smooth contraction frames
-            else:
-                stiffness = 0.22
-                damping = 0.66
-            self._vel_w = (self._vel_w + (self._target_w - self._anim_w) * stiffness) * damping
-            self._vel_h = (self._vel_h + (self._target_h - self._anim_h) * stiffness) * damping
-            self._anim_w += self._vel_w
-            self._anim_h += self._vel_h
+            rate = .73 if self._anim_pill_fade_active else .46
+            self._anim_w, self._vel_w = _settle_axis(self._anim_w, self._vel_w, self._target_w, dt_scale, rate)
+            self._anim_h, self._vel_h = _settle_axis(self._anim_h, self._vel_h, self._target_h, dt_scale, rate)
 
             settled = (
                 abs(self._target_w - self._anim_w) < 0.4

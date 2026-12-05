@@ -115,6 +115,7 @@ class CoverageRing(QWidget):
         self._target: Optional[str] = None
         self._dot_angle: Optional[float] = None
         self._dot_goal: Optional[float] = None
+        self._dot_layer: Optional[float] = None
         self._flash = 0.0
         self._pulse = 0.0
         self._last_tick = 0.0
@@ -141,6 +142,9 @@ class CoverageRing(QWidget):
         self._dot_goal = goal
         if goal is not None and self._dot_angle is None:
             self._dot_angle = goal
+            self._dot_layer = float(SECTOR_ANGLE[target][1])
+        elif goal is None:
+            self._dot_angle = self._dot_layer = None
         if fb.accepted and not reduced_motion():
             self._flash = 1.0
         self._sync_motion()
@@ -149,6 +153,8 @@ class CoverageRing(QWidget):
     def _sync_motion(self) -> None:
         if reduced_motion() or self._state != "collecting":
             self._dot_angle = self._dot_goal
+            if self._dot_goal is not None:
+                self._dot_layer = float(SECTOR_ANGLE[self._target][1])
             self._flash = 0.0
             self._timer.stop()
         elif self.isVisible() and not self._timer.isActive():
@@ -173,7 +179,10 @@ class CoverageRing(QWidget):
         self._flash = max(0.0, self._flash - 3.6 * dt)
         if self._dot_goal is not None and self._dot_angle is not None:
             delta = (self._dot_goal - self._dot_angle + 180.0) % 360.0 - 180.0
-            self._dot_angle += delta * -math.expm1(-9.4 * dt)
+            blend = -math.expm1(-9.4 * dt)
+            self._dot_angle += delta * blend
+            layer = SECTOR_ANGLE[self._target][1]
+            self._dot_layer += (layer - self._dot_layer) * blend
         self.update()
 
     # ---- paint ----------------------------------------------------------------
@@ -222,8 +231,8 @@ class CoverageRing(QWidget):
             p.setPen(QPen(glow, 6.0))
             p.drawEllipse(QPointF(cx, cy), cam_r + 10, cam_r + 10)
 
-    def _arc_radius(self, r: float, layer: int) -> float:
-        return r * (0.80 if layer == 0 else 0.90)
+    def _arc_radius(self, r: float, layer: float) -> float:
+        return r * (0.80 + 0.10 * layer)
 
     def _paint_arcs(self, p: QPainter, cx: float, cy: float, r: float) -> None:
         if not SECTOR_ANGLE:
@@ -266,8 +275,7 @@ class CoverageRing(QWidget):
     def _paint_dot(self, p: QPainter, cx: float, cy: float, r: float) -> None:
         if self._state != "collecting" or self._dot_angle is None or self._dot_goal is None:
             return
-        layer = SECTOR_ANGLE.get(self._target, (0.0, 1))[1]
-        rad = self._arc_radius(r, layer)
+        rad = self._arc_radius(r, self._dot_layer)
         a = math.radians(self._dot_angle)
         x, y = cx + rad * math.cos(a), cy - rad * math.sin(a)
         halo = QColor(255, 255, 255, int(46 + 30 * (0.5 + 0.5 * math.sin(self._pulse))))

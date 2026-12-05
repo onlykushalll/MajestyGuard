@@ -41,6 +41,16 @@ def test_get_state_drops_non_finite_metrics_instead_of_clamping_to_one():
     assert state.face_position is None
 
 
+def test_island_morph_follows_same_path_at_different_refresh_rates():
+    fast = slow = (92., 0.)
+    for _ in range(12):
+        fast = island._settle_axis(*fast, 220., .5, .46)
+    for _ in range(3):
+        slow = island._settle_axis(*slow, 220., 2., .46)
+    assert fast == pytest.approx(slow)
+    assert 92 < fast[0] < 220
+
+
 @pytest.mark.parametrize("lock_name", ["hostile_lock", "camera_fault", "verify_failed"])
 def test_stranger_shake_defers_extended_lock_states(qapp, lock_name):
     w = island.IslandWidget()

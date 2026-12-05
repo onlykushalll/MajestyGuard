@@ -125,15 +125,16 @@ class GestureGuard:
         self._path = Path(restore_path) if restore_path is not None else default_restore_path()
         self._notify = notify
         self._saved: Optional[Dict[str, Optional[int]]] = None
+        self._applied = False
 
     @property
     def engaged(self) -> bool:
-        return self._saved is not None
+        return self._applied
 
     # ------------------------------------------------------------------ engage
     def engage(self) -> bool:
         """Disable gestures. Idempotent: a repeat call never overwrites the saved originals."""
-        if self._saved is not None:
+        if self._applied:
             return True
         try:
             leftover = self._read_restore_file()
@@ -146,6 +147,7 @@ class GestureGuard:
             self._saved = saved
             for name in NAMES:
                 self._reg.set(name, _NOTHING)
+            self._applied = True
             self._notify_settings_changed()
             return True
         except Exception:
@@ -157,6 +159,7 @@ class GestureGuard:
     def restore(self) -> bool:
         if self._saved is None:
             return False
+        self._applied = False
         ok = self._apply(self._saved)
         self._notify_settings_changed()
         if ok:

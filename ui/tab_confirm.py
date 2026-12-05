@@ -29,6 +29,10 @@ class TabConfirmGate:
     def armed(self) -> bool:
         return self._clock() < self._armed_until
 
+    @property
+    def remaining_fraction(self) -> float:
+        return min(1., max(0., (self._armed_until - self._clock()) / self._window_s))
+
     def press(self, confirmation_required: bool) -> str:
         """Return ACTION_LOCK to hand over to Windows, ACTION_PROMPT to ask again."""
         if not confirmation_required:

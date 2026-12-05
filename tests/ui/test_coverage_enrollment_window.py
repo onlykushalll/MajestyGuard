@@ -113,6 +113,22 @@ def test_calibration_copy_and_no_percent(win):
     assert "Hold still" in win.hint.text()
 
 
+def test_guide_glides_between_pose_rings_and_resets_at_center(win, monkeypatch):
+    import coverage_enrollment_window as cew
+    monkeypatch.setattr(cew, "reduced_motion", lambda: False)
+    ring = win.ring
+    ring.set_feedback(fb(target="left_mild"))
+    ring.set_feedback(fb(target="left_wide"))
+    assert ring._dot_layer == 0.
+    ring._last_tick = cew.time.monotonic() - .03
+    ring._tick()
+    assert 0 < ring._dot_layer < 1
+    ring.set_feedback(fb(target="center"))
+    assert ring._dot_layer is None
+    ring.set_feedback(fb(target="left_wide"))
+    assert ring._dot_layer == 1
+
+
 def test_escape_button_and_close_request_cancel(qapp):
     from PyQt6.QtCore import Qt
     from PyQt6.QtGui import QKeyEvent

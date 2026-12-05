@@ -83,6 +83,19 @@ def test_nothing_to_recover_is_a_no_op(tmp_path):
     assert GestureGuard(FakeReg(USER), tmp_path / "none.json").recover_after_crash() is False
 
 
+def test_new_lock_after_partial_restore_reapplies_without_losing_originals(tmp_path):
+    reg = FakeReg(USER)
+    guard = GestureGuard(reg, tmp_path / "restore.json")
+    assert guard.engage()
+    reg.fail_on_set = "ThreeFingerUp"
+    assert not guard.restore()
+    reg.fail_on_set = None
+    assert guard.engage()
+    assert all(reg.values.get(name) == 0 for name in NAMES)
+    assert guard.restore()
+    assert reg.values == USER
+
+
 def test_failed_rollback_keeps_originals_for_recovery(tmp_path):
     reg = FakeReg(USER)
     path = tmp_path / "restore.json"

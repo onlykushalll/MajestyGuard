@@ -61,3 +61,15 @@ def test_reset_disarms():
     gate.reset()
 
     assert gate.armed is False
+
+
+def test_countdown_tracks_real_confirmation_window():
+    clock = Clock()
+    gate = tab_confirm.TabConfirmGate(window_s=6, clock=clock)
+    assert gate.remaining_fraction == 0
+    gate.press(True)
+    assert gate.remaining_fraction == 1
+    clock.now += 3
+    assert gate.remaining_fraction == .5
+    clock.now += 4
+    assert gate.remaining_fraction == 0 and not gate.armed

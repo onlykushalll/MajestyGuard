@@ -304,6 +304,27 @@ def test_face_engine_shutdown_and_process_frame_zero_buffers_on_obstruction_and_
     assert engine._enrolled_embeddings == []
 
 
+@pytest.mark.parametrize("gap", ["no_face", "retry", "exception", "obstructed"])
+def test_recognition_consensus_requires_unbroken_evidence(gap):
+    engine = FaceEngine.__new__(FaceEngine)
+    engine._consecutive_matches = engine._consecutive_liveness = 1
+    engine._last_recognition_score = .9
+    engine._is_virtual_camera = lambda: False
+    engine._enhance_frame = lambda f: f
+    if gap == "retry":
+        engine._liveness = SimpleNamespace(reset_temporal_buffers=lambda: None)
+        engine.reset_liveness()
+    elif gap == "exception":
+        engine._app = SimpleNamespace(get=lambda _: (_ for _ in ()).throw(RuntimeError("offline")))
+        with pytest.raises(RuntimeError, match="offline"):
+            engine.process_frame(np.full((32, 32, 3), 120, np.uint8))
+    else:
+        engine._app = SimpleNamespace(get=lambda _: [])
+        engine.process_frame(np.full((32, 32, 3), 0 if gap == "obstructed" else 120, np.uint8))
+    assert (engine._consecutive_matches, engine._consecutive_liveness) == (0, 0)
+    assert engine._last_recognition_score == 0
+
+
 def test_face_engine_single_face_quality_and_embedding_caching():
     from types import SimpleNamespace
     engine = FaceEngine.__new__(FaceEngine)

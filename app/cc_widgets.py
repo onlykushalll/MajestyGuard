@@ -310,6 +310,25 @@ def draw_icon(painter: QPainter, kind: str, rect: QRectF, colour: QColor) -> Non
     painter.restore()
 
 
+class RouteMark(QWidget):
+    """One vector vocabulary for the session ledger and its compact tray menu."""
+
+    def __init__(self, kind, parent):
+        super().__init__(parent)
+        self._kind = kind
+        self.setFixedSize(28, 28)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        theme = theme_for(self)
+        p.setBrush(QColor(theme.raised))
+        p.setPen(QPen(QColor(theme.line), 1))
+        p.drawRoundedRect(QRectF(.5, .5, 27, 27), 7, 7)
+        draw_icon(p, self._kind, QRectF(6, 6, 16, 16), QColor(theme.accent))
+
+
 class TransportButton(QPushButton):
     """Use two quadrilaterals for both shapes: a play triangle unfolds into pause bars."""
 
@@ -442,7 +461,7 @@ class NavButton(QAbstractButton):
         selected = self.isChecked()
         hover = self.underMouse() and self.isEnabled()
         palette = theme_for(self)
-        painter.setBrush(QColor(palette.raised) if hover else Qt.BrushStyle.NoBrush)
+        painter.setBrush(QColor(palette.selected if selected else palette.raised) if selected or hover else Qt.BrushStyle.NoBrush)
         painter.setPen(QPen(QColor(palette.accent), 1) if self.hasFocus() else Qt.PenStyle.NoPen)
         painter.drawRoundedRect(rect, 6, 6)
         colour = QColor(palette.accent if selected else palette.muted)

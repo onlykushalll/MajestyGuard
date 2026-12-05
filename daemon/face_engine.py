@@ -912,7 +912,7 @@ class FaceEngine:
         # ── Virtual camera detection ──────────────────────────────────
         if self._is_virtual_camera():
             self._reset_adaptive_streak()
-            self._reset_recognition_smoother()
+            self._break_match_streak()
             return FrameResult(
                 face_count=0, primary_user_present=False,
                 recognition_score=0.0, liveness_score=0.0,
@@ -929,7 +929,7 @@ class FaceEngine:
             self._reset_adaptive_streak()
             if frame is not None:
                 self._zero_frame(frame)
-            self._reset_recognition_smoother()
+            self._break_match_streak()
             return FrameResult(
                 face_count=0, primary_user_present=False,
                 recognition_score=0.0, liveness_score=0.0,
@@ -959,7 +959,7 @@ class FaceEngine:
             raw_face_count = len(faces)
 
             if raw_face_count == 0:
-                self._reset_recognition_smoother()
+                self._break_match_streak()
                 return FrameResult(
                     face_count=0, primary_user_present=False,
                     recognition_score=0.0, liveness_score=0.0,
@@ -972,7 +972,7 @@ class FaceEngine:
             # Select one processing candidate, then run liveness only on that face.
             primary_face, selection_meta = self._select_processing_face(frame, faces)
             if primary_face is None:
-                self._reset_recognition_smoother()
+                self._break_match_streak()
                 return FrameResult(
                     face_count=0,
                     primary_user_present=False,
@@ -1001,7 +1001,7 @@ class FaceEngine:
             face_height_frac, face_center_offset = self._face_geometry(frame, primary_face)
             selected_face_score = self._primary_face_candidate_score(frame, primary_face)
             if quality_score < self._min_frame_quality:
-                self._reset_recognition_smoother()
+                self._break_match_streak()
                 logger.debug(
                     "Frame quality too low (%.2f < %.2f, face_h=%.2f, center=%.2f) - skipping",
                     quality_score, self._min_frame_quality, face_height_frac, face_center_offset,
@@ -1190,6 +1190,9 @@ class FaceEngine:
                 presence_confidence=presence_confidence,
                 replay_suspected=self._replay_suspected(),
             )
+        except Exception:
+            self._break_match_streak()
+            raise
         finally:
             if not offered_adaptive_sample:
                 self._reset_adaptive_streak()
@@ -1559,6 +1562,11 @@ class FaceEngine:
         if score < self.recognition_threshold:
             confidence = min(confidence, max(0.0, self.recognition_threshold - 1e-3))
         return float(np.clip(confidence, 0.0, 1.0))
+
+    def _break_match_streak(self) -> None:
+        self._consecutive_matches = self._consecutive_liveness = 0
+        self._last_recognition_score = 0.0
+        self._reset_recognition_smoother()
 
     def _reset_recognition_smoother(self) -> None:
         self._recognition_ewma = 0.0
@@ -1948,6 +1956,7 @@ class FaceEngine:
         reset_session(): see LivenessDetector.reset_temporal_buffers()
         for why that distinction matters for this specific caller."""
         self._reset_adaptive_streak()
+        self._break_match_streak()
         self._liveness.reset_temporal_buffers()
     def read_frame(self) -> Optional[np.ndarray]:
         return self._read_frame()

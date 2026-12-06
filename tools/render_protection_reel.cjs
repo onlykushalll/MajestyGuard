@@ -37,6 +37,8 @@ async function main() {
   adapt("0.0, u, 0.46", "0.0, 0.5 - 0.5 * Math.cos(u * Math.PI * 2), 0.54");
   adapt("breath > 0.92 ? (breath - 0.92) * 45 : 0", "0");
   adapt("(u * 1.4) % 1.2", "(u * 1.2)");
+  adapt("Math.cos(u * Math.PI * 2) * 0.12 - state.pointer.sy * 0.25", "Math.cos(u * Math.PI * 2) * 0.05");
+  adapt("Math.sin(u * Math.PI * 2) * 0.26 + state.pointer.sx * 0.34", "Math.sin(u * Math.PI * 2) * 0.11");
   adapt("drawDynamicIslandAndRuler(theme, cx, cy + 124 * baseScale, 1, u, BOOT_STEPS[stepIdx], 1);", "");
   html = html.slice(0, start) + reel + html.slice(end);
   function replaceOnce(from, to) {
@@ -55,7 +57,10 @@ async function main() {
     replaceOnce("cx + lerp(-90, 40, prog(t, 0, 1))", "cx");
     replaceOnce("cx + lerp(90, -40, prog(t, 0, 1))", "cx");
     replaceOnce("const heroCy = cy - pDolly * minDim * 0.095;", "const heroCy = cy - pDolly * minDim * 0.062;");
+    replaceOnce("cy - pDolly * minDim * 0.09, minDim * 0.29", "cy - pDolly * minDim * 0.062, minDim * 0.29");
     replaceOnce("const wordY = heroCy + 106 * heroScale;", "const wordY = cy + minDim * 0.27;");
+    replaceOnce("const rgbShift = t < 2.65 ? (1 - prog(t, 2.22, 2.65)) * 12 : (t >= 3.25 && t < 3.45 ? (1 - prog(t, 3.25, 3.45)) * 5 : 0);", "const rgbShift = 0;");
+    replaceOnce("lerp(-0.76, 0, springDamped(pSwing, 2.5, 4.2))", "lerp(-0.46, 0, easeOutExpo(pSwing))");
     replaceOnce("theme.dark ? \"#050709\" : \"#101218\"", '"#182026"');
     html = html.replaceAll("color: theme.flashInk,", "color: theme.accent,");
     replaceOnce("              BOOT_STEPS[stepIdx],", '              "",');
@@ -67,10 +72,10 @@ async function main() {
         resize();
         ${intro ? `
         const theme = THEMES.obsidian;
-        if (time >= .82) renderIntroReel(theme, time);
+        if (time >= .92) renderIntroReel(theme, time);
         if (time < .96) {
           const lockup = easeInOutCubic(prog(time, 0, .62));
-          const release = 1 - easeInOutCubic(prog(time, .66, .96));
+          const release = 1 - easeInOutCubic(prog(time, .82, .96));
           const center = 210;
           const radius = 140 + 18 * lockup;
           ctx.save();

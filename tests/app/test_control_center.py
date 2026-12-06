@@ -1223,7 +1223,7 @@ def test_overview_plays_supplied_reel_only_while_visible_and_active(qapp, tmp_pa
             before = art._movie.currentFrameNumber() if art._movie else None
             sup._status = status
             view.refresh()
-            assert art._movie.isValid() and 200 <= art._movie.frameCount() <= 204
+            assert art._movie.isValid() and 180 <= art._movie.frameCount() <= 204
             assert art._movie.state() == QMovie.MovieState.Running
             assert art._movie.speed() == 100
             assert view._camera_caption.text() == "Not reported"

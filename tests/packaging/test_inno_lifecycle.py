@@ -1,5 +1,6 @@
 """Exercise the real Inno recipe on a disposable hosted Windows runner only."""
 import ctypes
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -21,12 +22,19 @@ ROOT = Path(__file__).resolve().parents[2]
 RECIPE = ROOT / "packaging" / "MajestyGuard.iss"
 
 
-def build_fixture(compiler, tmp_path, label, *, old=False):
+def build_fixture(compiler, tmp_path, label, *, old=False, patch_args=()):
     bundle = tmp_path / label / "bundle" / "MajestyGuard"
     bundle.mkdir(parents=True)
     # Not executable: the installer can copy it and point a shortcut at it,
     # but nothing biometric or privileged can run in this test.
     (bundle / "MajestyGuard.exe").write_text(label, encoding="ascii")
+    if not patch_args:
+        for worker in ("MajestyGuardDaemon", "MajestyGuardUI"):
+            folder = bundle.parent / worker
+            folder.mkdir()
+            (folder / f"{worker}.exe").write_text(worker, encoding="ascii")
+    else:
+        (bundle / "patch-added.txt").write_text("new file", encoding="ascii")
     recipe = RECIPE
     if old:
         recipe = tmp_path / "previous.iss"
@@ -34,7 +42,7 @@ def build_fixture(compiler, tmp_path, label, *, old=False):
         assert count == 1
         recipe.write_text(source, encoding="utf-8")
     subprocess.run(
-        [str(compiler), f"/DBundleRoot={bundle.parent}", f"/O{tmp_path}", f"/F{label}", str(recipe)],
+        [str(compiler), f"/DBundleRoot={bundle.parent}", f"/O{tmp_path}", f"/F{label}", *patch_args, str(recipe)],
         check=True,
         timeout=60,
     )
@@ -64,11 +72,17 @@ def test_per_user_install_upgrade_uninstall_and_reinstall(tmp_path):
 
     previous = build_fixture(compiler, tmp_path, "previous", old=True)
     current = build_fixture(compiler, tmp_path, "current")
+    def digest(s):
+        return hashlib.sha256(s.encode("ascii")).hexdigest()
+    upgrade = build_fixture(compiler, tmp_path, "upgrade", patch_args=(
+        "/DPatchFromVersion=0.0.0", f"/DPatchCenterSHA256={digest('previous')}",
+        f"/DPatchDaemonSHA256={digest('MajestyGuardDaemon')}", f"/DPatchUI_SHA256={digest('MajestyGuardUI')}",
+    ))
     silent = ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]
     installed_exe = installed / "MajestyGuard" / "MajestyGuard.exe"
 
-    def install(setup, label, *, startup_task=None):
-        tasks = [] if startup_task is None else [f"/MERGETASKS={'startup' if startup_task else '!startup'}"]
+    def install(setup, label, *, startup_task=None, keep_startup=False):
+        tasks = [] if keep_startup or startup_task is None else [f"/MERGETASKS={'startup' if startup_task else '!startup'}"]
         subprocess.run([str(setup), "/SP-", *silent, *tasks], check=True, timeout=60)
         assert installed_exe.read_text(encoding="ascii") == label
         assert shortcut.is_file() and startup.exists() == bool(startup_task)
@@ -76,6 +90,8 @@ def test_per_user_install_upgrade_uninstall_and_reinstall(tmp_path):
             version = winreg.QueryValueEx(entry, "DisplayVersion")[0]
         assert version == ("0.0.0" if label == "previous" else current_version)
 
+    assert subprocess.run([str(upgrade), "/SP-", *silent], timeout=60).returncode != 0
+    assert not installed_exe.exists()
     install(previous, "previous")
     install(previous, "previous", startup_task=True)
     assert not data.exists()
@@ -98,12 +114,22 @@ def test_per_user_install_upgrade_uninstall_and_reinstall(tmp_path):
     finally:
         kernel.CloseHandle(mutex)
 
+    installed_exe.write_text("unexpected", encoding="ascii")
+    assert subprocess.run([str(upgrade), "/SP-", *silent], timeout=60).returncode != 0
+    assert installed_exe.read_text(encoding="ascii") == "unexpected"
+    installed_exe.write_text("previous", encoding="ascii")
+    install(upgrade, "upgrade", startup_task=True, keep_startup=True)
+    added = installed_exe.with_name("patch-added.txt")
+    assert added.read_text(encoding="ascii") == "new file"
+    assert all((data / name).read_bytes() == content for name, content in sample.items())
+    assert subprocess.run([str(upgrade), "/SP-", *silent], timeout=60).returncode != 0
     install(current, "current", startup_task=False)
     assert all((data / name).read_bytes() == content for name, content in sample.items())
     uninstaller, = installed.glob("unins*.exe")
     subprocess.run([str(uninstaller), *silent], check=True, timeout=60)
     assert not shortcut.exists() and not startup.exists()
     assert not installed_exe.exists()
+    assert not added.exists()
     with pytest.raises(FileNotFoundError), winreg.OpenKey(winreg.HKEY_CURRENT_USER, key):
         pass
     assert all((data / name).read_bytes() == content for name, content in sample.items())

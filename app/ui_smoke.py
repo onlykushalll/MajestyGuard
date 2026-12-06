@@ -40,7 +40,7 @@ def run() -> int:
             return 5
         intro = QMovie(str(_INTRO_PATH))
         # WebP can merge identical adjacent frames while retaining their duration.
-        if not intro.isValid() or not 200 <= intro.frameCount() <= 204:
+        if not intro.isValid() or not 180 <= intro.frameCount() <= 204:
             return 9
         panel.finish()
         if panel.isVisible():
@@ -99,6 +99,15 @@ def run() -> int:
                 or not _has_content(dialog)):
             return 7
         dialog.accept()
+        # Exercise the packaged Windows credential store against this temp profile only.
+        if not center._pin.set_pin("749260"):
+            return 13
+        center._app_lock_enabled = True
+        center._relock_control_center()
+        center._pin_field.setText("749260")
+        center._unlock_access.click()
+        if center._app_gate_locked() or center._pin_field.text():
+            return 14
         center.hide()
         return 0
 

@@ -1,11 +1,14 @@
 #ifndef BundleRoot
   #define BundleRoot "..\dist\MajestyGuard"
 #endif
+#ifndef BundleCompression
+  #define BundleCompression "lzma2"
+#endif
 
 [Setup]
 AppId={{4F4B2A97-2C2B-4F4A-930E-D1CDE2DC90D3}
 AppName=MajestyGuard
-AppVersion=0.1.6
+AppVersion=0.1.7
 AppPublisher=MajestyGuard
 DefaultDirName={localappdata}\Programs\MajestyGuard
 DefaultGroupName=MajestyGuard
@@ -18,7 +21,10 @@ CloseApplications=no
 RestartApplications=no
 OutputDir=..\dist\installer
 OutputBaseFilename=MajestyGuard-Setup
-Compression=lzma2
+#ifdef PatchFromVersion
+DisableDirPage=yes
+#endif
+Compression={#BundleCompression}
 SolidCompression=yes
 WizardStyle=modern
 #ifdef BrandIcon
@@ -29,6 +35,7 @@ UninstallDisplayIcon={app}\MajestyGuard\MajestyGuard.exe
 [Files]
 Source: "{#BundleRoot}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
+#ifndef PatchFromVersion
 [Tasks]
 Name: "startup"; Description: "Start MajestyGuard when I sign in"; Flags: unchecked
 
@@ -38,8 +45,43 @@ Name: "{userstartup}\MajestyGuard"; Filename: "{app}\MajestyGuard\MajestyGuard.e
 
 [InstallDelete]
 Type: files; Name: "{userstartup}\MajestyGuard.lnk"; Tasks: not startup
+#endif
 
 [Code]
+#ifdef PatchFromVersion
+function MatchesHash(Path, Expected: String): Boolean;
+begin
+  Result := False;
+  if FileExists(Path) then
+    Result := CompareText(GetSHA256OfFile(Path), Expected) = 0;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Key, PreviousDir, Version, Target: String;
+begin
+  Result := 'This small update requires the matching MajestyGuard {#PatchFromVersion} installation. Use the full setup instead.';
+  Key := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{4F4B2A97-2C2B-4F4A-930E-D1CDE2DC90D3}_is1';
+  if not RegQueryStringValue(HKCU, Key, 'DisplayVersion', Version) then
+    Exit;
+  if Version <> '{#PatchFromVersion}' then
+    Exit;
+  if not RegQueryStringValue(HKCU, Key, 'InstallLocation', PreviousDir) then
+    Exit;
+  Target := AddBackslash(ExpandConstant('{app}'));
+  if (PreviousDir = '') or (CompareText(AddBackslash(PreviousDir), Target) <> 0) then
+    Exit;
+  try
+    if MatchesHash(Target + 'MajestyGuard\MajestyGuard.exe', '{#PatchCenterSHA256}') and
+       MatchesHash(Target + 'MajestyGuardDaemon\MajestyGuardDaemon.exe', '{#PatchDaemonSHA256}') and
+       MatchesHash(Target + 'MajestyGuardUI\MajestyGuardUI.exe', '{#PatchUI_SHA256}') then
+      Result := '';
+  except
+    Log('Could not verify the previous release files.');
+  end;
+end;
+#endif
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   RemoveData: Integer;

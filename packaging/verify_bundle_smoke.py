@@ -17,7 +17,7 @@ def smoke_env(state, parent=None):
            if key.upper() not in {"PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV"}
            and not key.upper().startswith(("_MEIPASS", "_PYI_", "MG_"))}
     env.update(LOCALAPPDATA=str(state), MPLCONFIGDIR=str(state / "matplotlib"),
-               MG_ENABLE_LOCK="0", MG_ENABLE_WHCDF_IPC="0", MG_ENABLE_SERVICE_IPC="0",
+               MG_ENABLE_LOCK="0", MG_SIGNIN_ON_OVERLAY="0", MG_ENABLE_WHCDF_IPC="0", MG_ENABLE_SERVICE_IPC="0",
                MG_AUDIT_LOG="0", PYINSTALLER_RESET_ENVIRONMENT="1",
                OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1")
     return env

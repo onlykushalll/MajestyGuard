@@ -19,6 +19,7 @@ class RuntimeSettings:
     paused: bool = False
     enable_windows_lock: bool = False
     background_activity: str = "keep_running"
+    windows_signin_on_overlay: bool = False
 
 
 def _validated_settings(data: object) -> RuntimeSettings:
@@ -49,6 +50,7 @@ def _validated_settings(data: object) -> RuntimeSettings:
         paused=paused,
         enable_windows_lock=enable_windows_lock,
         background_activity=activity,
+        windows_signin_on_overlay=data.get("windows_signin_on_overlay") is True,
     )
 
 

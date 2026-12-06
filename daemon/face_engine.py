@@ -1232,6 +1232,7 @@ class FaceEngine:
         try:
             proc = subprocess.run(
                 [system_tool("wmic"), "path", "Win32_PnPEntity", "where", "PNPClass='Camera'", "get", "Name,DeviceID"],
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 capture_output=True,
                 text=True,
                 timeout=5,
@@ -1243,9 +1244,11 @@ class FaceEngine:
                     [
                         system_tool("powershell"),
                         "-NoProfile",
+                        "-NonInteractive",
                         "-Command",
                         "Get-CimInstance -ClassName Win32_PnPEntity -Filter 'PNPClass=''Camera''' | ForEach-Object { $_.Name + ' ' + $_.DeviceID }",
                     ],
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                     capture_output=True,
                     text=True,
                     timeout=5,

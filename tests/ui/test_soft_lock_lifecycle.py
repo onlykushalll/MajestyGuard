@@ -82,6 +82,23 @@ def test_windows_request_keeps_screen_guarded_until_observed(monkeypatch, qapp, 
     assert releases == (["dissolve"] if accepted else ["recover", "dissolve"])
 
 
+@pytest.mark.parametrize("strict", [False, True])
+def test_lock_destination_only_requests_on_entry(monkeypatch, qapp, strict):
+    requests = []
+    monkeypatch.setattr(soft_lock, "_install_hooks", lambda *_: None)
+    monkeypatch.setattr(soft_lock, "_set_taskbar_visible", lambda *_: None)
+    monkeypatch.setattr(soft_lock, "_apply_background_activity", lambda: None)
+    overlay = soft_lock.SoftLockOverlay(signin_on_overlay=strict)
+    monkeypatch.setattr(overlay, "_use_windows_lock", lambda: requests.append(1))
+    monkeypatch.setattr(overlay, "_capture_background", lambda: None)
+    try:
+        overlay.apply_state(get_state("soft_locked"))
+        overlay.apply_state(get_state("soft_locked"))
+        assert requests == ([1] if strict else [])
+    finally:
+        overlay.hide()
+
+
 def test_lock_entry_respects_media_choice_and_never_repeats_the_command(tmp_path, monkeypatch, qapp):
     from app.config import RuntimeSettings, save_settings
 

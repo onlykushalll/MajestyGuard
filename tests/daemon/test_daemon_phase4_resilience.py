@@ -248,6 +248,18 @@ def test_launch_ui_prefers_explicit_packaged_ui_executable(monkeypatch, tmp_path
     assert started["command"] == [str(packaged_ui)]
 
 
+def test_missing_packaged_overlay_never_relaunches_daemon_as_python(monkeypatch, tmp_path):
+    daemon = _bare_daemon()
+    daemon._overlay_proc = None
+    monkeypatch.setattr(daemon_main.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(daemon_main.sys, "executable", str(tmp_path / "worker" / "MajestyGuardDaemon.exe"))
+    monkeypatch.setattr(daemon_main, "_MG_STATE_DIR", tmp_path)
+    monkeypatch.delenv("MG_UI_EXECUTABLE", raising=False)
+    monkeypatch.setattr(daemon_main.subprocess, "Popen", lambda *a, **k: pytest.fail("spawned a duplicate"))
+    with pytest.raises(FileNotFoundError, match="Privacy overlay"):
+        daemon._launch_ui()
+
+
 def test_watchdog_and_foreground_share_one_overlay_process(monkeypatch, tmp_path):
     import threading
     from types import SimpleNamespace

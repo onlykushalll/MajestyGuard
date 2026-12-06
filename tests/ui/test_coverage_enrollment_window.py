@@ -113,6 +113,21 @@ def test_calibration_copy_and_no_percent(win):
     assert "Hold still" in win.hint.text()
 
 
+def test_save_is_explicit_and_cannot_race_a_second_click_or_escape(win):
+    saved, cancelled = [], []
+    win.save_requested.connect(lambda: saved.append(1))
+    win.cancel_requested.connect(lambda: cancelled.append(1))
+    win._show_check("Checking")
+    assert win.save_button.isHidden()
+    win._show_review("Five fresh views")
+    win.save_button.click()
+    win.save_button.click()
+    win._on_cancel()
+    assert saved == [1] and cancelled == [] and win._saving
+    win.show_result(True, "Saved")
+    assert not win._saving
+
+
 def test_guide_glides_between_pose_rings_and_resets_at_center(win, monkeypatch):
     import coverage_enrollment_window as cew
     monkeypatch.setattr(cew, "reduced_motion", lambda: False)

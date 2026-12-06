@@ -586,6 +586,19 @@ class ControlCenter(QMainWindow):
         idle_box.addWidget(self._timeout_note)
         box.addWidget(idle)
 
+        boundary, boundary_box = _card(page)
+        boundary_box.addWidget(_label("When protection locks", "cardTitle", boundary))
+        self._lock_destination = QComboBox(boundary)
+        self._lock_destination.setAccessibleName("Lock destination")
+        self._lock_destination.addItems(["Privacy overlay with face unlock", "Windows sign-in"])
+        self._lock_destination.setCurrentIndex(int(load_settings(self._settings_path).windows_signin_on_overlay))
+        boundary_box.addWidget(self._lock_destination)
+        self._destination_note = _label("Choose Windows sign-in to protect against Task View and touchpad gestures. "
+                                        "Applies the next time protection starts.", "detail", boundary, True)
+        boundary_box.addWidget(self._destination_note)
+        self._lock_destination.activated.connect(self._save_destination)
+        box.addWidget(boundary)
+
         media, media_box = _card(page)
         media_row = QHBoxLayout()
         media_copy = QVBoxLayout()
@@ -1346,7 +1359,7 @@ class ControlCenter(QMainWindow):
         for widget in (self._reenroll_btn, self._startover_btn, self._timeout_input,
                        self._save_timeout_button, self._info_button, self._background_activity, self._app_lock_switch,
                        self._history_visibility, self._practice_button, self._display_choice,
-                       self._release_alert, *self._preset_buttons):
+                       self._release_alert, self._lock_destination, *self._preset_buttons):
             widget.setEnabled(not locked)
         if locked:
             if self._app_access_granted:
@@ -1821,6 +1834,16 @@ class ControlCenter(QMainWindow):
                 choice.blockSignals(previous)
             self._media_note.setText("The playback preference could not be changed.")
         self._media_note.show()
+
+    def _save_destination(self, index):
+        save = getattr(self._supervisor, "set_signin_on_overlay", None)
+        if self._refuse_while_locked() or not callable(save) or not save(index == 1):
+            self._lock_destination.setCurrentIndex(int(load_settings(self._settings_path).windows_signin_on_overlay))
+            self._destination_note.setText("Lock destination was not changed.")
+        else:
+            self._destination_note.setText("Saved for the next protection start. Windows sign-in uses your normal "
+                                           "Windows credentials, not the MajestyGuard face check." if index else
+                                           "Saved for the next protection start. Touchpad gestures may expose apps over the overlay.")
 
     def start_reenrollment(self) -> None:
         if self._refuse_while_locked():

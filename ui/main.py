@@ -660,7 +660,8 @@ def main() -> None:
 
     shield = None if disable_soft_lock_overlay else SoftLockOverlay(
         on_verify_requested=_request_verification,
-        on_windows_lock_used=command_writer.windows_lock_used
+        on_windows_lock_used=command_writer.windows_lock_used,
+        signin_on_overlay=(os.environ.get("MG_SIGNIN_ON_OVERLAY") == "1" and app.platformName() == "windows"),
     )
     prefs_dir = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
     prefs = QSettings(str(prefs_dir / "MajestyGuard" / "appearance.ini"), QSettings.Format.IniFormat)

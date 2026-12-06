@@ -753,7 +753,7 @@ class SoftLockOverlay(QWidget):
     hook_space_pressed = pyqtSignal()
     hook_tab_pressed = pyqtSignal()
 
-    def __init__(self, on_verify_requested=None, on_windows_lock_used=None):
+    def __init__(self, on_verify_requested=None, on_windows_lock_used=None, *, signin_on_overlay=False):
         super().__init__()
         self.background_ready.connect(self._on_background_ready)
         self.lens_source_ready.connect(self._on_lens_source_ready)
@@ -768,6 +768,7 @@ class SoftLockOverlay(QWidget):
         self._state: IslandState = get_state("idle")
         self._on_verify_requested = on_verify_requested
         self._on_windows_lock_used = on_windows_lock_used
+        self._signin_on_overlay = signin_on_overlay
         self._background = QPixmap()
         self._noise_image = self._build_noise_texture()
         self._noise = QPixmap.fromImage(self._noise_image)
@@ -990,6 +991,8 @@ class SoftLockOverlay(QWidget):
 
                 self._lock_shown_at = time.monotonic()
                 self._state_changed_at = self._lock_shown_at
+                if self._signin_on_overlay:
+                    self._use_windows_lock()
             else:
                 self._set_capture_protection(True)
                 self._force_topmost()

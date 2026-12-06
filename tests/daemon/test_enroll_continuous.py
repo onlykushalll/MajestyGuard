@@ -181,6 +181,34 @@ class Clock:
         self.t += max(s, 0.1)      # one camera frame ~ 100 ms of simulated time
 
 
+@pytest.mark.parametrize("frozen", [True, False])
+def test_check_compares_the_same_fresh_views_and_never_trains(frozen):
+    collector = ec.CoverageCollector()
+    clock = Clock()
+    stop = SimpleNamespace(is_set=lambda: False, wait=clock.sleep)
+    cap = FakeCap()
+    def read():
+        ok, raw = cap.read()
+        raw[0, 0, 0] = 0 if frozen else cap.reads
+        return ok, raw
+    analyzer = ScriptedAnalyzer(collector)
+    notes = []
+    result = run.compare_fresh_views(SimpleNamespace(read=read), analyzer, collector,
+                                     analyzer.base[None, :], -analyzer.base[None, :],
+                                     stop, notes.append, now=clock, seconds=5)
+    assert not collector.samples and all(not f.any() for f in cap.issued)
+    assert len(notes) == (1 if frozen else 5)
+    assert ("No accuracy result" if frozen else "Previous: -") in result
+
+
+def test_discard_review_does_not_write(tmp_path):
+    c = ec.CoverageCollector()
+    session(FakeCap(), ScriptedAnalyzer(c), c)
+    result = run.finish(c, dry_run=False, gallery_path=tmp_path / "gallery.npy", review=lambda _: False,
+                        commit=lambda *_a, **_k: pytest.fail("discard must not reach the writer"))
+    assert not result.ok and not list(tmp_path.iterdir())
+
+
 def session(cap, analyzer, collector, **kw):
     clock = kw.pop("clock", Clock())
     previews, feedbacks = [], []

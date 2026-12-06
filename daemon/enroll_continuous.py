@@ -20,6 +20,7 @@ import os
 import sys
 import threading
 import time
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -200,6 +201,54 @@ class FinishResult:
     selected: int = 0
 
 
+def compare_fresh_views(cap, analyzer, collector, candidate, previous, stop, notify, *,
+                        now=time.monotonic, seconds=25):
+    """Compare both galleries on the same new camera reads. Never train on these views."""
+    start = now()
+    next_read = start + 1.0
+    scores = []
+    seen = set()
+    while not stop.is_set() and now() - start < seconds and len(scores) < 5:
+        if stop.wait(max(0.05, next_read - now())):
+            break
+        next_read = now() + 0.45
+        try:
+            ok, raw = cap.read()
+        except Exception:
+            break
+        if not ok or raw is None:
+            continue
+        obs = None
+        try:
+            fingerprint = zlib.crc32(memoryview(np.ascontiguousarray(raw)))
+            if fingerprint in seen:
+                continue
+            obs = analyzer.observe(raw, now(), len(scores))
+            if collector._gate(obs):
+                continue
+            norm = float(np.linalg.norm(obs.embedding))
+            if not np.isfinite(norm) or norm < 1e-6:
+                continue
+            probe = obs.embedding / norm
+            try:
+                scores.append((float(np.max(candidate @ probe)),
+                               None if previous is None else float(np.max(previous @ probe))))
+                seen.add(fingerprint)
+            finally:
+                probe.fill(0)
+            notify(f"Checking fresh views: {len(scores)} of 5")
+        finally:
+            if obs is not None:
+                release_observation(obs)
+            raw.fill(0)
+    if len(scores) < 5:
+        return "Not enough clear, live views for a comparison. No accuracy result."
+    new = float(np.median([v for v, _ in scores]))
+    old = "" if previous is None else f"   Previous: {np.median([v for _, v in scores]):.2f}."
+    return (f"New: {new:.2f}.{old} Median match similarity on five fresh views "
+            "in this light; higher is closer. This is not an unlock accuracy rating.")
+
+
 _FAIL_COPY = {
     "coverage_incomplete": "Not every direction was covered.",
     "liveness_failed": "A live face could not be confirmed for every view.",
@@ -233,6 +282,7 @@ def finish(
     gallery_path: Path = OUT_FILE,
     meta_path: Path = OUT_META_FILE,
     commit: Callable[..., Any] = commit_result,
+    review: Optional[Callable[[Any], bool]] = None,
 ) -> FinishResult:
     result = collector.finalize()
     try:
@@ -241,6 +291,12 @@ def finish(
         if dry_run:
             return FinishResult(True, f"Dry run: {len(result.selected)} templates validated; nothing was saved.",
                                 len(result.selected))
+        if review is not None:
+            refusal = _check_owner_continuity(result, gallery_path)
+            if refusal is not None:
+                return refusal
+            if not review(result):
+                return FinishResult(False, "Setup closed without saving. Your previous profile was not changed.")
         continuity_refusal: list[FinishResult] = []
 
         def check_owner_continuity() -> Optional[str]:
@@ -379,6 +435,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     collector = CoverageCollector(config)
     stop = threading.Event()
     window.cancel_requested.connect(stop.set)
+    save_approved = threading.Event()
+    window.save_requested.connect(save_approved.set)
     status = {"code": 1}
 
     def make_preview(raw: np.ndarray) -> np.ndarray:
@@ -419,7 +477,34 @@ def main(argv: Optional[list[str]] = None) -> int:
             if stop.is_set():
                 window.result_signal.emit(False, "Enrollment canceled. Nothing was saved.")
             elif outcome.reason == "complete":
-                res = finish(collector, dry_run=args.dry_run, gallery_path=args.gallery, meta_path=args.meta)
+                def review(result):
+                    nonlocal cap
+                    window.check_signal.emit("Look at the screen as you normally would.")
+                    candidate = result.embeddings()
+                    previous = None
+                    try:
+                        if gate.continuity_required():
+                            _, previous = gate.read_gallery(args.gallery)
+                        compatible = previous is not None and previous.shape[1] == candidate.shape[1]
+                        report = compare_fresh_views(cap, analyzer, collector, candidate,
+                                                     previous if compatible else None, stop,
+                                                     window.check_signal.emit)
+                    finally:
+                        candidate.fill(0)
+                        if previous is not None:
+                            previous.fill(0)
+                        cap.release()
+                        cap = None
+                    if stop.is_set():
+                        return False
+                    window.review_signal.emit(f"{len(result.selected)} templates across "
+                                              f"{len(result.bucket_counts)} view groups.\n{report}")
+                    while not stop.is_set() and not save_approved.wait(.1):
+                        pass
+                    return save_approved.is_set() and not stop.is_set()
+
+                res = finish(collector, dry_run=args.dry_run, gallery_path=args.gallery, meta_path=args.meta,
+                             review=review)
                 status["code"] = 0 if res.ok else 1
                 if res.ok and not args.dry_run:
                     gate.prune_backups([args.gallery, args.meta])

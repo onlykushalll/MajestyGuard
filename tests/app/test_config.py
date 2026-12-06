@@ -24,6 +24,15 @@ def test_load_settings_rejects_invalid_pause_value(tmp_path):
     assert load_settings(path) == RuntimeSettings(idle_timeout_seconds=300, paused=False)
 
 
+def test_system_lock_destination_requires_literal_opt_in(tmp_path):
+    path = tmp_path / "settings.json"
+    for invalid in (1, "true", False, None):
+        path.write_text(json.dumps({"windows_signin_on_overlay": invalid}), encoding="utf-8")
+        assert not load_settings(path).windows_signin_on_overlay
+    save_settings(path, RuntimeSettings(windows_signin_on_overlay=True))
+    assert load_settings(path).windows_signin_on_overlay
+
+
 def test_save_settings_round_trips_valid_values(tmp_path):
     path = tmp_path / "settings.json"
     save_settings(path, RuntimeSettings(idle_timeout_seconds=300, paused=False))

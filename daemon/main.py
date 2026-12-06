@@ -698,6 +698,7 @@ class MajestyGuardDaemon:
         try:
             proc = subprocess.run(
                 [str(DPAPI_HELPER_PATH), str(BIOMETRIC_PATH)],
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 capture_output=True,
                 text=True,
                 timeout=10,
@@ -1474,6 +1475,11 @@ class MajestyGuardDaemon:
             pass
         env["MG_UI_QUIT_FLAG"] = str(quit_flag)
         packaged_ui = Path(env.get("MG_UI_EXECUTABLE", ""))
+        if getattr(sys, "frozen", False) and not packaged_ui.is_file():
+            sibling = Path(sys.executable).resolve().parent.parent / "MajestyGuardUI" / "MajestyGuardUI.exe"
+            if not sibling.is_file():
+                raise FileNotFoundError("Privacy overlay is missing. Reinstall MajestyGuard to repair it.")
+            packaged_ui = sibling
         command = [str(packaged_ui)] if packaged_ui.is_file() else [sys.executable, str(ui_path)]
         self._overlay_proc = subprocess.Popen(
             command,

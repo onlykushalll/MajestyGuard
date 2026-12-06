@@ -71,6 +71,7 @@ def _default_process_lines() -> list[str]:
         try:
             proc = subprocess.run(
                 command,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 capture_output=True,
                 text=True,
                 timeout=5,
@@ -132,6 +133,7 @@ def _task_state() -> str:
     try:
         proc = subprocess.run(
             [_schtasks_tool(), "/Query", "/TN", TASK_NAME, "/FO", "LIST"],
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             capture_output=True,
             text=True,
             timeout=5,
@@ -181,7 +183,8 @@ def _smart_app_control_status() -> str:
         "}",
     ]
     try:
-        proc = subprocess.run(command, capture_output=True, text=True, timeout=5, shell=False)
+        proc = subprocess.run(command, capture_output=True, text=True, timeout=5, shell=False,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except Exception as exc:
         return f"unknown ({exc})"
     import re

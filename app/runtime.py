@@ -276,6 +276,7 @@ class Supervisor:
         environment.update(
             {
                 "MG_ENABLE_LOCK": "1" if settings.enable_windows_lock else "0",
+                "MG_SIGNIN_ON_OVERLAY": "1" if settings.windows_signin_on_overlay else "0",
                 "MG_MAX_SECONDS": "0",
                 "MG_OVERLAY_WATCHDOG": "1",
                 "MG_IDLE_TIMEOUT": str(settings.idle_timeout_seconds),
@@ -497,6 +498,11 @@ class Supervisor:
 
     def windows_lock_enabled(self) -> bool:
         return load_settings(self._settings_path).enable_windows_lock
+
+    def set_signin_on_overlay(self, enabled: bool) -> bool:
+        if type(enabled) is not bool or self.controls_locked():
+            return False
+        return self._save_settings(replace(load_settings(self._settings_path), windows_signin_on_overlay=enabled))
 
     def set_windows_lock_enabled(self, enabled: bool) -> bool:
         if self.controls_locked():

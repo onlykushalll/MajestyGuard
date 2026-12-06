@@ -71,6 +71,12 @@ REASON_TEXT = {
     "hold_still": "Hold still for a moment",
     "identity_unstable": "Hold still, starting again",
     "no_embedding": "Hold still while the camera focuses",
+    "settling": "Pause briefly at this angle",
+    "bucket_full": "This angle is covered. Follow the next direction.",
+    "too_similar": "Try a slightly different angle",
+    "duplicate_embedding": "This view is already covered",
+    "duplicate_frame": "Waiting for a fresh camera frame",
+    "no_bucket": "Come back towards the centre, then turn slowly",
 }
 
 _BLUE = QColor(127, 178, 255)
@@ -151,7 +157,7 @@ class CoverageRing(QWidget):
         self.update()
 
     def _sync_motion(self) -> None:
-        if reduced_motion() or self._state != "collecting":
+        if reduced_motion() or self.window().property("ccReduceMotion") or self._state != "collecting":
             self._dot_angle = self._dot_goal
             if self._dot_goal is not None:
                 self._dot_layer = float(SECTOR_ANGLE[self._target][1])
@@ -288,6 +294,9 @@ class CoverageRing(QWidget):
 
 class CoverageEnrollmentWindow(QWidget):
     cancel_requested = pyqtSignal()
+    save_requested = pyqtSignal()
+    check_signal = pyqtSignal(str)
+    review_signal = pyqtSignal(str)
     preview_signal = pyqtSignal(object)
     feedback_signal = pyqtSignal(object)
     result_signal = pyqtSignal(bool, str)
@@ -304,6 +313,7 @@ class CoverageEnrollmentWindow(QWidget):
         self.setMinimumWidth(320)
         self.setStyleSheet("background:#0E1116;")
         self.finished = False
+        self._saving = False
         self._cancelling = False
         self.coverage_load_error = _COVERAGE_LOAD_ERROR
         self.last_feedback = None
@@ -342,15 +352,30 @@ class CoverageEnrollmentWindow(QWidget):
             "QPushButton:disabled{color:#7F8CA0;background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.08);}"
         )
         self.cancel_button.clicked.connect(self._on_cancel)
+        self.save_button = QPushButton("Use this profile", self)
+        self.save_button.setStyleSheet("QPushButton{background:#C8EDDE;color:#122A20;border:0;"
+                                      "border-radius:6px;padding:10px 24px;font-weight:600;}")
+        self.save_button.clicked.connect(self._approve)
+        self.save_button.hide()
+        self.phase = QLabel("01   /   BASELINE", self)
+        self.phase.setStyleSheet("color:#A3D8C5;font-weight:600;")
+        self.phase.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.evidence = QLabel("", self)
+        self.evidence.setWordWrap(True)
+        self.evidence.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.evidence.setStyleSheet("color:#C9D3D9;")
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(24, 20, 24, 20)
         lay.setSpacing(10)
+        lay.addWidget(self.phase)
         lay.addWidget(self._visuals, 1)
         lay.addWidget(self.title)
         lay.addWidget(self.hint)
         lay.addWidget(self.percent)
+        lay.addWidget(self.evidence)
         lay.addSpacing(6)
+        lay.addWidget(self.save_button, 0, Qt.AlignmentFlag.AlignHCenter)
         lay.addWidget(self.cancel_button, 0, Qt.AlignmentFlag.AlignHCenter)
         screen = QApplication.primaryScreen()
         if screen is not None:
@@ -360,6 +385,8 @@ class CoverageEnrollmentWindow(QWidget):
         self.preview_signal.connect(self.set_preview)
         self.feedback_signal.connect(self.apply_feedback)
         self.result_signal.connect(self.show_result)
+        self.check_signal.connect(self._show_check)
+        self.review_signal.connect(self._show_review)
 
         if self.coverage_load_error is not None or not SECTOR_ANGLE:
             detail = self.coverage_load_error or "coverage sector geometry is empty"
@@ -381,7 +408,7 @@ class CoverageEnrollmentWindow(QWidget):
             self.ring.set_preview(image)
 
     def apply_feedback(self, fb) -> None:
-        if self.finished:
+        if self.finished or self._cancelling:
             return
         if self._visuals.currentIndex() != 0:
             self.set_loading(False)
@@ -392,17 +419,55 @@ class CoverageEnrollmentWindow(QWidget):
             self.title.setText("Look straight at the camera")
             self.hint.setText(REASON_TEXT.get(fb.reason, "Hold still for a moment"))
         elif fb.state == "collecting":
+            self.phase.setText("02   /   VIEW COVERAGE")
+            fills = list(fb.fill.values())
+            self.evidence.setText(f"{fb.total} accepted views   |   {sum(v >= 1 for v in fills)} of "
+                                  f"{len(fills)} required angles covered" if fills else "")
             self.title.setText(CUE_TEXT.get(fb.cue, CUE_TEXT[""]))
             self.hint.setText("" if fb.accepted else REASON_TEXT.get(fb.reason, ""))
         elif fb.state == "complete":
             self.title.setText("Checking your scan")
             self.hint.setText("")
 
+    def _show_check(self, message):
+        if self.finished or self._cancelling:
+            return
+        self.phase.setText("03   /   FRESH VIEW CHECK")
+        self.ring.set_preview(None)
+        self._visuals.hide()
+        self.percent.clear()
+        self.title.setText("Check your everyday view")
+        self.hint.setText(message)
+        self.evidence.setText("These check frames are not added to your profile.")
+
+    def _show_review(self, message):
+        if self.finished or self._cancelling:
+            return
+        self.phase.setText("04   /   PROFILE REVIEW")
+        self.title.setText("Keep this scan?")
+        self.hint.setText(message)
+        self.evidence.setText("Camera off. Nothing has been replaced.")
+        self.save_button.show()
+        self.cancel_button.setText("Discard scan")
+
+    def _approve(self):
+        if self._cancelling or self.finished or self.save_button.isHidden():
+            return
+        self.save_button.hide()
+        self.cancel_button.setEnabled(False)
+        self._saving = True
+        self.hint.setText("Saving your encrypted profile...")
+        self.save_requested.emit()
+
     def show_result(self, ok: bool, message: str) -> None:
         self.finished = True
+        self._saving = False
         self._cancelling = False
         self.set_loading(False)
         self.ring.set_preview(None)
+        self.phase.setText("PROFILE SAVED" if ok else "SETUP CLOSED")
+        self.evidence.clear()
+        self.save_button.hide()
         self.title.setText("Face enrolled" if ok else "Enrollment not saved")
         self.hint.setText(message)
         self.percent.setText("100%" if ok else "")
@@ -412,6 +477,8 @@ class CoverageEnrollmentWindow(QWidget):
         self.ring.set_feedback(_ResultFeedback(ok))
 
     def _on_cancel(self) -> None:
+        if self._saving:
+            return
         if self.finished:
             self.close()
             return
@@ -431,6 +498,9 @@ class CoverageEnrollmentWindow(QWidget):
         super().keyPressEvent(event)
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
+        if self._saving:
+            event.ignore()
+            return
         if not self.finished and not self._cancelling:
             self.cancel_requested.emit()
         super().closeEvent(event)

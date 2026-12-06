@@ -337,6 +337,7 @@ class VirtualCameraDetector:
             )
             result = subprocess.run(
                 [system_tool("powershell"), "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 capture_output=True, text=True, timeout=3  # 3s max — never block camera loop
             )
             if result.returncode == 0 and result.stdout.strip():
@@ -387,6 +388,7 @@ class VirtualCameraDetector:
         try:
             result = subprocess.run(
                 self._pnputil_command() + ["/enum-devices", "/class", "Camera"],
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 capture_output=True, text=True, timeout=5,
             )
             if result.returncode != 0:
@@ -456,6 +458,7 @@ class VirtualCameraDetector:
                 [system_tool("wmic"), "path", "Win32_PnPEntity",
                  "where", "PNPClass='Camera'",
                  "get", "Name", "/format:list"],
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 capture_output=True, text=True, timeout=3
             )
             names = [
@@ -480,7 +483,8 @@ class VirtualCameraDetector:
             )
             result = subprocess.run(
                 [system_tool("powershell"), "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
-                capture_output=True, text=True, timeout=3
+                capture_output=True, text=True, timeout=3,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             names = [n.strip() for n in result.stdout.strip().splitlines() if n.strip()]
             if 0 <= camera_index < len(names):
@@ -519,6 +523,7 @@ class VirtualCameraDetector:
             )
             result = subprocess.run(
                 [system_tool("powershell"), "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 capture_output=True, text=True, timeout=3  # 3s max
             )
 

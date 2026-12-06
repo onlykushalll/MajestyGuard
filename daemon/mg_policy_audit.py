@@ -154,6 +154,11 @@ def audit_policy(
             "MG_ENABLE_LOCK must stay off outside an explicit recovery-planned lock test.",
         ),
         _check(
+            "automatic_windows_signin_disabled",
+            allow_lock_enabled or not _env_bool(env, "MG_SIGNIN_ON_OVERLAY"),
+            "Automatic Windows sign-in handoff must stay off outside a supervised lock test.",
+        ),
+        _check(
             "whcdf_ipc_disabled",
             allow_whcdf_ipc or not whcdf_ipc_enabled,
             "MG_ENABLE_WHCDF_IPC must stay off until WHCDF caller/key handling is secure.",

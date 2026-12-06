@@ -147,6 +147,7 @@ def test_quiet_owner_is_rechecked_once_per_interval(monkeypatch):
     clock = [100.]
     monkeypatch.setattr(monitor.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(monitor, "_read_lock_state", lambda: "UNLOCKED")
+    monkeypatch.setattr(monitor, "_daemon_identity_state", lambda: (monitor.process_identity.UNKNOWN, 0))
     monkeypatch.setattr(monitor, "_read_idle_check_result", lambda: "OWNER_VERIFIED")
     monkeypatch.setattr(monitor, "get_idle_seconds", lambda: 999.)
     launches = []
@@ -172,6 +173,7 @@ def test_failed_idle_launch_retries_without_input_or_a_launch_storm(monkeypatch)
 
     monkeypatch.setattr(monitor.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(monitor, "_read_lock_state", lambda: "UNLOCKED")
+    monkeypatch.setattr(monitor, "_daemon_identity_state", lambda: (monitor.process_identity.UNKNOWN, 0))
     monkeypatch.setattr(monitor, "get_idle_seconds", lambda: 999.)
     monkeypatch.setattr(monitor, "_launch_full_daemon", launch)
     watcher = monitor.MonitorDaemon()

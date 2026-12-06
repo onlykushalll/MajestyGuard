@@ -39,7 +39,8 @@ def run() -> int:
         if not _has_content(panel) or not _has_content(panel.mark):
             return 5
         intro = QMovie(str(_INTRO_PATH))
-        if not intro.isValid() or intro.frameCount() != 204:
+        # WebP can merge identical adjacent frames while retaining their duration.
+        if not intro.isValid() or not 200 <= intro.frameCount() <= 204:
             return 9
         panel.finish()
         if panel.isVisible():

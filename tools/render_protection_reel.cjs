@@ -47,11 +47,15 @@ async function main() {
     // Keep every chapter, but not the full-card white flash or simulated telemetry.
     replaceOnce("ctx.fillStyle = theme.flashBg;", 'ctx.fillStyle = "transparent";');
     replaceOnce("drawBackdrop(theme, t, cx, cy, minDim);", "ctx.clearRect(0, 0, w, h);");
-    replaceOnce("const cx = w * 0.5 + sx;", "const cx = w * 0.5 + sx * .12;");
-    replaceOnce("const cy = h * 0.46 + sy;", "const cy = h * 0.5 + sy * .12;");
+    replaceOnce("const cx = w * 0.5 + sx;", "const cx = w * 0.5;");
+    replaceOnce("const cy = h * 0.46 + sy;", "const cy = h * 0.5;");
     replaceOnce("minDim * 0.22) + \"px 'Syne'", "minDim * 0.062) + \"px 'Syne'");
     replaceOnce("cy - minDim * 0.16", "cy - minDim * 0.32");
     replaceOnce("cy + minDim * 0.18", "cy + minDim * 0.32");
+    replaceOnce("cx + lerp(-90, 40, prog(t, 0, 1))", "cx");
+    replaceOnce("cx + lerp(90, -40, prog(t, 0, 1))", "cx");
+    replaceOnce("const heroCy = cy - pDolly * minDim * 0.095;", "const heroCy = cy - pDolly * minDim * 0.062;");
+    replaceOnce("const wordY = heroCy + 106 * heroScale;", "const wordY = cy + minDim * 0.27;");
     replaceOnce("theme.dark ? \"#050709\" : \"#101218\"", '"#182026"');
     html = html.replaceAll("color: theme.flashInk,", "color: theme.accent,");
     replaceOnce("              BOOT_STEPS[stepIdx],", '              "",');

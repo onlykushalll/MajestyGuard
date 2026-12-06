@@ -146,6 +146,53 @@ def test_control_center_lock_blocks_tray_actions_until_windows_verifies(qapp, tm
         view.hide()
 
 
+def test_app_pin_relocks_and_protects_primary_and_tray_pause(qapp, tmp_path, monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(control_center_module, "monotonic", lambda: now[0])
+    monkeypatch.setattr("app.access_pin._ROUNDS", 100)
+    supervisor = FakeSupervisor(RuntimeStatus.RUNNING)
+    view = ControlCenter(supervisor, tmp_path / "settings.json")
+    entries = iter((("780419", True), ("780419", True), ("", False),
+                    ("193572", True), ("780419", True)))
+    monkeypatch.setattr(view, "_ask_pin", lambda *_: next(entries))
+    view.show_center()
+    view._save_app_lock(True)
+    assert view._pin.configured and not view._app_gate_locked()
+    view._primary_button.click()            # cancel
+    view._tray_primary_action.trigger()    # incorrect
+    assert supervisor.stop_calls == 0
+    view._tray_primary_action.trigger()    # fresh confirmed action
+    assert supervisor.stop_calls == 1
+    now[0] += 60
+    assert view._app_gate_locked()
+    assert view._access_stack.currentWidget() is view._access_panel
+    view._pin_field.setText("780419")
+    view._unlock_access.click()
+    assert not view._app_gate_locked() and not view._pin_field.text()
+    view.hide()
+    assert view._app_gate_locked()
+
+
+def test_app_pin_timeout_during_confirmation_cancels_the_action(qapp, tmp_path, monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(control_center_module, "monotonic", lambda: now[0])
+    monkeypatch.setattr("app.access_pin._ROUNDS", 100)
+    supervisor = FakeSupervisor(RuntimeStatus.RUNNING)
+    view = ControlCenter(supervisor, tmp_path / "settings.json")
+    assert view._pin.set_pin("780419")
+    view._app_lock_enabled = True
+    view.show_center()
+    view._grant_app_access()
+    def timed_out(*_):
+        now[0] += 60
+        return "780419", True
+    monkeypatch.setattr(view, "_ask_pin", timed_out)
+    view.stop_protection()
+    assert not supervisor.stop_calls
+    assert view._app_gate_locked()
+    view.hide()
+
+
 def test_hide_overview_history_persists_without_touching_the_log(qapp, tmp_path):
     path = tmp_path / "settings.json"
     view = ControlCenter(FakeSupervisor(RuntimeStatus.STOPPED), path)
@@ -1176,7 +1223,7 @@ def test_overview_plays_supplied_reel_only_while_visible_and_active(qapp, tmp_pa
             before = art._movie.currentFrameNumber() if art._movie else None
             sup._status = status
             view.refresh()
-            assert art._movie.isValid() and art._movie.frameCount() == 204
+            assert art._movie.isValid() and 200 <= art._movie.frameCount() <= 204
             assert art._movie.state() == QMovie.MovieState.Running
             assert art._movie.speed() == 100
             assert view._camera_caption.text() == "Not reported"

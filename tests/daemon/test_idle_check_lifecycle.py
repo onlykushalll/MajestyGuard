@@ -82,6 +82,7 @@ def test_idle_check_owner_success_exits_back_to_monitor(monkeypatch, tmp_path):
     assert camera_released == [True] and daemon._cap is None
     assert daemon.state == State.ACTIVE
     assert daemon._exit_at > now["value"]
+    assert (tmp_path / "lock_state.txt").read_text(encoding="utf-8").strip() == "UNLOCKED"
     assert (tmp_path / "idle_check_result.txt").read_text(encoding="utf-8").strip() == "OWNER_VERIFIED"
     assert daemon.ipc.states[-1][0] == "active"
 
@@ -91,6 +92,7 @@ def test_idle_probe_never_announces_scanning_after_camera_fault(monkeypatch, tmp
     daemon = _bare_daemon()
     daemon._launch_ui = lambda: None
     def unavailable():
+        assert (tmp_path / "lock_state.txt").read_text(encoding="utf-8").strip() == "VERIFYING"
         daemon._enter_soft_lock("camera_unavailable")
         daemon.ipc.broadcast_state("camera_fault")
         return False

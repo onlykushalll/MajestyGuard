@@ -63,7 +63,7 @@ class SupervisorProtocol(Protocol):
     def set_idle_timeout(self, seconds: int) -> bool: ...
 
 
-_LOCKED_NOTE = "Session is locked. Controls are disabled until you unlock."
+_LOCKED_NOTE = "Controls are locked during a face check or while the privacy overlay is up."
 
 _STATUS_COPY = {
     RuntimeStatus.STOPPED: ("Protection stopped", "Start protection", "#8590a3"),

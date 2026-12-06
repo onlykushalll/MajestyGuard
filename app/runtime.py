@@ -350,7 +350,7 @@ class Supervisor:
         return process_identity.classify(pid, created, probe=self._identity_probe)
 
     def session_locked(self) -> bool:
-        """True while the daemon reports the overlay lock as engaged."""
+        """True during a protected owner check or when the overlay lock is engaged."""
         try:
             text = (self._settings_path.parent / "lock_state.txt").read_text(encoding="utf-8")
         except FileNotFoundError:

@@ -14,9 +14,8 @@ an attacker cannot walk the identity away from the original enrollment:
 * It must add something: near-duplicates of existing templates are ignored.
 * Slow and capped: a minimum gap between additions, a daily limit, a hard pool
   size with oldest-first eviction.
-* At match time an adaptive template can only *help* by a bounded amount over the
-  best anchor and always pays a small penalty, so it cannot carry a face the
-  anchors reject.
+* The bounded boost is for evaluation only. The live engine does not use it
+  for recognition, fast confirmation, or presence decisions.
 * Stored protected (DPAPI) and tied to the anchors' fingerprint: re-enrolling
   discards the pool. ``clear()`` wipes it.
 
@@ -36,7 +35,7 @@ from typing import Callable, Optional
 import numpy as np
 
 # Admission
-MATCH_MIN = 0.80            # vs best anchor (accept threshold is 0.75)
+MATCH_MIN = 0.80            # minimum anchor similarity to add an evaluation sample
 ANCHOR_CENTROID_MIN = 0.70  # vs the anchor centroid: the drift guard
 NOVELTY_MAX = 0.93          # vs every existing template: skip near-duplicates
 LIVENESS_MIN = 0.85
@@ -126,7 +125,7 @@ class AdaptiveTemplateStore:
         return np.stack(self._pool) if (self.enabled and self._pool) else None
 
     def boosted(self, embedding: np.ndarray, anchor_best: float) -> float:
-        """Best-of(anchor, adaptive - penalty), never more than MAX_BOOST above the anchors."""
+        """Evaluation metric only; not an authorization score."""
         if not self.enabled or not self._pool:
             return anchor_best
         e = _unit(embedding)

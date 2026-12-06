@@ -210,6 +210,20 @@ def test_idle_timeout_enters_soft_lock_without_calling_windows_lock(monkeypatch)
     assert called == []
 
 
+def test_lock_marker_is_visible_before_the_overlay_is_notified(tmp_path, monkeypatch):
+    daemon = _bare_daemon(State.ACTIVE)
+    monkeypatch.setattr(daemon_main, "_MG_STATE_DIR", tmp_path)
+    seen = []
+    def publish(name, **_):
+        seen.append((name, (tmp_path / "lock_state.txt").read_text(encoding="utf-8").strip()))
+    monkeypatch.setattr(daemon.ipc, "broadcast_state", publish)
+
+    daemon._enter_soft_lock("idle_timeout")
+
+    assert seen == [("locked_passive", "LOCKED")]
+    assert list(tmp_path.glob("*.tmp")) == []
+
+
 def test_owner_verification_clears_soft_lock_and_restores_active():
     daemon = _bare_daemon(State.SOFT_LOCK)
     FaceState.clear()

@@ -1,4 +1,4 @@
-"""FaceEngine uses the adaptive pool only through the bounded boost, and only teaches it from strong anchor matches."""
+"""Keep adaptive evaluation separate from the scores that control protection."""
 import numpy as np
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -27,7 +27,7 @@ def test_without_a_store_scoring_is_plain_anchor_cosine():
     assert score == anchor and idx == 0 and abs(score - 1.0) < 1e-5
 
 
-def test_store_can_lift_but_never_beyond_the_cap():
+def test_learned_templates_do_not_change_identity_evidence():
     rng = np.random.default_rng(2)
     base = _unit(rng.standard_normal(512))
     noise = _unit(rng.standard_normal(512) - base * 0)
@@ -39,7 +39,8 @@ def test_store_can_lift_but_never_beyond_the_cap():
     eng._adaptive_store = store
     score, _, _, anchor = eng._score_vs_enrolled(look)
     assert anchor < 0.8
-    assert anchor < score <= anchor + A.MAX_BOOST + 1e-6
+    assert score == anchor
+    assert store.boosted(look, anchor) > anchor
 
 
 def test_store_errors_never_break_scoring():

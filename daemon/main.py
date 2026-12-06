@@ -387,6 +387,14 @@ class MajestyGuardDaemon:
         log.info("MajestyGuard daemon starting")
         log.info("Biometric: %s (exists=%s)", BIOMETRIC_PATH, BIOMETRIC_PATH.exists())
         self._write_daemon_pid()
+        if self.state == State.IDLE:
+            # A restarted worker is not still running its predecessor's probe.
+            path = _MG_STATE_DIR / "lock_state.txt"
+            try:
+                if path.read_text(encoding="utf-8").strip() == "VERIFYING":
+                    self._publish_lock_marker("UNLOCKED")
+            except OSError:
+                pass
 
         self.ipc.start()
         # The daemon owns the only UI process permitted to consume state and
@@ -759,9 +767,8 @@ class MajestyGuardDaemon:
         log.warning("No embeddings result produced (unexpected state: %r)", kind)
 
     def _attach_adaptive_templates(self, engine, anchors) -> None:
-        """Bounded, drift-guarded growth of the owner's templates. MG_ADAPTIVE_TEMPLATES=0 disables."""
-        if os.environ.get("MG_ADAPTIVE_TEMPLATES", "1").strip().lower() in ("0", "false", "no", "off"):
-            log.info("Adaptive templates disabled by MG_ADAPTIVE_TEMPLATES")
+        """Opt-in collection for offline evaluation. Never feeds identity decisions."""
+        if os.environ.get("MG_ADAPTIVE_TEMPLATES", "").strip() != "1":
             return
         try:
             from adaptive_templates import AdaptiveTemplateStore
@@ -1398,6 +1405,7 @@ class MajestyGuardDaemon:
         return True
 
     def _start_idle_probe(self, *, ready=None) -> tuple[float, float]:
+        self._publish_lock_marker("VERIFYING")
         self._set_idle_check_phase("STARTING_UI")
         self._launch_ui()
         self.ipc.broadcast_state("idle_detected", detail="System Idle Detected")
@@ -1678,6 +1686,7 @@ class MajestyGuardDaemon:
         self._scanning_owner_ambiguity_grace_frames = 0
         self._scanning_owner_candidate_frames = 0
         self._transition(State.ACTIVE)
+        self._publish_lock_marker("UNLOCKED")
         self.ipc.broadcast_state("active", confidence=confidence, liveness=liveness)
         if getattr(self, "_persistent_idle_loop", False):
             self._idle_check_deadline = 0.0
@@ -2167,6 +2176,7 @@ class MajestyGuardDaemon:
 
     def _enter_soft_lock_locked(self, reason: str) -> None:
         old = self.state
+        self._publish_lock_marker()
         self.state = State.SOFT_LOCK
         audit_log.record("soft_lock", reason=reason, frm=old.name)
         self._absent_frames = 0
@@ -2183,13 +2193,23 @@ class MajestyGuardDaemon:
         FaceState.clear()
         self.ipc.broadcast_state("locked_passive", detail=reason)
         log.info("STATE: %s -> SOFT_LOCK (%s)", old.name, reason)
-        try:
-            (_MG_STATE_DIR / "lock_state.txt").write_text("LOCKED\n", encoding="utf-8")
-        except OSError:
-            pass
         if getattr(self, "_idle_check_mode", False):
             self._idle_check_deadline = 0.0
             self._write_idle_check_result("LOCKED")
+
+    def _publish_lock_marker(self, state: str = "LOCKED") -> None:
+        """Publish the protection state for lifecycle controls in the other process."""
+        path = _MG_STATE_DIR / "lock_state.txt"
+        temp = path.with_name(f"lock_state.{os.getpid()}.tmp")
+        try:
+            temp.write_text(state + "\n", encoding="utf-8")
+            os.replace(temp, path)
+        except OSError:
+            log.warning("Could not publish the protection lock marker", exc_info=True)
+            try:
+                temp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def _park_idle_state(self) -> None:
         gate = self._state_gate()
@@ -2265,10 +2285,6 @@ class MajestyGuardDaemon:
         else:
             self._soft_lock_stranger_strikes = 1
         self._transition(State.SOCIAL_LOCK)
-        try:
-            (_MG_STATE_DIR / "lock_state.txt").write_text("LOCKED\n", encoding="utf-8")
-        except OSError:
-            pass
 
     def _is_foreground_face(self, result) -> bool:
         return (
@@ -2471,6 +2487,8 @@ class MajestyGuardDaemon:
 
     def _transition_locked(self, new_state: State) -> None:
         old = self.state
+        if new_state in (State.SOCIAL_LOCK, State.HOSTILE_LOCK):
+            self._publish_lock_marker()
         self.state = new_state
         if old != new_state:
             audit_log.record("state", frm=old.name, to=new_state.name)
@@ -2530,10 +2548,6 @@ class MajestyGuardDaemon:
             FaceState.clear()
             self.ipc.broadcast_state("hostile_lock", detail="Security hold")
             lock_workstation()
-            try:
-                (_MG_STATE_DIR / "lock_state.txt").write_text("LOCKED\n", encoding="utf-8")
-            except OSError:
-                pass
         elif new_state == State.SYSTEM_LOCKED:
             self._absent_frames = 0
             self._stranger_frames = 0

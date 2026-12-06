@@ -518,6 +518,15 @@ def test_enrollment_does_not_stop_a_locked_daemon(tmp_path, monkeypatch):
     assert process.terminated is False
 
 
+def test_pause_and_stop_refuse_during_the_pre_overlay_owner_check(tmp_path):
+    supervisor, process, marker = _locked_supervisor(tmp_path, alive=True)
+    marker.write_text("VERIFYING\n", encoding="utf-8")
+    assert not supervisor.pause()
+    assert not supervisor.stop()
+    assert not process.terminated
+    assert not load_settings(tmp_path / "settings.json").paused
+
+
 def test_pause_when_unlocked_stops_the_daemon_and_clears_stale_lock_state(tmp_path):
     supervisor, process, state_file = _locked_supervisor(tmp_path, alive=True)
     state_file.write_text("UNLOCKED\n", encoding="utf-8")

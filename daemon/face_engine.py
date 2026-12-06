@@ -1414,22 +1414,15 @@ class FaceEngine:
     def _score_vs_enrolled(self, embedding: np.ndarray) -> tuple[float, int, float, float]:
         """(score, best_anchor_index, top3_mean, anchor_only_score).
 
-        ``score`` may include the bounded adaptive-template boost; ``anchor_only_score``
-        never does and is what decides whether a frame may teach the pool.
+        The enrolled gallery is the only identity source used for decisions,
+        including smoothing, fast confirmation and admission to the pool.
         """
         scores = self._enrolled_matrix @ embedding
         best_idx = int(np.argmax(scores))
         anchor_best = float(np.clip(scores[best_idx], 0.0, 1.0))
         k = min(3, len(scores))
         top3_mean = float(np.mean(np.partition(scores, -k)[-k:]))
-        best = anchor_best
-        store = getattr(self, "_adaptive_store", None)
-        if store is not None:
-            try:
-                best = float(np.clip(store.boosted(embedding, anchor_best), 0.0, 1.0))
-            except Exception:
-                best = anchor_best
-        return best, best_idx, top3_mean, anchor_best
+        return anchor_best, best_idx, top3_mean, anchor_best
 
     def _score_face_identity(self, frame: np.ndarray, face) -> tuple[float, int]:
         if self._enrolled_matrix is None:

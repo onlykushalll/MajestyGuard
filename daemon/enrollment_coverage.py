@@ -185,6 +185,8 @@ class Observation:
     live_score: Optional[float] = None  # None: liveness was not evaluated
     embedding: Optional[np.ndarray] = None
     framing: str = ""              # "" ok, else move_closer / move_back / center
+    face_box: Optional[tuple[float, float, float, float]] = None
+    quality_hint: str = ""
 
 
 @dataclass
@@ -211,6 +213,7 @@ class CoverageSample:
 
 @dataclass
 class CoverageConfig:
+    guided: bool = False
     calibration_s: float = 0.75
     calibration_min_frames: int = 5
     calibration_max_pose_spread: float = 0.12
@@ -242,8 +245,21 @@ class CoverageConfig:
     min_cohesion: float = 0.45
     cohesion_top_k: int = 3
 
+    @classmethod
+    def guided_webcam(cls) -> "CoverageConfig":
+        return cls(guided=True, min_total=24, max_templates=36, calibration_max_gap_s=1.2)
+
+    def coverage_plan(self, pitch_reliable: bool) -> tuple[str, ...]:
+        if self.guided:
+            return (CENTER, LEFT_MILD, RIGHT_MILD) + ((UP, DOWN) if pitch_reliable else ())
+        return _REQUIRED_ALWAYS + (_REQUIRED_VERTICAL if pitch_reliable else ())
+
     def quotas(self, pitch_reliable: bool) -> dict[str, int]:
         """Per-bucket (cap, minimum). Caps stop one pose dominating the pool."""
+        if self.guided:
+            caps = dict.fromkeys(ALL_BUCKETS, 4)
+            caps.update({CENTER: 10, LEFT_MILD: 9, RIGHT_MILD: 9, UP: 6, DOWN: 6})
+            return caps
         if pitch_reliable:
             caps = {CENTER: 14, LEFT_MILD: 8, RIGHT_MILD: 8, LEFT_WIDE: 6, RIGHT_WIDE: 6,
                     UP: 5, DOWN: 5, UP_LEFT: 6, UP_RIGHT: 6}
@@ -254,6 +270,8 @@ class CoverageConfig:
         return caps
 
     def minimums(self, pitch_reliable: bool) -> dict[str, int]:
+        if self.guided:
+            return dict.fromkeys(self.coverage_plan(pitch_reliable), 4)
         mins = {CENTER: 6, LEFT_MILD: 4, RIGHT_MILD: 4, LEFT_WIDE: 3, RIGHT_WIDE: 3}
         if pitch_reliable:
             mins.update({UP: 3, DOWN: 3, UP_LEFT: 3, UP_RIGHT: 3})
@@ -275,6 +293,7 @@ class Feedback:
     total: int = 0
     calibration: float = 0.0        # 0..1
     fill: dict = field(default_factory=dict)  # bucket -> 0..1 for required buckets
+    face_box: Optional[tuple[float, float, float, float]] = None
 
 
 @dataclass
@@ -357,7 +376,7 @@ class CoverageCollector:
         return out
 
     def required_buckets(self) -> tuple[str, ...]:
-        return _REQUIRED_ALWAYS + (_REQUIRED_VERTICAL if self.pitch_reliable else ())
+        return self.config.coverage_plan(self.pitch_reliable)
 
     def is_complete(self) -> bool:
         if self.state == CANCELLED:
@@ -399,8 +418,6 @@ class CoverageCollector:
             return "no_face"
         if obs.face_count > 1:
             return "multiple_faces"
-        if obs.embedding is None or not np.all(np.isfinite(obs.embedding)):
-            return "no_embedding"
         if obs.framing:
             return obs.framing
         if not (
@@ -415,7 +432,9 @@ class CoverageCollector:
         if not math.isfinite(obs.det_score) or obs.det_score < c.min_det:
             return "detection"
         if not math.isfinite(obs.quality) or obs.quality < c.min_quality:
-            return "quality"
+            return obs.quality_hint or "quality"
+        if obs.embedding is None or not np.all(np.isfinite(obs.embedding)):
+            return "no_embedding"
         if obs.live_score is None or not math.isfinite(obs.live_score) or obs.live_score < c.liveness_threshold:
             return "liveness"
         return ""
@@ -511,7 +530,11 @@ class CoverageCollector:
             return self._fb(False, "settling")
 
         bucket = assign_bucket(ry, rp, rr, pitch_reliable=self.pitch_reliable)
-        bucket = self._context_bucket(bucket, obs)
+        if c.guided:
+            # A wider valid turn is evidence for that side, not another required step.
+            bucket = {LEFT_WIDE: LEFT_MILD, RIGHT_WIDE: RIGHT_MILD}.get(bucket, bucket)
+        else:
+            bucket = self._context_bucket(bucket, obs)
         if bucket is None:
             _zero(emb)
             return self._fb(False, "no_bucket")
@@ -612,6 +635,8 @@ class CoverageCollector:
         caps = self.config.quotas(self.pitch_reliable)
         open_required = [b for b in self.required_buckets() if counts.get(b, 0) < mins[b]]
         if open_required:
+            if self.config.guided:
+                return open_required[0]
             return min(open_required, key=lambda b: counts.get(b, 0) / mins[b])
         # coverage satisfied but still short on volume: ask for more variety
         room = [b for b in self.required_buckets() if counts.get(b, 0) < caps[b]]

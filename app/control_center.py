@@ -515,6 +515,11 @@ class ControlCenter(QMainWindow):
         self._side_pill = _label("", "mastSub", header)
         bar.addWidget(self._side_pill)
         bar.addSpacing(12)
+        self._app_lock_shortcut = QPushButton("App lock", header)
+        self._app_lock_shortcut.setObjectName("mastButton")
+        self._app_lock_shortcut.setToolTip("Set or manage the MajestyGuard PIN")
+        self._app_lock_shortcut.clicked.connect(self._show_app_lock_settings)
+        bar.addWidget(self._app_lock_shortcut)
         self._quick_button = QPushButton("Quick controls", header)
         self._quick_button.setObjectName("mastButton")
         self._quick_button.setToolTip("Open the notification-area controls")
@@ -788,6 +793,7 @@ class ControlCenter(QMainWindow):
         box.addWidget(media)
 
         access, access_box = _card(page)
+        self._app_lock_card = access
         access_row = QHBoxLayout()
         access_row.addWidget(_label("Lock Control Center", "rowTitle", access), 1)
         self._app_lock_switch = Toggle(access)
@@ -805,7 +811,7 @@ class ControlCenter(QMainWindow):
         self._change_pin_button.setVisible(self._app_lock_enabled)
         self._change_pin_button.clicked.connect(self._change_app_pin)
         access_box.addWidget(self._change_pin_button, 0, Qt.AlignmentFlag.AlignLeft)
-        box.addWidget(access)
+        box.insertWidget(0, access)
 
         pause, pause_box = _card(page)
         pause_box.addWidget(_label("Pause protection", "cardTitle", pause))
@@ -835,6 +841,13 @@ class ControlCenter(QMainWindow):
         box.addStretch(1)
         self._mark_current_preset()
         return page
+
+    def _show_app_lock_settings(self):
+        if self._refuse_while_locked():
+            return
+        self.show_page(1)
+        self._stack.currentWidget().ensureWidgetVisible(self._app_lock_card)
+        self._app_lock_switch.setFocus(Qt.FocusReason.ShortcutFocusReason)
 
     def _page_diagnostics(self) -> QWidget:
         page, box = self._page()
@@ -1533,7 +1546,8 @@ class ControlCenter(QMainWindow):
         for widget in (self._reenroll_btn, self._startover_btn, self._timeout_input,
                        self._save_timeout_button, self._info_button, self._background_activity, self._app_lock_switch,
                        self._history_visibility, self._practice_button, self._display_choice,
-                       self._release_alert, self._lock_destination, self._change_pin_button, *self._preset_buttons):
+                       self._release_alert, self._lock_destination, self._change_pin_button,
+                       self._app_lock_shortcut, *self._preset_buttons):
             widget.setEnabled(not locked)
         if locked:
             if self._app_access_granted:

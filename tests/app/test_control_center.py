@@ -193,6 +193,16 @@ def test_app_pin_timeout_during_confirmation_cancels_the_action(qapp, tmp_path, 
     view.hide()
 
 
+def test_header_app_lock_link_reaches_pin_settings(qapp, tmp_path):
+    view = ControlCenter(FakeSupervisor(RuntimeStatus.PAUSED), tmp_path / "settings.json")
+    view.show()
+    view._app_lock_shortcut.click()
+    assert view.current_page() == 1
+    assert view._stack.currentWidget().widget().layout().itemAt(0).widget() is view._app_lock_card
+    assert view._app_lock_switch.isVisible()
+    view.hide()
+
+
 def test_hide_overview_history_persists_without_touching_the_log(qapp, tmp_path):
     path = tmp_path / "settings.json"
     view = ControlCenter(FakeSupervisor(RuntimeStatus.STOPPED), path)

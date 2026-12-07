@@ -8,7 +8,7 @@
 [Setup]
 AppId={{4F4B2A97-2C2B-4F4A-930E-D1CDE2DC90D3}
 AppName=MajestyGuard
-AppVersion=0.1.7
+AppVersion=0.1.8
 AppPublisher=MajestyGuard
 DefaultDirName={localappdata}\Programs\MajestyGuard
 DefaultGroupName=MajestyGuard

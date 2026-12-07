@@ -137,6 +137,7 @@ class FakeCap:
         if not self.ok:
             return False, None
         f = np.full((48, 64, 3), 77, dtype=np.uint8)
+        f[0, 0, :2] = (self.reads % 256, (self.reads // 256) % 256)
         self.issued.append(f)
         return True, f
 
@@ -238,6 +239,42 @@ def test_session_completes_and_finish_commits(tmp_path):
     assert res.ok and 50 <= res.selected <= 60
     assert gallery.exists() and meta.exists()
     assert collector.samples == []                           # discarded after commit
+
+
+def test_guided_scan_finishes_with_ordered_real_life_angles():
+    collector = ec.CoverageCollector(ec.CoverageConfig.guided_webcam())
+    outcome, _, feedback = session(FakeCap(), ScriptedAnalyzer(collector), collector)
+    result = collector.finalize()
+    assert outcome.reason == "complete" and result.ok
+    assert len(result.selected) == 24
+    stages = list(dict.fromkeys(f.target for f in feedback if f.target))
+    assert stages[:5] == ["center", "left_mild", "right_mild", "up", "down"]
+    assert all(result.bucket_counts[name] >= 4 for name in stages[:5])
+    assert collector.config.liveness_threshold == ec.CoverageConfig().liveness_threshold
+
+
+def test_camera_that_opens_without_frames_falls_back(monkeypatch):
+    import cv2
+    import threading
+
+    first, second = FakeCap(ok=False), FakeCap()
+    for cap in (first, second):
+        cap.isOpened = lambda: True
+        cap.released = False
+        cap.release = lambda cap=cap: setattr(cap, "released", True)
+    monkeypatch.setattr(run, "configure_capture", lambda *_a, **_kw: None)
+    monkeypatch.setattr(cv2, "VideoCapture", lambda _, backend: first if backend == cv2.CAP_DSHOW else second)
+    assert run.open_enrollment_camera(cv2, 0, threading.Event()) is second
+    assert first.released and not second.released and first.reads == 5
+
+
+def test_identical_camera_frames_never_advance_enrollment():
+    c = ec.CoverageCollector(ec.CoverageConfig.guided_webcam())
+    cap = SimpleNamespace(read=lambda: (True, FRAME()))
+    outcome, _, feedback = session(cap, ScriptedAnalyzer(c), c)
+    assert outcome.reason == "camera"
+    assert any(f.reason == "duplicate_frame" for f in feedback)
+    assert not c.samples
 
 
 def test_dry_run_validates_but_writes_nothing(tmp_path):

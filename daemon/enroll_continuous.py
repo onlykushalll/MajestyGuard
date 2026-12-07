@@ -27,6 +27,8 @@ from typing import Any, Callable, Optional
 
 import numpy as np
 
+from camera_io import configure_capture, read_bgr_frame, release_capture
+
 sys.path.insert(0, os.path.dirname(__file__))
 from enrollment_commit import commit_result  # noqa: E402
 from enrollment_coverage import (  # noqa: E402
@@ -42,6 +44,7 @@ MIN_FACE_HEIGHT = 0.28   # same enrollment framing floor as the guided flow
 MAX_FACE_HEIGHT = 0.68
 MAX_CENTER_OFFSET = 0.34
 MAX_CAMERA_FAILURES = 100  # ~5 s of consecutive failed reads
+DEFAULT_SESSION_SECONDS = 240
 
 
 def _max_seconds_from_env() -> float:
@@ -95,10 +98,14 @@ class Analyzer:
                 abs((y1 + y2) / 2.0 - h / 2.0) / max(1.0, h / 2.0),
             )
             det = float(getattr(face, "det_score", 0.0))
+            light = float(getattr(quality, "illumination_mean", 0.0))
+            hint = ("too_dark" if light < 75 else "too_bright" if light > 185 else
+                    "blur" if getattr(quality, "sharp_score", 1.0) < 0.35 else "")
             obs = Observation(
                 t=t, frame_id=frame_id, face_count=1, det_score=det,
                 quality=float(quality.score), height_frac=height_frac,
-                illumination=float(getattr(quality, "illumination_mean", 0.0)), framing=framing,
+                illumination=light, framing=framing, quality_hint=hint,
+                face_box=(1.0 - x2 / w, y1 / h, 1.0 - x1 / w, y2 / h),
             )
             pose = pose_from_5pt(getattr(face, "kps", None))
             emb = getattr(face, "normed_embedding", None)
@@ -151,6 +158,8 @@ def run_session(
 ) -> SessionOutcome:
     failures = 0
     frame_id = 0
+    last_frame = None
+    stale = 0
     while True:
         if should_stop():
             collector.cancel()
@@ -159,13 +168,11 @@ def run_session(
             collector.cancel()
             return SessionOutcome("deadline")
         try:
-            ok, raw = cap.read()
+            raw = read_bgr_frame(cap)
         except Exception:
-            ok, raw = False, None
-        if not ok or raw is None:
+            raw = None
+        if raw is None:
             failures += 1
-            if isinstance(raw, np.ndarray):
-                raw.fill(0)
             if failures >= MAX_CAMERA_FAILURES:
                 collector.cancel()
                 return SessionOutcome("camera")
@@ -175,10 +182,23 @@ def run_session(
         frame_id += 1
         obs = None
         try:
+            fingerprint = zlib.crc32(memoryview(np.ascontiguousarray(raw)))
+            if fingerprint == last_frame:
+                stale += 1
+                if stale == 5:
+                    emit_feedback(collector._fb(False, "duplicate_frame"))
+                if stale >= MAX_CAMERA_FAILURES:
+                    collector.cancel()
+                    return SessionOutcome("camera")
+                sleep(0.05)
+                continue
+            stale = 0
+            last_frame = fingerprint
             if make_preview is not None:
                 emit_preview(make_preview(raw))
             obs = analyzer.observe(raw, now(), frame_id)
             fb = collector.feed(obs)
+            fb.face_box = obs.face_box
             emit_feedback(fb)
         finally:
             if obs is not None:
@@ -344,7 +364,8 @@ def _build_analyzer(config: CoverageConfig):
     log.info("Loading face model")
     app = FaceAnalysis(name="buffalo_l", root=str(models), providers=["CPUExecutionProvider"],
                        allowed_modules=["detection", "recognition"])
-    app.prepare(ctx_id=0, det_size=(320, 320))
+    # Enrollment can spend more on locating a small face than the live worker.
+    app.prepare(ctx_id=0, det_size=(512, 512))
     log.info("Loading liveness model")
     liveness = LivenessDetector(model_dir=str(live_dir), defer_heavy_models=True)
     liveness.reset_session()
@@ -363,6 +384,35 @@ def _load_window():
     if ui_dir not in sys.path:
         sys.path.insert(0, ui_dir)
     return importlib.import_module("coverage_enrollment_window").CoverageEnrollmentWindow
+
+
+def open_enrollment_camera(cv2, index, stop):
+    """A backend must actually deliver a valid frame before we start the scan."""
+    for backend in (cv2.CAP_DSHOW, cv2.CAP_MSMF):
+        if stop.is_set():
+            return None
+        cap = None
+        accepted = False
+        try:
+            cap = cv2.VideoCapture(index, backend)
+            if not cap.isOpened():
+                continue
+            configure_capture(cap, fps=15)
+            for _ in range(5):
+                if stop.is_set():
+                    break
+                frame = read_bgr_frame(cap)
+                if frame is not None:
+                    frame.fill(0)
+                    accepted = True
+                    return cap
+                stop.wait(0.06)
+        except (cv2.error, OSError):
+            log.debug("Enrollment camera backend %s was unavailable", backend, exc_info=True)
+        finally:
+            if not accepted:
+                release_capture(cap)
+    return None
 
 
 def self_test() -> int:
@@ -426,7 +476,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     QApplication = importlib.import_module("PyQt6.QtWidgets").QApplication
     CoverageEnrollmentWindow = _load_window()
 
-    config = CoverageConfig()
+    config = CoverageConfig.guided_webcam()
     qt_app = QApplication.instance() or QApplication(sys.argv)
     window = CoverageEnrollmentWindow()
     window.set_loading(True)
@@ -458,17 +508,12 @@ def main(argv: Optional[list[str]] = None) -> int:
             if stop.is_set():
                 window.result_signal.emit(False, "Enrollment canceled. Nothing was saved.")
                 return
-            cap = cv2.VideoCapture(args.camera, cv2.CAP_DSHOW)
-            if not cap.isOpened():
-                cap.release()
-                cap = cv2.VideoCapture(args.camera)
-            if not cap.isOpened():
-                window.result_signal.emit(False, "Camera unavailable. Close other camera apps and try again.")
+            cap = open_enrollment_camera(cv2, args.camera, stop)
+            if cap is None:
+                window.result_signal.emit(False, "Setup cancelled. Nothing was saved." if stop.is_set() else
+                                          "No camera frames. Close other camera apps or check Windows camera access, then try again.")
                 return
-            cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
-            cap.set(cv2.CAP_PROP_FPS, 15)
-            deadline = time.monotonic() + args.max_seconds if args.max_seconds > 0 else None
+            deadline = time.monotonic() + (args.max_seconds if args.max_seconds > 0 else DEFAULT_SESSION_SECONDS)
             outcome = run_session(
                 cap, analyzer, collector, emit_preview=emit_preview,
                 emit_feedback=window.feedback_signal.emit, should_stop=stop.is_set,
@@ -493,7 +538,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                         candidate.fill(0)
                         if previous is not None:
                             previous.fill(0)
-                        cap.release()
+                        release_capture(cap)
                         cap = None
                     if stop.is_set():
                         return False
@@ -525,8 +570,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             window.result_signal.emit(False, f"Enrollment failed: {exc}. Nothing was saved.")
         finally:
             collector.discard()
-            if cap is not None:
-                cap.release()
+            release_capture(cap)
             try:
                 if liveness is not None:
                     liveness.close()

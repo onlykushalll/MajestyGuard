@@ -77,6 +77,9 @@ REASON_TEXT = {
     "duplicate_embedding": "This view is already covered",
     "duplicate_frame": "Waiting for a fresh camera frame",
     "no_bucket": "Come back towards the centre, then turn slowly",
+    "too_dark": "Put a light in front of you, not behind you",
+    "too_bright": "Move away from direct light",
+    "blur": "Pause briefly so the camera can focus",
 }
 
 _BLUE = QColor(127, 178, 255)
@@ -114,6 +117,8 @@ class CoverageRing(QWidget):
         super().__init__(parent)
         self.setMinimumSize(220, 220)
         self._preview: Optional[QImage] = None
+        self._face_box = None
+        self._accepted = False
         self._fill: dict = {}
         self._progress = 0.0
         self._calibration = 0.0
@@ -136,6 +141,8 @@ class CoverageRing(QWidget):
         self.update()
 
     def set_feedback(self, fb) -> None:
+        self._face_box = getattr(fb, "face_box", None)
+        self._accepted = fb.accepted
         self._state = fb.state
         self._fill = dict(getattr(fb, "fill", {}) or {})
         self._progress = float(fb.progress)
@@ -219,7 +226,14 @@ class CoverageRing(QWidget):
         if img is not None and not img.isNull():
             scale = max(cam_r * 2 / img.width(), cam_r * 2 / img.height())
             dw, dh = img.width() * scale, img.height() * scale
-            p.drawImage(QRectF(cx - dw / 2, cy - dh / 2, dw, dh), img)
+            x, y = cx - dw / 2, cy - dh / 2
+            p.drawImage(QRectF(x, y, dw, dh), img)
+            if self._face_box is not None:
+                x1, y1, x2, y2 = self._face_box
+                box = QRectF(x + x1 * dw, y + y1 * dh, (x2 - x1) * dw, (y2 - y1) * dh)
+                p.setPen(QPen(_GREEN if self._accepted else QColor("#E4EEF7"), 2.0))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawRoundedRect(box, 8, 8)
         p.restore()
 
     def _paint_center_ring(self, p: QPainter, cx: float, cy: float, cam_r: float) -> None:
@@ -418,11 +432,15 @@ class CoverageEnrollmentWindow(QWidget):
         if fb.state == "calibrating":
             self.title.setText("Look straight at the camera")
             self.hint.setText(REASON_TEXT.get(fb.reason, "Hold still for a moment"))
+            self.evidence.setText("Face located" if fb.face_box else "")
         elif fb.state == "collecting":
             self.phase.setText("02   /   VIEW COVERAGE")
             fills = list(fb.fill.values())
-            self.evidence.setText(f"{fb.total} accepted views   |   {sum(v >= 1 for v in fills)} of "
-                                  f"{len(fills)} required angles covered" if fills else "")
+            evidence = (f"{fb.total} accepted views   |   {sum(v >= 1 for v in fills)} of "
+                        f"{len(fills)} angles covered") if fills else ""
+            if fb.face_box and not fb.accepted and evidence:
+                evidence = "Face located  /  " + evidence
+            self.evidence.setText(evidence)
             self.title.setText(CUE_TEXT.get(fb.cue, CUE_TEXT[""]))
             self.hint.setText("" if fb.accepted else REASON_TEXT.get(fb.reason, ""))
         elif fb.state == "complete":

@@ -22,6 +22,7 @@ def test_cold_start_camera_time_excludes_idle_wait(monkeypatch):
     daemon._stop.is_set.return_value = False
     daemon._current_idle_timeout.return_value = 60
     daemon._start_idle_probe.side_effect = lambda **kw: MajestyGuardDaemon._start_idle_probe(daemon, **kw)
+    daemon._idle_probe_is_current.side_effect = lambda epoch: MajestyGuardDaemon._idle_probe_is_current(daemon, epoch)
     monkeypatch.setattr(daemon_main, "WHCDF_IPC_ENABLED", False)
     monkeypatch.setattr(daemon_main, "SERVICE_IPC_ENABLED", False)
     monkeypatch.setattr(daemon_main, "CMDServer", Mock())
@@ -36,7 +37,7 @@ def test_cold_start_camera_time_excludes_idle_wait(monkeypatch):
     assert daemon._cold_start_ms == {
         "model_load": 400, "warmup": 200, "camera_open": 300, "total": 900,
     }
-    daemon._open_camera.assert_called_once_with()
+    assert daemon._open_camera.call_args.kwargs['max_attempts'] == 2
 
 
 def test_late_idle_opens_camera_during_warmup_but_never_scans_early(monkeypatch):
@@ -51,6 +52,7 @@ def test_late_idle_opens_camera_during_warmup_but_never_scans_early(monkeypatch)
     daemon._stop = threading.Event()
     daemon._current_idle_timeout.return_value = 60
     daemon._start_idle_probe.side_effect = lambda **kw: MajestyGuardDaemon._start_idle_probe(daemon, **kw)
+    daemon._idle_probe_is_current.side_effect = lambda epoch: MajestyGuardDaemon._idle_probe_is_current(daemon, epoch)
     monkeypatch.setattr(daemon_main, "CMDServer", Mock())
     monkeypatch.setattr(daemon_main, "get_idle_seconds", lambda: 65)
     monkeypatch.setattr(daemon_main, "SERVICE_IPC_ENABLED", False)
@@ -59,7 +61,7 @@ def test_late_idle_opens_camera_during_warmup_but_never_scans_early(monkeypatch)
     def warm():
         assert camera_open.wait(2)
         warm_done.set()
-    def opening():
+    def opening(**_options):
         camera_open.set()
         return True
     def broadcast(name, **kw):

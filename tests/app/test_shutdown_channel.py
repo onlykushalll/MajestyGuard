@@ -90,7 +90,7 @@ raise SystemExit(0 if completed else 1)
         assert record.is_file()
         supervisor = Supervisor(tmp_path, Path(sys.executable), tmp_path / "settings.json")
         supervisor._process = child
-        assert supervisor.quit_protection()
+        assert supervisor.quit_protection(), supervisor.control_note()
         assert child.poll() == 0
     finally:
         if child.poll() is None:

@@ -60,6 +60,72 @@ def test_idle_owner_probe_is_short_and_separate_from_locked_verification():
     assert daemon_main.SOFT_LOCK_VERIFY_WINDOW_SECONDS == 15.0
 
 
+def test_stalled_probe_open_locks_only_while_idle_and_discards_late_camera(monkeypatch, tmp_path):
+    monkeypatch.setattr(daemon_main, "_MG_STATE_DIR", tmp_path)
+    monkeypatch.setattr(daemon_main.audit_log, "record", Mock())
+    idle = [0]
+    monkeypatch.setattr(daemon_main, "get_idle_seconds", lambda: idle[0])
+    daemon = _bare_daemon()
+    daemon._current_idle_timeout = lambda: 60
+    daemon._launch_ui = Mock()
+    daemon._release_camera = Mock()
+    daemon._loop_stall_guard = Mock()
+    daemon._loop_stall_guard.stalled_for.return_value = daemon_main.LOOP_STALL_S + 1
+    entered, resume = threading.Event(), threading.Event()
+
+    def open_camera(**options):
+        assert options['max_attempts'] == 2
+        entered.set()
+        return resume.wait(3)
+
+    daemon._open_camera = open_camera
+    worker = threading.Thread(target=daemon._start_idle_probe)
+    worker.start()
+    try:
+        assert entered.wait(2)
+        assert not daemon._lock_if_loop_stalled_and_idle()
+        idle[0] = 120
+        assert daemon._lock_if_loop_stalled_and_idle()
+        assert daemon.state == State.SOFT_LOCK
+        assert (tmp_path / "lock_state.txt").read_text().strip() == "LOCKED"
+    finally:
+        resume.set()
+        worker.join(3)
+    assert not worker.is_alive()
+    assert [name for name, _ in daemon.ipc.states] == ["idle_detected", "locked_passive"]
+    assert daemon._idle_check_deadline == 0
+    daemon._release_camera.assert_called_once_with()
+
+
+@pytest.mark.parametrize("probe_active", [True, False])
+def test_stall_guard_distinguishes_active_probe_from_unrelated_scanning(monkeypatch, tmp_path, probe_active):
+    monkeypatch.setattr(daemon_main, "_MG_STATE_DIR", tmp_path)
+    monkeypatch.setattr(daemon_main.audit_log, "record", Mock())
+    monkeypatch.setattr(daemon_main, "get_idle_seconds", lambda: 120)
+    daemon = _bare_daemon()
+    daemon.state = State.SCANNING
+    daemon._current_idle_timeout = lambda: 60
+    daemon._idle_check_deadline = 100.0 if probe_active else 0.0
+    daemon._loop_stall_guard = Mock()
+    daemon._loop_stall_guard.stalled_for.return_value = daemon_main.LOOP_STALL_S + 1
+    assert daemon._lock_if_loop_stalled_and_idle() is probe_active
+    assert daemon.state == (State.SOFT_LOCK if probe_active else State.SCANNING)
+
+
+def test_stall_guard_rechecks_the_heartbeat_before_committing(monkeypatch, tmp_path):
+    monkeypatch.setattr(daemon_main, "_MG_STATE_DIR", tmp_path)
+    monkeypatch.setattr(daemon_main, "get_idle_seconds", lambda: 120)
+    daemon = _bare_daemon()
+    daemon.state = State.SCANNING
+    daemon._idle_check_deadline = 100.0
+    daemon._current_idle_timeout = lambda: 60
+    daemon._loop_stall_guard = Mock()
+    daemon._loop_stall_guard.stalled_for.side_effect = [daemon_main.LOOP_STALL_S + 1, 0]
+    assert not daemon._lock_if_loop_stalled_and_idle()
+    assert daemon.state == State.SCANNING
+    assert not (tmp_path / "lock_state.txt").exists()
+
+
 @pytest.mark.parametrize("state", [State.IDLE, State.SCANNING, State.ACTIVE, State.CAMERA_UNAVAILABLE])
 def test_manual_lock_skips_probe_and_goes_straight_to_passive_overlay(monkeypatch, tmp_path, state):
     from session_monitor import SessionEvent
@@ -175,7 +241,7 @@ def test_idle_probe_never_announces_scanning_after_camera_fault(monkeypatch, tmp
     monkeypatch.setattr(daemon_main, "_MG_STATE_DIR", tmp_path)
     daemon = _bare_daemon()
     daemon._launch_ui = lambda: None
-    def unavailable():
+    def unavailable(**_options):
         assert (tmp_path / "lock_state.txt").read_text(encoding="utf-8").strip() == "VERIFYING"
         daemon._enter_soft_lock("camera_unavailable")
         daemon.ipc.broadcast_state("camera_fault")

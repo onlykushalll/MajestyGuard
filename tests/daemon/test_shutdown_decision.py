@@ -101,7 +101,7 @@ def test_inflight_camera_probe_denies_shutdown_until_probe_completes(monkeypatch
     daemon.ipc = Mock()
     entered, release = threading.Event(), threading.Event()
 
-    def open_camera():
+    def open_camera(**_options):
         entered.set()
         assert release.wait(3)
         return True

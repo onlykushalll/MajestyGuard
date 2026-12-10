@@ -927,16 +927,25 @@ class MajestyGuardDaemon:
         *,
         max_attempts: int = CAMERA_RETRY_ATTEMPTS,
         retry_delay_s: float = CAMERA_RETRY_DELAY_S,
+        probe_epoch: int | None = None,
     ) -> bool:
+        def superseded():
+            return probe_epoch is not None and not self._idle_probe_is_current(probe_epoch)
+
         self._release_camera()
         health = self._camera_health_tracker()
         max_attempts = max(1, max_attempts)
         for attempt in range(1, max_attempts + 1):
             log.info("Opening camera index %d (attempt %d/%d)", CAMERA_INDEX, attempt, max_attempts)
             for backend in health.backends():
+                if superseded():
+                    return False
                 cap = None
                 try:
                     cap = self._new_capture(backend)
+                    if superseded():
+                        release_capture(cap)
+                        return False
                     if cap.isOpened():
                         self._adopt_camera(cap, backend)
                         return True
@@ -946,7 +955,14 @@ class MajestyGuardDaemon:
                     self._cap = None
                 release_capture(cap)
             if attempt < max_attempts and retry_delay_s > 0:
-                time.sleep(retry_delay_s)
+                if superseded():
+                    return False
+                if probe_epoch is None:
+                    time.sleep(retry_delay_s)
+                else:
+                    self._loop_wake.wait(retry_delay_s)
+        if superseded():
+            return False
         self._last_camera_retry_at = time.monotonic()
         health.record_open_failure(f"after {max_attempts} attempt(s)")
         log.error(
@@ -1038,21 +1054,31 @@ class MajestyGuardDaemon:
             and time.monotonic() < getattr(self, "_soft_lock_release_grace_until", 0.0)
         ):
             return False  # just unlocked: same grace the loop gives, so a fresh unlock is not undone
+        idle_timeout = self._current_idle_timeout()
         if not should_idle_lock_while_stalled(
             stalled_for_s=stalled_for,
             threshold_s=LOOP_STALL_S,
-            state_can_idle_lock=self.state in (State.ACTIVE, State.CAMERA_UNAVAILABLE),
+            state_can_idle_lock=self._stall_guard_can_lock(),
             idle_seconds=idle_seconds,
-            idle_timeout_s=self._current_idle_timeout(),
+            idle_timeout_s=idle_timeout,
         ):
             return False
         with self._state_gate().lock:
-            if self.state not in (State.ACTIVE, State.CAMERA_UNAVAILABLE):
-                return False  # the loop (or an event) got there first
+            if (not self._stall_guard_can_lock() or guard.stalled_for() < LOOP_STALL_S
+                    or get_idle_seconds() < idle_timeout):
+                return False  # the loop resumed, the user returned, or state changed
             log.warning("[Guard] main loop stalled %.0fs and input idle %.0fs - soft-locking", stalled_for, idle_seconds)
             audit_log.record("loop_stalled", stalled_s=round(stalled_for, 1))
             self._enter_soft_lock(f"loop_stalled_idle_{idle_seconds:.0f}s")
+            self._loop_wake.set()
         return True
+
+    def _stall_guard_can_lock(self) -> bool:
+        if self.state in (State.ACTIVE, State.CAMERA_UNAVAILABLE):
+            return True
+        return (self.state in (State.IDLE, State.SCANNING)
+                and (getattr(self, "_idle_probe_starting", False)
+                     or getattr(self, "_idle_check_deadline", 0.0) > 0.0))
 
     def _drain_session_events(self) -> None:
         while True:
@@ -1534,30 +1560,47 @@ class MajestyGuardDaemon:
     def _start_idle_probe(self, *, ready=None) -> tuple[float, float]:
         gate = self._state_gate()
         with gate.lock:
-            if self.state == State.SHUTTING_DOWN:
+            if self.state not in (State.IDLE, State.SCANNING) or self._stop.is_set():
                 now = time.perf_counter()
                 return now, now
+            epoch = gate.epoch
             self._idle_probe_starting = True
         try:
-            self._start_attempt("idle_probe")
-            self._publish_lock_marker("VERIFYING")
-            self._set_idle_check_phase("STARTING_UI")
-            self._launch_ui()
-            self.ipc.broadcast_state("idle_detected", detail="System Idle Detected")
-            self._set_idle_check_phase("CAMERA_OPENING")
+            with gate.lock:
+                if not self._idle_probe_is_current(epoch):
+                    now = time.perf_counter()
+                    return now, now
+                self._start_attempt("idle_probe")
+                self._publish_lock_marker("VERIFYING")
+                self._set_idle_check_phase("STARTING_UI")
+                self._launch_ui()
+                self.ipc.broadcast_state("idle_detected", detail="System Idle Detected")
+                self._set_idle_check_phase("CAMERA_OPENING")
+                self._loop_guard().beat()
             started = time.perf_counter()
-            opened = self._open_camera()
+            opened = self._open_camera(max_attempts=min(2, CAMERA_RETRY_ATTEMPTS),
+                                       retry_delay_s=min(0.5, CAMERA_RETRY_DELAY_S), probe_epoch=epoch)
             ended = time.perf_counter()
             if ready is not None:
                 ready()
             if opened:
-                self._idle_check_deadline = time.monotonic() + IDLE_OWNER_PROBE_SECONDS
-                self._set_idle_check_phase("PROBING")
-                self.ipc.broadcast_state("scanning", detail="Verifying...")
+                with gate.lock:
+                    if self._idle_probe_is_current(epoch):
+                        self._idle_check_deadline = time.monotonic() + IDLE_OWNER_PROBE_SECONDS
+                        self._set_idle_check_phase("PROBING")
+                        self.ipc.broadcast_state("scanning", detail="Verifying...")
+                        return started, ended
+                self._release_camera()
             return started, ended
         finally:
             with gate.lock:
                 self._idle_probe_starting = False
+
+    def _idle_probe_is_current(self, epoch: int) -> bool:
+        gate = self._state_gate()
+        with gate.lock:
+            return (gate.epoch == epoch and self.state in (State.IDLE, State.SCANNING)
+                    and not self._stop.is_set())
 
     def _handle_passive_soft_lock(self) -> None:
         now = time.monotonic()

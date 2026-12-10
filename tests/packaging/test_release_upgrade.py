@@ -1,6 +1,7 @@
 """Opt-in private binary check. Use a disposable VM with a local MGReleaseTest user.
 
-Set MG_TEST_SIGNED_UPGRADE=1, MG_SETUP_014 and MG_SETUP_015 inside the guest.
+Set MG_TEST_SIGNED_UPGRADE=1, MG_SETUP_019, MG_UPDATE_019_TO_0110, and
+MG_SETUP_0110 inside the guest.
 There is no download, elevation, startup opt-in, or application launch.
 """
 import ctypes
@@ -15,13 +16,14 @@ import pytest
 
 
 _HASHES = {
-    "0.1.4": "230ffcfc1642f5c7ae0c385cc12fe3b9d30f1d37ba1c8ab522caada726feaf52",
-    "0.1.5": "546ed651c08322173c71c277650cdc1f425946d4941c150b1f1f74c716f5bafc",
+    "MG_SETUP_019": "7dd5f01c976601b1f0a4f5a96756ba37ec0811e06f6b164b70b4952b819ce986",
+    "MG_UPDATE_019_TO_0110": "d34cf24374e75b0e1f86b1ada9497d557d0d8224f5b08583cf0ab9f2e066fb53",
+    "MG_SETUP_0110": "8a7f01375c4c0de5c288ebcb2c4af4964831c4b909f1c38af4582424d431eaa7",
 }
 
 
 @pytest.mark.skipif(sys.platform != "win32" or os.getenv("MG_TEST_SIGNED_UPGRADE") != "1",
-                    reason="needs two private installers and an opted-in disposable Windows guest")
+                    reason="needs the three private artifacts and an opted-in disposable Windows guest")
 def test_exact_private_release_upgrade():
     import winreg
 
@@ -37,11 +39,11 @@ def test_exact_private_release_upgrade():
         ("Oracle Corporation", "VirtualBox"), ("VMware, Inc.", "VMware Virtual Platform"),
     }, "Refusing to install outside a recognized virtual machine"
     setups = {}
-    for version, digest in _HASHES.items():
-        path = Path(os.environ["MG_SETUP_" + version.replace(".", "")]).resolve(strict=True)
+    for variable, digest in _HASHES.items():
+        path = Path(os.environ[variable]).resolve(strict=True)
         with path.open("rb") as file:
             assert hashlib.file_digest(file, "sha256").hexdigest() == digest
-        setups[version] = path
+        setups[variable] = path
 
     local = Path(os.environ["LOCALAPPDATA"])
     programs = Path(os.environ["APPDATA"]) / "Microsoft/Windows/Start Menu/Programs"
@@ -56,24 +58,47 @@ def test_exact_private_release_upgrade():
             pass
 
     silent = ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]
-    def install(version):
-        subprocess.run([str(setups[version]), "/SP-", *silent], check=True, timeout=900)
+    names = ("MajestyGuard", "MajestyGuardDaemon", "MajestyGuardUI")
+
+    def install(setup, version):
+        subprocess.run([str(setups[setup]), "/SP-", *silent], check=True, timeout=900)
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as handle:
             assert winreg.QueryValueEx(handle, "DisplayVersion")[0] == version
         assert shortcut.is_file() and not startup.exists()
-        for name in ("MajestyGuard", "MajestyGuardDaemon", "MajestyGuardUI"):
+        for name in names:
             assert (folder / name / (name + ".exe")).is_file()
 
+    def force_reject_small_update():
+        result = subprocess.run([str(setups["MG_UPDATE_019_TO_0110"]), "/SP-", *silent], timeout=900)
+        assert result.returncode != 0
+
+    def installed_binary_hashes():
+        result = {}
+        for name in names:
+            with (folder / name / (name + ".exe")).open("rb") as stream:
+                result[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+        return result
+
     assert_unregistered()
-    install("0.1.4")
+    force_reject_small_update()
+    assert_unregistered()
+    install("MG_SETUP_019", "0.1.9")
     assert not data.exists()
     data.mkdir()
-    sample = data / "settings.json"
-    sample.write_bytes(b'{"fixture":true}')
-    install("0.1.5")
-    assert sample.read_bytes() == b'{"fixture":true}'
+    samples = {"settings.json": b'{"fixture":true}', "biometric.mgd": b"not a real face profile"}
+    for name, content in samples.items():
+        (data / name).write_bytes(content)
+    install("MG_UPDATE_019_TO_0110", "0.1.10")
+    upgraded = installed_binary_hashes()
+    assert all((data / name).read_bytes() == content for name, content in samples.items())
+    force_reject_small_update()
+    install("MG_SETUP_0110", "0.1.10")
+    assert installed_binary_hashes() == upgraded
     uninstaller, = folder.glob("unins*.exe")
     subprocess.run([str(uninstaller), *silent], check=True, timeout=900)
     assert_unregistered()
     assert not shortcut.exists() and not startup.exists() and not (folder / "MajestyGuard/MajestyGuard.exe").exists()
-    assert sample.read_bytes() == b'{"fixture":true}'
+    assert all((data / name).read_bytes() == content for name, content in samples.items())
+    install("MG_SETUP_0110", "0.1.10")
+    assert installed_binary_hashes() == upgraded
+    assert all((data / name).read_bytes() == content for name, content in samples.items())

@@ -124,6 +124,22 @@ def test_camera_open_success_recovers_from_camera_unavailable(monkeypatch):
     assert daemon.ipc.states[-1][0] == "idle"
 
 
+@pytest.mark.parametrize("opened", [True, False])
+def test_background_camera_retry_cannot_change_a_newer_privacy_lock(monkeypatch, tmp_path, opened):
+    monkeypatch.setattr(daemon_main, "_MG_STATE_DIR", tmp_path)
+    daemon = _bare_daemon(State.CAMERA_UNAVAILABLE)
+    daemon._camera_fault_active = True
+    cap = FakeCap(opened=opened)
+    def finish_open(_backend):
+        daemon._enter_soft_lock("loop_stalled_idle_60s")
+        return cap
+    monkeypatch.setattr(daemon, "_new_capture", finish_open)
+    daemon._retry_unavailable_camera()
+    assert cap.released and daemon._cap is None and daemon._camera_fault_active
+    assert [state for state, _ in daemon.ipc.states] == ["locked_passive"]
+    assert daemon.state is State.SOFT_LOCK
+
+
 def test_camera_unavailable_requires_three_consecutive_read_failures():
     daemon = _bare_daemon(State.ACTIVE)
     cap = FakeCap(opened=True)

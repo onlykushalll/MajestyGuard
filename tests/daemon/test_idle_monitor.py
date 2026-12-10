@@ -1,5 +1,30 @@
 """Tests for 32-bit tick overflow and wraparound in idle_monitor."""
 import ctypes
+from types import SimpleNamespace
+
+import pytest
+
+
+@pytest.mark.parametrize("module_name", ["idle_monitor", "mg_monitor"])
+@pytest.mark.parametrize("failed_call", ["missing_api", "denied", "input_exception", "tick_exception"])
+def test_idle_query_failure_does_not_claim_idle_or_stop_either_worker(monkeypatch, module_name, failed_call):
+    from importlib import import_module
+
+    measure = import_module(module_name).get_idle_seconds
+
+    def fail(*_):
+        raise OSError("Idle clock unavailable")
+
+    if failed_call == "missing_api":
+        monkeypatch.delattr(ctypes, "windll", raising=False)
+    else:
+        api = SimpleNamespace(
+            user32=SimpleNamespace(GetLastInputInfo=fail if failed_call == "input_exception"
+                                   else lambda *_: failed_call != "denied"),
+            kernel32=SimpleNamespace(GetTickCount=fail),
+        )
+        monkeypatch.setattr(ctypes, "windll", api, raising=False)
+    assert measure() == 0.0
 
 
 def test_get_idle_seconds_handles_signed_dword_overflow_and_wraparound(monkeypatch):

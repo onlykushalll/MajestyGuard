@@ -26,6 +26,7 @@ _ROOT_FOR_IMPORTS = str(pathlib.Path(__file__).resolve().parents[1])
 if _ROOT_FOR_IMPORTS not in sys.path:
     sys.path.append(_ROOT_FOR_IMPORTS)
 from app import process_identity  # stdlib + ctypes only; keeps this process tiny
+from daemon.idle_monitor import get_idle_seconds
 
 log = logging.getLogger("majestyguard.monitor")
 logging.basicConfig(
@@ -58,27 +59,6 @@ IDLE_CHECK_RESULT_FILE = _MG_STATE_DIR / "idle_check_result.txt"
 
 
 # ── Idle detection (ctypes, no pywin32) ────────────────────────────────────
-
-class LASTINPUTINFO(ctypes.Structure):
-    _fields_ = [
-        ("cbSize", ctypes.wintypes.UINT),
-        ("dwTime", ctypes.wintypes.DWORD),
-    ]
-
-
-def get_idle_seconds() -> float:
-    """Seconds since last keyboard/mouse input (safe across 24.8d/49.7d DWORD wraparound)."""
-    info = LASTINPUTINFO()
-    info.cbSize = ctypes.sizeof(LASTINPUTINFO)
-    if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info)):
-        return 0.0
-    tick = int(ctypes.windll.kernel32.GetTickCount()) & 0xFFFFFFFF
-    last = int(info.dwTime) & 0xFFFFFFFF
-    elapsed_ms = (tick - last) & 0xFFFFFFFF
-    if elapsed_ms > 0x7FFFFFFF:
-        return 0.0
-    return float(elapsed_ms) / 1000.0
-
 
 def read_idle_timeout() -> float:
     """Read MG_IDLE_TIMEOUT from environment, clamped to 3-1800s."""

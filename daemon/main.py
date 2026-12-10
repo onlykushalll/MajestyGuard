@@ -849,15 +849,7 @@ class MajestyGuardDaemon:
     def _adopt_camera(self, cap, backend: str) -> None:
         self._cap = cap
         self._camera_read_failures = 0
-        configure_capture(cap, fps=TARGET_FPS)
         self._last_camera_retry_at = time.monotonic()
-        log.info(
-            "Camera opened (%s): %dx%d @ %.1f FPS",
-            backend,
-            self._cap.get(cv2.CAP_PROP_FRAME_WIDTH),
-            self._cap.get(cv2.CAP_PROP_FRAME_HEIGHT),
-            self._cap.get(cv2.CAP_PROP_FPS),
-        )
         self._camera_health_tracker().record_open_success(backend)
         self._clear_camera_fault()
         if self.state == State.CAMERA_UNAVAILABLE:
@@ -927,11 +919,16 @@ class MajestyGuardDaemon:
         *,
         max_attempts: int = CAMERA_RETRY_ATTEMPTS,
         retry_delay_s: float = CAMERA_RETRY_DELAY_S,
-        probe_epoch: int | None = None,
+        expected_epoch: int | None = None,
     ) -> bool:
-        def superseded():
-            return probe_epoch is not None and not self._idle_probe_is_current(probe_epoch)
+        gate = self._state_gate()
 
+        def superseded():
+            with gate.lock:
+                return expected_epoch is not None and (gate.epoch != expected_epoch or self._stop.is_set())
+
+        if superseded():
+            return False
         self._release_camera()
         health = self._camera_health_tracker()
         max_attempts = max(1, max_attempts)
@@ -947,8 +944,16 @@ class MajestyGuardDaemon:
                         release_capture(cap)
                         return False
                     if cap.isOpened():
-                        self._adopt_camera(cap, backend)
-                        return True
+                        # Driver configuration can block, so never do it under the state gate.
+                        configure_capture(cap, fps=TARGET_FPS)
+                        width = cap.get(cv2.CAP_PROP_FRAME_WIDTH)
+                        height = cap.get(cv2.CAP_PROP_FRAME_HEIGHT)
+                        fps = cap.get(cv2.CAP_PROP_FPS)
+                        with gate.lock:
+                            if not superseded():
+                                self._adopt_camera(cap, backend)
+                                log.info("Camera opened (%s): %dx%d @ %.1f FPS", backend, width, height, fps)
+                                return True
                 except (cv2.error, OSError) as exc:
                     log.warning("[Camera] %s could not open/configure the device: %s", backend, exc)
                 if self._cap is cap:
@@ -957,22 +962,31 @@ class MajestyGuardDaemon:
             if attempt < max_attempts and retry_delay_s > 0:
                 if superseded():
                     return False
-                if probe_epoch is None:
+                if expected_epoch is None:
                     time.sleep(retry_delay_s)
                 else:
                     self._loop_wake.wait(retry_delay_s)
-        if superseded():
-            return False
-        self._last_camera_retry_at = time.monotonic()
-        health.record_open_failure(f"after {max_attempts} attempt(s)")
-        log.error(
-            "[Camera] unavailable after %d attempt(s): %s (next retry in %.0fs)",
-            max_attempts,
-            health.diagnosis().overlay_text(),
-            health.seconds_until_retry(),
-        )
-        self._enter_camera_fault()
+        with gate.lock:
+            if superseded():
+                return False
+            self._last_camera_retry_at = time.monotonic()
+            health.record_open_failure(f"after {max_attempts} attempt(s)")
+            log.error(
+                "[Camera] unavailable after %d attempt(s): %s (next retry in %.0fs)",
+                max_attempts,
+                health.diagnosis().overlay_text(),
+                health.seconds_until_retry(),
+            )
+            self._enter_camera_fault()
         return False
+
+    def _retry_unavailable_camera(self) -> None:
+        gate = self._state_gate()
+        with gate.lock:
+            if self.state != State.CAMERA_UNAVAILABLE or not self._camera_health_tracker().ready_to_retry():
+                return
+            epoch = gate.epoch
+        self._open_camera(max_attempts=1, retry_delay_s=0, expected_epoch=epoch)
 
     def _release_camera(self) -> None:
         cap, self._cap = self._cap, None
@@ -1460,8 +1474,7 @@ class MajestyGuardDaemon:
                 if self._maybe_enter_soft_lock_for_input_idle():
                     self._pace(loop_start)
                     continue
-                if self._camera_health_tracker().ready_to_retry():
-                    self._open_camera(max_attempts=1, retry_delay_s=0)
+                self._retry_unavailable_camera()
                 self._loop_wake.wait(0.5)
                 continue
             if self._maybe_enter_soft_lock_for_input_idle():
@@ -1579,7 +1592,7 @@ class MajestyGuardDaemon:
                 self._loop_guard().beat()
             started = time.perf_counter()
             opened = self._open_camera(max_attempts=min(2, CAMERA_RETRY_ATTEMPTS),
-                                       retry_delay_s=min(0.5, CAMERA_RETRY_DELAY_S), probe_epoch=epoch)
+                                       retry_delay_s=min(0.5, CAMERA_RETRY_DELAY_S), expected_epoch=epoch)
             ended = time.perf_counter()
             if ready is not None:
                 ready()
@@ -2808,6 +2821,40 @@ def _configure_logging() -> None:
     )
 
 
+def _record_process_exit() -> None:
+    """Never clear crash recovery state based only on a Windows lock request."""
+    try:
+        state = getattr(_ACTIVE_DAEMON, "state", None)
+        clean = getattr(_ACTIVE_DAEMON, "_is_tearing_down", False) or state is State.SHUTTING_DOWN
+        marker = _MG_STATE_DIR / "lock_state.txt"
+        try:
+            marked_locked = marker.read_text(encoding="utf-8").strip().upper() == "LOCKED"
+        except FileNotFoundError:
+            marked_locked = False
+        except (OSError, UnicodeError):
+            marked_locked = True
+        protected = (marked_locked or _lock_state_for_exit(state)
+                     or os.environ.get("MG_FORCE_LOCK_STARTUP") == "1")
+        if protected and not clean and windows_session_locked() is not True:
+            # Retain the identity as well: recovery must know which process owned the lock.
+            _atomic_write_file(marker, "LOCKED\n")
+            if LOCK_ENABLED:
+                lock_workstation()
+                if windows_session_locked() is not True:
+                    return
+            else:
+                return
+        _atomic_write_file(marker, "UNLOCKED\n")
+        for name in ("daemon.pid", _IDENTITY_RECORD):
+            (_MG_STATE_DIR / name).unlink(missing_ok=True)
+    except Exception:
+        log.exception("Could not finish protection exit handling")
+
+
+def _lock_state_for_exit(state: State | None) -> bool:
+    return state in (State.SOFT_LOCK, State.SOCIAL_LOCK, State.HOSTILE_LOCK, State.SYSTEM_LOCKED)
+
+
 def main() -> None:
     global _ACTIVE_DAEMON
     _configure_logging()
@@ -2855,68 +2902,7 @@ if __name__ == "__main__":
     if _hwnd_console:
         ctypes.windll.user32.ShowWindow(_hwnd_console, 0)  # SW_HIDE
 
-    import atexit as _atexit
-    def _emergency_unlock():
-        """Write UNLOCKED on any unhandled exit so monitor stops relaunching a broken daemon.
-        If we crash while locked, call LockWorkStation() to secure the system using Windows Lock.
-        """
-        try:
-            _state_dir = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local"))) / "MajestyGuard"
-            _state_dir.mkdir(parents=True, exist_ok=True)
-            
-            # Read current lock state to see if it was locked
-            lock_file = _state_dir / "lock_state.txt"
-            was_locked_in_file = False
-            if lock_file.exists():
-                was_locked_in_file = lock_file.read_text(encoding="utf-8").strip() == "LOCKED"
-            
-            # Write UNLOCKED so monitor stops relaunching
-            lock_file.write_text("UNLOCKED\n", encoding="utf-8")
-            (_state_dir / "daemon.pid").unlink(missing_ok=True)
-            (_state_dir / _IDENTITY_RECORD).unlink(missing_ok=True)
-            
-            # Check if this was a clean exit
-            is_clean_teardown = False
-            state_was_locked = False
-            if _ACTIVE_DAEMON is not None:
-                is_clean_teardown = (getattr(_ACTIVE_DAEMON, "_is_tearing_down", False)
-                                     or _ACTIVE_DAEMON.state is State.SHUTTING_DOWN)
-                state_was_locked = _ACTIVE_DAEMON.state in (
-                    State.SOFT_LOCK, State.SOCIAL_LOCK, State.HOSTILE_LOCK, State.SYSTEM_LOCKED
-                )
-            
-            force_lock_startup = os.environ.get("MG_FORCE_LOCK_STARTUP") == "1"
-            
-            should_lock = False
-            if not is_clean_teardown:
-                if was_locked_in_file or force_lock_startup or state_was_locked:
-                    should_lock = True
-            
-            if should_lock:
-                if not LOCK_ENABLED:
-                    log.warning("LOCK SUPPRESSED on abnormal exit (set MG_ENABLE_LOCK=1 to enable real locking)")
-                else:
-                    # Restore taskbar so user can enter credentials on Windows lock screen
-                    hwnd = ctypes.windll.user32.FindWindowW("Shell_TrayWnd", None)
-                    if hwnd:
-                        ctypes.windll.user32.ShowWindow(hwnd, 5)  # SW_SHOW
-                    hwnd2 = ctypes.windll.user32.FindWindowW("Shell_SecondaryTrayWnd", None)
-                    if hwnd2:
-                        ctypes.windll.user32.ShowWindow(hwnd2, 5)
-                    # Call Windows lock
-                    if not ctypes.windll.user32.LockWorkStation():
-                        log.error(
-                            "[EmergencyUnlock] LockWorkStation FAILED on abnormal "
-                            "exit (GetLastError=%d) - system may NOT be locked "
-                            "despite an active lock state.",
-                            ctypes.windll.kernel32.GetLastError(),
-                        )
-        except Exception:
-            log.error(
-                "[EmergencyUnlock] fail-safe lock attempt raised an exception",
-                exc_info=True,
-            )
-
-    _atexit.register(_emergency_unlock)
+    import atexit
+    atexit.register(_record_process_exit)
 
     main()

@@ -55,13 +55,15 @@ def get_idle_seconds() -> float:
     """Return seconds since the last local keyboard or mouse input.
     Uses unsigned 32-bit modular arithmetic to prevent signed c_int overflow
     after 24.85 days of uptime and 49.7-day DWORD wraparound."""
-    if not hasattr(ctypes, "windll"):
-        return 0.0
     info = LASTINPUTINFO()
     info.cbSize = ctypes.sizeof(LASTINPUTINFO)
-    if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info)):
+    try:
+        if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info)):
+            return 0.0
+        tick = int(ctypes.windll.kernel32.GetTickCount()) & 0xFFFFFFFF
+    except (AttributeError, OSError, ValueError, TypeError, ctypes.ArgumentError):
+        # Unavailable input telemetry is not evidence that the user is idle.
         return 0.0
-    tick = int(ctypes.windll.kernel32.GetTickCount()) & 0xFFFFFFFF
     last = int(info.dwTime) & 0xFFFFFFFF
     elapsed_ms = (tick - last) & 0xFFFFFFFF
     if elapsed_ms > 0x7FFFFFFF:

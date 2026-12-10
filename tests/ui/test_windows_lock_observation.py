@@ -62,6 +62,21 @@ def test_accepted_request_notifies_daemon_without_releasing_overlay(overlay):
     assert overlay._told == ["daemon"]
 
 
+def test_widget_tab_fallback_requires_two_completed_taps(overlay):
+    from PyQt6.QtCore import QEvent, Qt
+    from PyQt6.QtGui import QKeyEvent
+
+    down = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Tab, Qt.KeyboardModifier.NoModifier)
+    up = QKeyEvent(QEvent.Type.KeyRelease, Qt.Key.Key_Tab, Qt.KeyboardModifier.NoModifier)
+    overlay.keyPressEvent(down)
+    overlay.keyReleaseEvent(up)
+    overlay.keyPressEvent(down)
+    assert overlay._told == []
+    overlay.keyReleaseEvent(up)
+    assert overlay._told == ["daemon"]
+    assert overlay.isVisible()
+
+
 def test_refused_request_recovers_immediately(overlay, monkeypatch):
     _FakeWindll.user32.accepted = False
     recovered = []

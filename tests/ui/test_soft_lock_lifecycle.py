@@ -187,6 +187,7 @@ def test_widget_fallback_does_not_treat_key_repeat_as_a_second_tab(monkeypatch, 
     from PyQt6.QtGui import QKeyEvent
 
     overlay = soft_lock.SoftLockOverlay()
+    overlay._state = get_state("soft_locked")
     presses = []
     monkeypatch.setattr(overlay, "_on_tab_pressed", lambda: presses.append("tab"))
     for modifier, repeat in (
@@ -195,5 +196,22 @@ def test_widget_fallback_does_not_treat_key_repeat_as_a_second_tab(monkeypatch, 
         (Qt.KeyboardModifier.NoModifier, False),
     ):
         overlay.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Tab, modifier, "", repeat))
+        overlay.keyReleaseEvent(QKeyEvent(QEvent.Type.KeyRelease, Qt.Key.Key_Tab, modifier, "", repeat))
     assert presses == ["tab"]
+
+
+def test_widget_fallback_verifies_on_space_release(qapp):
+    from PyQt6.QtCore import QEvent, Qt
+    from PyQt6.QtGui import QKeyEvent
+
+    requests = []
+    overlay = soft_lock.SoftLockOverlay(on_verify_requested=requests.append)
+    overlay._state = get_state("soft_locked")
+    down = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Space, Qt.KeyboardModifier.NoModifier)
+    up = QKeyEvent(QEvent.Type.KeyRelease, Qt.Key.Key_Space, Qt.KeyboardModifier.NoModifier)
+    overlay.keyReleaseEvent(up)
+    overlay.keyPressEvent(down)
+    assert requests == []
+    overlay.keyReleaseEvent(up)
+    assert requests == ["overlay_key"]
 

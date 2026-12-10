@@ -272,14 +272,14 @@ def test_focus_next_prev_child_disabled():
 
 
 def test_tab_triggers_windows_lock():
-    """keyPressEvent must call _use_windows_lock on Tab."""
+    """The widget fallback must direct a completed Tab tap to the lock handler."""
     source = (UI / "soft_lock.py").read_text(encoding="utf-8")
     lines = source.split("\n")
     in_method = False
     found_tab = False
     found_windows_lock = False
     for line in lines:
-        if "def keyPressEvent" in line:
+        if "def keyReleaseEvent" in line:
             in_method = True
         elif in_method and line.strip().startswith("def "):
             break
@@ -288,7 +288,7 @@ def test_tab_triggers_windows_lock():
                 found_tab = True
             if ("_use_windows_lock" in line or "_on_tab_pressed" in line) and found_tab:
                 found_windows_lock = True
-    assert found_tab, "Key_Tab not checked in keyPressEvent"
+    assert found_tab, "Key_Tab not checked in keyReleaseEvent"
     assert found_windows_lock, "Tab must reach the Windows-lock path"
 
 

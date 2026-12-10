@@ -107,6 +107,7 @@ VK_CTRL = 0x11
 VK_ALT = 0x12
 VK_LWIN = 0x5B
 VK_RWIN = 0x5C
+_MODIFIER_KEYS = {VK_SHIFT, VK_CTRL, VK_ALT, VK_LWIN, VK_RWIN, *range(0xA0, 0xA6)}
 WM_APPCOMMAND = 0x0319
 APPCOMMAND_MEDIA_PAUSE = 47
 APPCOMMAND_MEDIA_STOP = 13
@@ -172,6 +173,7 @@ _hook_thread = None
 _hook_thread_stop = False
 _hook_lock = threading.RLock()
 _retired_hook_callbacks: list = []
+_blocked_keydowns: set[int] = set()
 _held_allowlist_keys: set[int] = set()
 _overlay_locked = False
 _mouse_locked = False
@@ -185,6 +187,8 @@ _active_overlay = None
 
 
 def _any_modifier_held() -> bool:
+    if not _blocked_keydowns.isdisjoint(_MODIFIER_KEYS):
+        return True
     for vk in (VK_SHIFT, VK_CTRL, VK_ALT, VK_LWIN, VK_RWIN):
         if ctypes.windll.user32.GetAsyncKeyState(vk) & 0x8000:
             return True
@@ -196,34 +200,30 @@ def _keyboard_ll_callback(nCode, wParam, lParam):
         kb = ctypes.cast(lParam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
         vk = int(kb.vkCode)
         if wParam in (WM_KEYDOWN, WM_SYSKEYDOWN):
-            if kb.vkCode in (VK_TAB, VK_SPACE) and not _any_modifier_held():
-                if vk in _held_allowlist_keys:
-                    # Suppress OS auto-repeat while held so holding Tab cannot
-                    # bypass TabConfirmGate or spam verification requests.
-                    return 1
+            if vk in _blocked_keydowns or ctypes.windll.user32.GetAsyncKeyState(vk) & 0x8000:
+                return 1
+            _blocked_keydowns.add(vk)
+            if vk in _MODIFIER_KEYS:
+                _held_allowlist_keys.clear()
+            elif vk in (VK_TAB, VK_SPACE) and not _any_modifier_held():
                 _held_allowlist_keys.add(vk)
-                # Consume here rather than forwarding via CallNextHookEx --
-                # forwarding would let the key reach whatever window
-                # currently has OS focus, which could be a background app
-                # (confirmed: this leaked Space to a background YouTube tab,
-                # triggering play/pause, while locked). Signal the main Qt
-                # thread instead so the overlay's own verify/lock action
-                # still fires, safely across threads via a queued signal.
-                overlay = _active_overlay
-                if overlay is not None:
-                    if kb.vkCode == VK_SPACE:
+            return 1
+        if wParam in (WM_KEYUP, WM_SYSKEYUP) and vk in _blocked_keydowns:
+            _blocked_keydowns.discard(vk)
+            armed = vk in _held_allowlist_keys
+            _held_allowlist_keys.discard(vk)
+            overlay = _active_overlay
+            if armed and overlay is not None and not _any_modifier_held():
+                # Finish consuming this tap before the queued action can unlock.
+                try:
+                    if vk == VK_SPACE:
                         overlay.hook_space_pressed.emit()
                     else:
                         overlay.hook_tab_pressed.emit()
-            elif kb.vkCode in (VK_TAB, VK_SPACE):
-                _held_allowlist_keys.discard(vk)
+                except RuntimeError:
+                    pass  # Qt may have disposed of the overlay during teardown.
             return 1
-        if wParam in (WM_KEYUP, WM_SYSKEYUP):
-            _held_allowlist_keys.discard(vk)
-        # WM_KEYUP / WM_SYSKEYUP: always pass through. Releasing a key cannot
-        # trigger any bypass action, and swallowing it leaves the OS thinking
-        # the key is still held — only KEYDOWN needs to be gated.
-        return ctypes.windll.user32.CallNextHookEx(_kb_hook_id, nCode, wParam, lParam)
+        # Releases for keys already held before the hook must reach their owner.
     return ctypes.windll.user32.CallNextHookEx(_kb_hook_id, nCode, wParam, lParam)
 
 
@@ -640,10 +640,12 @@ def recover_gestures_after_crash() -> None:
 
 def _install_hooks(overlay=None) -> None:
     global _overlay_locked, _mouse_locked, _hook_thread, _hook_thread_stop, _hooks_ready, _active_overlay
+    if not _overlay_locked:
+        _blocked_keydowns.clear()
+        _held_allowlist_keys.clear()
     _overlay_locked = True
     _mouse_locked = True
     _active_overlay = overlay
-    _held_allowlist_keys.clear()
     _engage_cursor_lock()
     _disable_accessibility_shortcuts()
     _engage_gestures(overlay)
@@ -668,6 +670,7 @@ def _uninstall_hooks() -> None:
     _overlay_locked = False
     _mouse_locked = False
     _active_overlay = None
+    _blocked_keydowns.clear()
     _held_allowlist_keys.clear()
     _release_cursor_lock()
     _restore_accessibility_shortcuts()
@@ -760,11 +763,12 @@ class SoftLockOverlay(QWidget):
         self._lens_src = None          # BGR uint8, half-res, logical px * 0.5
         self._lens_cache: dict = {}
         self._tick_count = 0
-        self.hook_space_pressed.connect(lambda: self._request_verification("overlay_key"))
+        self._widget_keys: set[int] = set()
+        self.hook_space_pressed.connect(self._on_space_pressed, Qt.ConnectionType.QueuedConnection)
         # Tab hands over to Windows at once while the camera works; during a
         # camera fault it needs a deliberate second press (see tab_confirm).
         self._tab_gate = TabConfirmGate()
-        self.hook_tab_pressed.connect(self._on_tab_pressed)
+        self.hook_tab_pressed.connect(self._on_tab_pressed, Qt.ConnectionType.QueuedConnection)
         self._state: IslandState = get_state("idle")
         self._on_verify_requested = on_verify_requested
         self._on_windows_lock_used = on_windows_lock_used
@@ -947,6 +951,8 @@ class SoftLockOverlay(QWidget):
                 pass
 
     def apply_state(self, state: IslandState) -> None:
+        if state.name not in _LOCK_NAMES:
+            self._widget_keys.clear()
         if state.name != self._state.name:
             self._tab_gate.reset()
         if state.name != self._state.name:
@@ -1288,6 +1294,8 @@ class SoftLockOverlay(QWidget):
         return self._state.name == "camera_fault"
 
     def _on_tab_pressed(self) -> None:
+        if self._state.name not in _LOCK_NAMES:
+            return
         self._mark_key("TAB")
         # Windows lock is never one stray key: TAB arms, a second TAB within the window confirms.
         action = self._tab_gate.press(confirmation_required=True)
@@ -1620,6 +1628,10 @@ class SoftLockOverlay(QWidget):
         if self._on_verify_requested is not None:
             self._on_verify_requested(source)
 
+    def _on_space_pressed(self) -> None:
+        self._tab_gate.reset()
+        self._request_verification("overlay_key")
+
     def mousePressEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
         if False:
             self._request_verification("overlay_click")
@@ -1633,20 +1645,28 @@ class SoftLockOverlay(QWidget):
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # type: ignore[override]
         event.accept()
-        if event.isAutoRepeat() or event.modifiers() != Qt.KeyboardModifier.NoModifier:
+        if event.isAutoRepeat():
             return
-        key = event.key()
-        if key == Qt.Key.Key_Tab:
-            self._on_tab_pressed()
-        elif key == Qt.Key.Key_Space:
-            self._tab_gate.reset()
-            self._request_verification("overlay_key")
+        if event.modifiers() != Qt.KeyboardModifier.NoModifier:
+            self._widget_keys.clear()
+        elif self._state.name in _LOCK_NAMES and event.key() in (Qt.Key.Key_Tab, Qt.Key.Key_Space):
+            self._widget_keys.add(event.key())
 
     def focusNextPrevChild(self, next: bool) -> bool:
         return False
 
     def keyReleaseEvent(self, event: QKeyEvent) -> None:  # type: ignore[override]
         event.accept()
+        key = event.key()
+        if event.isAutoRepeat() or key not in self._widget_keys:
+            return
+        self._widget_keys.discard(key)
+        if event.modifiers() != Qt.KeyboardModifier.NoModifier:
+            return
+        if key == Qt.Key.Key_Tab:
+            self._on_tab_pressed()
+        elif key == Qt.Key.Key_Space:
+            self._on_space_pressed()
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
         if self._allow_close:

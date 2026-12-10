@@ -66,31 +66,86 @@ def test_keyboard_ll_callback_filters_tab_and_space_auto_repeats(monkeypatch):
     monkeypatch.setattr(soft_lock.ctypes, "windll", SimpleNamespace(user32=fake_user32), raising=False)
     monkeypatch.setattr(soft_lock, "_overlay_locked", True)
     monkeypatch.setattr(soft_lock, "_active_overlay", overlay)
-    soft_lock._held_allowlist_keys.clear()
+    monkeypatch.setattr(soft_lock, "_blocked_keydowns", set())
+    monkeypatch.setattr(soft_lock, "_held_allowlist_keys", set())
 
     tab_kb = soft_lock.KBDLLHOOKSTRUCT(vkCode=soft_lock.VK_TAB, scanCode=0x0F, flags=0, time=1, dwExtraInfo=0)
     space_kb = soft_lock.KBDLLHOOKSTRUCT(vkCode=soft_lock.VK_SPACE, scanCode=0x39, flags=0, time=2, dwExtraInfo=0)
     tab_ptr = ctypes.addressof(tab_kb)
     space_ptr = ctypes.addressof(space_kb)
 
-    # Holding Tab triggers only once until KEYUP.
+    # A tap is consumed in full before dispatch, so a fast handoff cannot
+    # leave the key's release to the next foreground window.
     for _ in range(4):
         assert soft_lock._keyboard_ll_callback(0, soft_lock.WM_KEYDOWN, tab_ptr) == 1
+    assert overlay.hook_tab_pressed.count == 0
+    assert soft_lock._keyboard_ll_callback(0, soft_lock.WM_KEYUP, tab_ptr) == 1
     assert overlay.hook_tab_pressed.count == 1
 
-    soft_lock._keyboard_ll_callback(0, soft_lock.WM_KEYUP, tab_ptr)
-    soft_lock._keyboard_ll_callback(0, soft_lock.WM_KEYDOWN, tab_ptr)
-    assert overlay.hook_tab_pressed.count == 2
-
-    # Holding Space triggers only once until KEYUP.
     for _ in range(3):
         assert soft_lock._keyboard_ll_callback(0, soft_lock.WM_SYSKEYDOWN, space_ptr) == 1
+    assert overlay.hook_space_pressed.count == 0
+    assert soft_lock._keyboard_ll_callback(0, soft_lock.WM_SYSKEYUP, space_ptr) == 1
     assert overlay.hook_space_pressed.count == 1
 
-    soft_lock._keyboard_ll_callback(0, soft_lock.WM_SYSKEYUP, space_ptr)
-    soft_lock._keyboard_ll_callback(0, soft_lock.WM_KEYDOWN, space_ptr)
-    assert overlay.hook_space_pressed.count == 2
-    soft_lock._held_allowlist_keys.clear()
+
+def test_key_release_matches_whether_the_hook_ate_the_press(monkeypatch):
+    fake_user32 = SimpleNamespace(
+        GetAsyncKeyState=lambda vk: 0x8000 if vk == ord("B") else 0,
+        CallNextHookEx=lambda *_a: 42,
+    )
+    monkeypatch.setattr(soft_lock.ctypes, "windll", SimpleNamespace(user32=fake_user32), raising=False)
+    monkeypatch.setattr(soft_lock, "_overlay_locked", True)
+    monkeypatch.setattr(soft_lock, "_blocked_keydowns", set())
+    monkeypatch.setattr(soft_lock, "_held_allowlist_keys", set())
+
+    fresh = soft_lock.KBDLLHOOKSTRUCT(vkCode=ord("A"))
+    already_down = soft_lock.KBDLLHOOKSTRUCT(vkCode=ord("B"))
+    for key, expected_release in ((fresh, 1), (already_down, 42)):
+        ptr = ctypes.addressof(key)
+        assert soft_lock._keyboard_ll_callback(0, soft_lock.WM_KEYDOWN, ptr) == 1
+        assert soft_lock._keyboard_ll_callback(0, soft_lock.WM_KEYUP, ptr) == expected_release
+
+
+def test_lock_refresh_preserves_a_tap_in_progress(monkeypatch):
+    held = {soft_lock.VK_SPACE}
+    blocked = {soft_lock.VK_SPACE}
+    monkeypatch.setattr(soft_lock, "_held_allowlist_keys", held)
+    monkeypatch.setattr(soft_lock, "_blocked_keydowns", blocked)
+    monkeypatch.setattr(soft_lock, "_overlay_locked", True)
+    monkeypatch.setattr(soft_lock, "_mouse_locked", True)
+    monkeypatch.setattr(soft_lock, "_active_overlay", None)
+    monkeypatch.setattr(soft_lock, "_kb_hook_id", 101)
+    monkeypatch.setattr(soft_lock, "_hook_thread", SimpleNamespace(is_alive=lambda: True))
+    monkeypatch.setattr(soft_lock, "_engage_cursor_lock", lambda: None)
+    monkeypatch.setattr(soft_lock, "_disable_accessibility_shortcuts", lambda: None)
+    monkeypatch.setattr(soft_lock, "_engage_gestures", lambda *_: None)
+
+    soft_lock._install_hooks()
+
+    assert held == {soft_lock.VK_SPACE}
+    assert blocked == {soft_lock.VK_SPACE}
+
+
+def test_swallowed_modifier_does_not_arm_verification(monkeypatch):
+    requests = []
+    overlay = SimpleNamespace(hook_space_pressed=SimpleNamespace(emit=lambda: requests.append("space")))
+    fake_user32 = SimpleNamespace(GetAsyncKeyState=lambda _vk: 0, CallNextHookEx=lambda *_a: 42)
+    monkeypatch.setattr(soft_lock.ctypes, "windll", SimpleNamespace(user32=fake_user32), raising=False)
+    monkeypatch.setattr(soft_lock, "_overlay_locked", True)
+    monkeypatch.setattr(soft_lock, "_active_overlay", overlay)
+    monkeypatch.setattr(soft_lock, "_blocked_keydowns", set())
+    monkeypatch.setattr(soft_lock, "_held_allowlist_keys", set())
+    shift = soft_lock.KBDLLHOOKSTRUCT(vkCode=0xA0)
+    space = soft_lock.KBDLLHOOKSTRUCT(vkCode=soft_lock.VK_SPACE)
+    for key, message in (
+        (shift, soft_lock.WM_KEYDOWN),
+        (space, soft_lock.WM_KEYDOWN),
+        (shift, soft_lock.WM_KEYUP),
+        (space, soft_lock.WM_KEYUP),
+    ):
+        assert soft_lock._keyboard_ll_callback(0, message, ctypes.addressof(key)) == 1
+    assert requests == []
 
 
 def test_uninstall_hooks_keeps_callback_refs_alive_when_join_times_out(monkeypatch):

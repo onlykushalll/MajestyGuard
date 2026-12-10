@@ -18,8 +18,12 @@ from ctypes import wintypes
 import json
 import logging
 import os
+import sys
+import time
 from pathlib import Path
 from typing import Callable, Dict, Optional
+
+from touchpad_cache import SETTINGS, RefreshQueue, explorer_cache, refresh_settings, supports_build
 
 SUBKEY = r"Software\Microsoft\Windows\CurrentVersion\PrecisionTouchPad"
 NAMES = (
@@ -78,6 +82,27 @@ def notify_touchpad_settings_changed() -> bool:
         return False
 
 
+def _refresh_shell(expected):
+    if sys.platform != "win32" or not supports_build(sys.getwindowsversion().build):
+        if not notify_touchpad_settings_changed():
+            raise OSError("Windows did not acknowledge the settings broadcast")
+        log.info("Touchpad settings broadcast; effective shell assignments unverified on this build")
+        return
+    for attempt in range(2):
+        try:
+            with explorer_cache() as cache:
+                refresh_settings(cache, expected)
+            log.info("Explorer touchpad assignments refreshed and read back")
+            return
+        except OSError:
+            if attempt:
+                raise
+            time.sleep(0.12)
+
+
+_refresh_queue = RefreshQueue(_refresh_shell)
+
+
 class WinRegistry:
     """HKCU\\...\\PrecisionTouchPad DWORD access. Missing values read as None."""
 
@@ -105,8 +130,10 @@ class WinRegistry:
         except FileNotFoundError:
             pass
 
-    def notify(self) -> None:
-        notify_touchpad_settings_changed()
+    def refresh(self, expected, marker) -> None:
+        _refresh_queue.submit(marker, {
+            name: expected[name] if name in expected else self.get(name) for name in SETTINGS
+        })
 
 
 def default_restore_path() -> Path:
@@ -123,6 +150,7 @@ class GestureGuard:
     ) -> None:
         self._reg = registry if registry is not None else WinRegistry()
         self._path = Path(restore_path) if restore_path is not None else default_restore_path()
+        self._refresh_marker = self._path.with_suffix(".refresh-pending")
         self._notify = notify
         self._saved: Optional[Dict[str, Optional[int]]] = None
         self._applied = False
@@ -147,8 +175,9 @@ class GestureGuard:
             self._saved = saved
             for name in NAMES:
                 self._reg.set(name, _NOTHING)
-            self._applied = True
-            self._notify_settings_changed()
+            if not self._notify_settings_changed(dict.fromkeys(NAMES, _NOTHING)):
+                raise OSError("Touchpad settings refresh could not be scheduled")
+            self._applied = True  # Registry transaction committed, not a hardware attestation.
             return True
         except Exception:
             log.warning("Could not apply gesture settings", exc_info=True)
@@ -161,7 +190,7 @@ class GestureGuard:
             return False
         self._applied = False
         ok = self._apply(self._saved)
-        self._notify_settings_changed()
+        ok = self._notify_settings_changed(self._saved) and ok
         if ok:
             self._saved = None
             self._remove_restore_file()
@@ -177,22 +206,30 @@ class GestureGuard:
             log.warning("Gesture backup unreadable; preserving it for recovery", exc_info=True)
             return False
         if not leftover:
+            # The original registry values were restored before the last UI exited,
+            # but Explorer may not have consumed them yet. Never rewrite them here.
+            if self._refresh_marker.is_file():
+                return self._notify_settings_changed({})
             return False
         ok = self._apply(leftover)
-        self._notify_settings_changed()
+        ok = self._notify_settings_changed(leftover) and ok
         if ok:
             self._remove_restore_file()
         return ok
 
     # ----------------------------------------------------------------- helpers
-    def _notify_settings_changed(self) -> None:
+    def _notify_settings_changed(self, expected) -> bool:
         try:
             if self._notify is not None:
                 self._notify()
+            elif hasattr(self._reg, "refresh"):
+                self._reg.refresh(expected, self._refresh_marker)
             elif hasattr(self._reg, "notify"):
                 self._reg.notify()
+            return True
         except Exception:
-            log.debug("GestureGuard settings refresh notification failed", exc_info=True)
+            log.warning("Could not queue touchpad settings refresh", exc_info=True)
+            return False
 
     def _apply(self, saved: Dict[str, Optional[int]]) -> bool:
         ok = True
@@ -209,7 +246,7 @@ class GestureGuard:
     def _restore_quietly(self) -> None:
         if self._saved is not None:
             restored = self._apply(self._saved)
-            self._notify_settings_changed()
+            restored = self._notify_settings_changed(self._saved) and restored
             self._saved = None
             if restored:
                 self._remove_restore_file()

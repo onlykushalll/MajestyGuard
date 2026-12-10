@@ -646,17 +646,17 @@ def _install_hooks(overlay=None) -> None:
     _overlay_locked = True
     _mouse_locked = True
     _active_overlay = overlay
+    ready = None
+    with _hook_lock:
+        if not (_kb_hook_id is not None and _hook_thread is not None and _hook_thread.is_alive()):
+            _hook_thread_stop = False
+            ready = _hooks_ready = threading.Event()
+            _hook_thread = threading.Thread(target=_hook_thread_func, name="mg-input-hook", daemon=True)
+            _hook_thread.start()
     _engage_cursor_lock()
     _disable_accessibility_shortcuts()
     _engage_gestures(overlay)
-    with _hook_lock:
-        if _kb_hook_id is not None and _hook_thread is not None and _hook_thread.is_alive():
-            return
-        _hook_thread_stop = False
-        _hooks_ready = threading.Event()
-        _hook_thread = threading.Thread(target=_hook_thread_func, name="mg-input-hook", daemon=True)
-        _hook_thread.start()
-    if not _hooks_ready.wait(timeout=1.0):
+    if ready is not None and not ready.wait(timeout=1.0):
         logging.getLogger("MajestyGuard.UI").error(
             "Input hook thread did not confirm installation within 1s - "
             "keyboard/mouse-click blocking may not be active yet. Overlay "

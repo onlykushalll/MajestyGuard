@@ -92,18 +92,40 @@ def test_key_release_is_consumed():
     assert "event.accept()" in source
 
 
-def test_install_hooks_waits_for_thread_confirmation():
+def test_install_hooks_waits_for_thread_confirmation(monkeypatch):
     """_install_hooks must not return until the hook thread has actually
     attempted installation. Previously it returned the instant the thread
     was merely scheduled to start, leaving a real OS-scheduling-dependent
     race window where ClipCursor (synchronous) was already active but the
     keyboard/mouse hooks were not -- so input could pass through unblocked
     for however long the OS took to run the new thread."""
-    source = (UI / "soft_lock.py").read_text(encoding="utf-8")
-    assert "_hooks_ready" in source
-    assert "threading.Event()" in source
-    assert "_hooks_ready.wait(timeout=" in source
-    assert "_hooks_ready.set()" in source
+    from types import SimpleNamespace
+    import soft_lock
+
+    events = []
+    class Ready:
+        def wait(self, timeout):
+            assert self is soft_lock._hooks_ready
+            events.append(("wait", timeout))
+            return True
+
+    def thread(**options):
+        assert options["target"] is soft_lock._hook_thread_func
+        return SimpleNamespace(start=lambda: events.append("start"))
+
+    monkeypatch.setattr(soft_lock, "threading", SimpleNamespace(Event=Ready, Thread=thread))
+    for name in ("_hook_thread", "_hooks_ready", "_active_overlay", "_kb_hook_id"):
+        monkeypatch.setattr(soft_lock, name, None)
+    for name in ("_overlay_locked", "_mouse_locked", "_hook_thread_stop"):
+        monkeypatch.setattr(soft_lock, name, False)
+    for name in ("_blocked_keydowns", "_held_allowlist_keys"):
+        monkeypatch.setattr(soft_lock, name, set())
+    for name in ("_engage_cursor_lock", "_disable_accessibility_shortcuts", "_engage_gestures"):
+        monkeypatch.setattr(soft_lock, name, lambda *_, n=name: events.append(n))
+    soft_lock._install_hooks()
+    assert events == ["start", "_engage_cursor_lock", "_disable_accessibility_shortcuts",
+                      "_engage_gestures", ("wait", 1.0)]
+    assert "_hooks_ready.set()" in (UI / "soft_lock.py").read_text(encoding="utf-8")
 
 
 def test_hook_installation_failures_are_logged_not_silent():

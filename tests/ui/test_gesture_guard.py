@@ -83,6 +83,26 @@ def test_nothing_to_recover_is_a_no_op(tmp_path):
     assert GestureGuard(FakeReg(USER), tmp_path / "none.json").recover_after_crash() is False
 
 
+def test_refresh_only_recovery_does_not_rewrite_current_user_settings(tmp_path):
+    calls = []
+    class Reg(FakeReg):
+        def refresh(self, expected, marker):
+            calls.append(dict(expected))
+            marker.touch()
+    reg = Reg(USER)
+    path = tmp_path / "restore.json"
+    guard = GestureGuard(reg, path)
+    assert guard.engage()
+    assert calls[-1] == dict.fromkeys(NAMES, 0)
+    assert guard.restore()
+    assert calls[-1]["FourFingerSlideEnabled"] is None
+    assert not path.exists()
+    reg.values["ThreeFingerTapEnabled"] = 7
+    assert GestureGuard(reg, path).recover_after_crash()
+    assert calls[-1] == {}
+    assert reg.values == {**USER, "ThreeFingerTapEnabled": 7}
+
+
 def test_new_lock_after_partial_restore_reapplies_without_losing_originals(tmp_path):
     reg = FakeReg(USER)
     guard = GestureGuard(reg, tmp_path / "restore.json")

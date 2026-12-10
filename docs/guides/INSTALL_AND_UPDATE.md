@@ -37,10 +37,18 @@ lets you start or pause protection, change the bounded soft-lock timeout,
 re-enroll, and open the local diagnostics directory. Pausing and quitting stop
 only MajestyGuard-owned processes; neither action deletes biometric data.
 
-In **Protection**, **Lock Control Center** can require the current Windows
-account password to open the controls. It relocks when hidden or minimized and
-does not change Windows sign-in, store a password, or defeat software running
-under the same Windows account. A Windows Hello PIN is not the account password.
+In **Protection**, **Lock Control Center** lets you set a separate app PIN.
+Control Center relocks when hidden, minimized, or idle for one minute. Pausing
+also asks for the PIN, as do Stop and Quit when they would turn off protection.
+Ordinary settings do not ask again while Control Center is open. Recovering an
+app PIN uses the current Windows account password, not the Windows Hello PIN.
+This feature does not change Windows sign-in or protect against software running
+under the same Windows account.
+
+While protection is running, press **Ctrl+Shift+L** to lock immediately using
+the configured lock destination. In privacy-overlay mode, this skips the idle
+owner check. The camera stays off until you press **Space** to verify.
+**Win+L** still locks Windows directly.
 
 The soft-lock overlay is a user-space UI layer. Background applications can
 continue running while it is shown. It is not equivalent to the Windows lock
@@ -50,9 +58,10 @@ screen, and Ctrl+Alt+Del remains controlled by Windows.
 
 Choose **Quit** from the MajestyGuard notification area controls, then run the
 newer installer. Pausing alone leaves the Control Center running, and Setup
-will not replace its files while it is open. If Control Center is locked, unlock
-its controls first. Updates replace the application files while enrollment and
-settings remain under `%LOCALAPPDATA%\MajestyGuard`.
+will not replace its files while it is open. Active face checks and desktop
+locks must finish before Quit can stop protection. Updates replace the
+application files while enrollment and settings remain under
+`%LOCALAPPDATA%\MajestyGuard`.
 
 If protection is not responding and Quit cannot confirm shutdown, sign out of
 Windows and back in before updating. The app does not force an unreachable

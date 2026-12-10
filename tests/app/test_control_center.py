@@ -979,6 +979,24 @@ def test_quit_refuses_to_hide_tray_if_protection_could_not_stop(qapp, tmp_path, 
     view.close()
 
 
+def test_tray_health_reason_is_not_repeated_on_every_refresh(qapp, tmp_path, monkeypatch):
+    supervisor = FakeSupervisor(RuntimeStatus.RUNNING)
+    view = ControlCenter(supervisor, tmp_path / "settings.json")
+    messages = []
+    monkeypatch.setattr(view._tray, "isVisible", lambda: True)
+    monkeypatch.setattr(view._tray, "showMessage", lambda *args: messages.append(args))
+    supervisor.control_note = lambda: "Protection shutdown could not be confirmed."
+    view.refresh()
+    view.refresh()
+    assert len(messages) == 1
+    assert "could not be confirmed" in view._tray.toolTip()
+    supervisor.control_note = lambda: ""
+    view.refresh()
+    supervisor.control_note = lambda: "Protection is busy."
+    view.refresh()
+    assert len(messages) == 2
+
+
 def test_diagnostics_distinguishes_worker_ram_from_control_center(qapp, tmp_path):
     from app.diagnostics import ProcessReading
 

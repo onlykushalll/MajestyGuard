@@ -6,12 +6,14 @@ import main as daemon_main
 from companion_ipc import FaceState
 from main import MajestyGuardDaemon, State
 from session_monitor import SessionEvent
+from state_gate import TransitionGate
 
 
 def test_cold_start_camera_time_excludes_idle_wait(monkeypatch):
     from unittest.mock import Mock
 
     daemon = Mock()
+    daemon._state_gate.return_value = TransitionGate()
     daemon._is_tearing_down = False
     daemon._start_and_run.side_effect = lambda: MajestyGuardDaemon._start_and_run(daemon)
     daemon._idle_check_mode = True
@@ -40,6 +42,7 @@ def test_cold_start_camera_time_excludes_idle_wait(monkeypatch):
 def test_late_idle_opens_camera_during_warmup_but_never_scans_early(monkeypatch):
     from unittest.mock import Mock
     daemon = Mock()
+    daemon._state_gate.return_value = TransitionGate()
     daemon._is_tearing_down = False
     daemon._start_and_run.side_effect = lambda: MajestyGuardDaemon._start_and_run(daemon)
     daemon._idle_check_mode = True

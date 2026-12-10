@@ -81,12 +81,17 @@ _EVENTS = {
     "enroll_completed": ("Face profile saved", "ok"),
     "enroll_rejected": ("Re-enrollment refused", "bad"),
     "gallery_restored": ("Face profile restored from backup", "warn"),
+    "control_committed": ("Protection shutdown accepted", "info"),
+    "control_denied": ("Protection shutdown denied", "warn"),
+    "control_blocked": ("Protection shutdown blocked", "warn"),
+    "control_exit_unconfirmed": ("Protection shutdown unconfirmed", "warn"),
 }
-_HIDDEN = {"state"}  # one line per internal transition is noise, not history
+_HIDDEN = {"state", "control_refused_after_commit", "attempt_start", "attempt_end"}
 
 _REASONS = {
     "idle": "no activity",
     "manual": "locked on request",
+    "manual_lock": "locked on request",
     "away": "you stepped away",
     "social": "someone else in view",
 }
@@ -223,8 +228,27 @@ def read_recent(path: Path, limit: int = 40) -> list[Activity]:
 
 
 def read_history_snapshot(path: Path, check_chain: bool):
-    recent = read_recent(path, 40)
-    return recent, verify_integrity(path) if check_chain else None
+    control = path.with_name("control-audit.log")
+    recent = sorted(read_recent(path, 40) + read_recent(control, 40),
+                    key=lambda entry: entry.ts, reverse=True)[:40]
+    if not check_chain:
+        return recent, None
+    summaries = [verify_integrity(source) for source in (path, control)]
+    failures = [msg for ok, _, msg in summaries if not ok]
+    count = sum(n for _, n, _ in summaries)
+    return recent, (not failures, count, "; ".join(failures) or
+                    ("Stored records are consistent" if count else "No activity recorded yet"))
+
+
+def history_key(path: Path) -> tuple:
+    versions = []
+    for source in (path, path.with_name("control-audit.log")):
+        try:
+            stat = source.stat()
+            versions.append((stat.st_ino, stat.st_mtime_ns, stat.st_size))
+        except FileNotFoundError:
+            versions.append(None)
+    return tuple(versions) if any(versions) else ()
 
 
 def ago(ts: float, now: Optional[float] = None) -> str:

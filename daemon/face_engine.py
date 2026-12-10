@@ -470,6 +470,7 @@ class FrameResult:
     smoothed_recognition_score: float = 0.0  # Quality-weighted temporal identity score
     presence_confidence: float = 0.0   # Bounded UI/presence confidence, never unlock evidence by itself
     replay_suspected: bool = False     # True if a replay/duplicate-frame gate fired this tracking session
+    fusion_used: bool = False          # Attempt telemetry only; does not participate in matching
 
 
 class _OwnerBoxKalman:
@@ -1043,6 +1044,7 @@ class FaceEngine:
             best_template_index  = -1
             smoothed_score       = 0.0
             presence_confidence  = 0.0
+            fusion_used = False
 
             if self._enrolled_matrix is not None:
                 cached_scores = getattr(primary_face, "_cached_identity_scores", None)
@@ -1076,6 +1078,7 @@ class FaceEngine:
                     ):
                         fused_emb = self._try_arcface_flip_fusion(frame, primary_face, query_embedding)
                         if fused_emb is not None:
+                            fusion_used = True
                             fused_scores = self._enrolled_matrix @ fused_emb
                             fused_idx = int(np.argmax(fused_scores))
                             fused_best = float(np.clip(fused_scores[fused_idx], 0.0, 1.0))
@@ -1189,6 +1192,7 @@ class FaceEngine:
                 smoothed_recognition_score=smoothed_score,
                 presence_confidence=presence_confidence,
                 replay_suspected=self._replay_suspected(),
+                fusion_used=fusion_used,
             )
         except Exception:
             self._break_match_streak()

@@ -162,3 +162,13 @@ def test_enrollment_events_have_plain_titles(tmp_path):
     items = activity.read_recent(tmp_path / "audit.log", 5)
     assert [i.title for i in items] == ["Face profile restored from backup", "Re-enrollment refused"]
     assert items[1].tone == "bad" and "did not match" in items[1].detail
+def test_history_includes_control_audit_even_without_daemon_records(tmp_path):
+    from daemon.audit_log import AuditLog
+
+    daemon = tmp_path / "audit.log"
+    control = tmp_path / "control-audit.log"
+    assert AuditLog(control).record("control_blocked", action="pause", reason="worker_unreachable")
+    recent, integrity = activity.read_history_snapshot(daemon, True)
+    assert [event.title for event in recent] == ["Protection shutdown blocked"]
+    assert integrity[:2] == (True, 1)
+    assert activity.history_key(daemon)[0] is None

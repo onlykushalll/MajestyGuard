@@ -54,6 +54,11 @@ will not replace its files while it is open. If Control Center is locked, unlock
 its controls first. Updates replace the application files while enrollment and
 settings remain under `%LOCALAPPDATA%\MajestyGuard`.
 
+If protection is not responding and Quit cannot confirm shutdown, sign out of
+Windows and back in before updating. The app does not force an unreachable
+worker to exit. This path applies to the persistent worker launched by Control
+Center; the standalone development monitor is not used by the installer.
+
 ## Uninstalling
 
 Standard uninstall removes the installed application and its Start menu shortcut.

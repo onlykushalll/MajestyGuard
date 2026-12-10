@@ -209,6 +209,7 @@ class ControlCenter(QMainWindow):
         self.setProperty("ccReduceMotion", self._appearance.value("reduceMotion", False, type=bool))
         self.setProperty("ccTheme", theme if isinstance(theme, str) and theme in THEMES else "daylight")
         self._tray_color = None
+        self._tray_health = None
         self._quitting = False
         self._about_dialog: QDialog | None = None
         self._motion_preview: MotionPreview | None = None
@@ -1715,7 +1716,14 @@ class ControlCenter(QMainWindow):
         for key, value in (("activity", self._stat_camera.text()), ("protection", self._stat_timeout.text())):
             self._quick.readings[key].setText(value)
             self._quick.routes[key].setAccessibleDescription(value)
-        self._tray.setToolTip("MajestyGuard: " + ("Session locked" if locked else text))
+        health_note = (getattr(self._supervisor, "control_note", lambda: "")()
+                       or (detail if status is RuntimeStatus.DEGRADED else ""))
+        self._tray.setToolTip("MajestyGuard: " + ("Session locked" if locked else text)
+                              + (f"\n{health_note}" if health_note and not locked else ""))
+        if health_note != self._tray_health:
+            self._tray_health = health_note
+            if health_note and not locked and self._tray.isVisible():
+                self._tray.showMessage("MajestyGuard", health_note)
         if self._quick.isVisible():
             self._quick.adjustSize()
         if enrolling:
@@ -1794,12 +1802,10 @@ class ControlCenter(QMainWindow):
     def _refresh_history(self, path: Path) -> None:
         check_chain = self.current_page() == _ACTIVITY_PAGE
         try:
-            stat = path.stat()
-            key = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
-        except FileNotFoundError:
-            key = ()
-            self._recent_key, self._recent_events = key, []
-            self._integrity_key, self._integrity = key, (True, 0, "No activity recorded yet")
+            key = activity.history_key(path)
+            if not key:
+                self._recent_key, self._recent_events = key, []
+                self._integrity_key, self._integrity = key, (True, 0, "No activity recorded yet")
         except OSError as exc:
             key = ()
             self._recent_key, self._recent_events = key, []
@@ -1810,8 +1816,10 @@ class ControlCenter(QMainWindow):
                 self._history_pending = None
                 # A new append must not starve the timeline. Show the completed
                 # snapshot, but only attest integrity for the exact file version.
-                if pending_key == key or (key and pending_key and pending_key[0] == key[0]
-                                          and pending_key[2] < key[2]):
+                if pending_key == key or (key and pending_key and all(
+                    old == new or (old and new and old[0] == new[0] and old[2] < new[2])
+                    for old, new in zip(pending_key, key)
+                )):
                     try:
                         self._recent_events, integrity = future.result()
                     except (ValueError, OSError, RecursionError) as exc:
@@ -1839,7 +1847,7 @@ class ControlCenter(QMainWindow):
         self._integrity_title.setText(("Stored records are consistent" if count else "No records to check")
                                       if ok else "History may have been altered")
         self._integrity_meta.setText(
-            (f"{count} records, each chained to the one before it." if count else message) if ok else message
+            (f"{count} records across the local audit logs." if count else message) if ok else message
         )
 
     @staticmethod
@@ -1981,7 +1989,8 @@ class ControlCenter(QMainWindow):
         done(result)
 
     def _result_note(self, result, failure):
-        self._action_note = failure if result is False else ""
+        control_note = getattr(self._supervisor, "control_note", lambda: "")()
+        self._action_note = (control_note or failure) if result is False else ""
         self.refresh()
 
     def _protection_start_result(self, result, failure):
@@ -2186,11 +2195,13 @@ class ControlCenter(QMainWindow):
             self.show_center()
             return
         if self._confirm_pin_action("Quit MajestyGuard"):
-            self._run_lifecycle("Closing MajestyGuard...", self._supervisor.stop, self._finish_quit)
+            work = getattr(self._supervisor, "quit_protection", self._supervisor.stop)
+            self._run_lifecycle("Closing MajestyGuard...", work, self._finish_quit)
 
     def _finish_quit(self, stopped):
         if stopped is False:
-            self._action_note = "Could not stop protection. MajestyGuard is still open."
+            self._action_note = (getattr(self._supervisor, "control_note", lambda: "")()
+                                 or "Could not stop protection. MajestyGuard is still open.")
             self.refresh()
             return
         self._quitting = True

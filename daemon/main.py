@@ -41,6 +41,7 @@ sys.path.insert(0, str(_DAEMON_DIR))
 if str(_ROOT_DIR) not in sys.path:
     sys.path.append(str(_ROOT_DIR))  # app.process_identity (shared with the Control Center and monitor)
 from app.process_identity import RECORD_NAME as _IDENTITY_RECORD, write_own_record as _write_identity
+from app.shutdown_channel import ShutdownServer, _RIGHTS as CONTROL_PIPE_RIGHTS
 
 _MG_STATE_DIR = Path(
     os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local")
@@ -68,8 +69,10 @@ from ipc_server import IPCServer, ServiceIPCServer
 from presence import MotionFilter, PresenceDetector
 from virtual_camera_detector import keep_virtual_camera_check_warm
 from loop_watchdog import LoopStallGuard, should_idle_lock_while_stalled
+from pipe_security import build_user_pipe_security_attributes, verify_client_identity
 from session_monitor import SessionEvent, SessionMonitor, windows_session_locked
 from state_gate import TransitionGate
+from verification_attempts import VerificationAttempts
 
 def _env_int(name: str, default: int, minimum: int = 0) -> int:
     raw = os.environ.get(name)
@@ -301,6 +304,20 @@ class State(Enum):
     HOSTILE_LOCK = auto()
     SYSTEM_LOCKED = auto()
     CAMERA_UNAVAILABLE = auto()
+    SHUTTING_DOWN = auto()
+
+
+SHUTDOWN_STATE_POLICY = {
+    State.IDLE: "accepted",
+    State.SCANNING: "probe_active",
+    State.ACTIVE: "accepted",
+    State.SOFT_LOCK: "locked",
+    State.SOCIAL_LOCK: "locked",
+    State.HOSTILE_LOCK: "locked",
+    State.SYSTEM_LOCKED: "locked",
+    State.CAMERA_UNAVAILABLE: "accepted",
+    State.SHUTTING_DOWN: "accepted",
+}
 
 
 def lock_workstation() -> None:
@@ -329,6 +346,10 @@ class MajestyGuardDaemon:
         # earlier LOCKED period cannot clobber a fresh, legitimate one that
         # re-entered LOCKED before the old timer fired.
         self._transition_generation = 0
+        self._transition_gate = TransitionGate()
+        self._control_ready = False
+        self._attempts = VerificationAttempts(audit_log.record)
+        self._idle_probe_starting = False
         self._stop = threading.Event()
         self._loop_wake = threading.Event()
         self._whcdf_stop = threading.Event()
@@ -340,6 +361,7 @@ class MajestyGuardDaemon:
         self.ipc = IPCServer(expected_client_pid=self._owned_overlay_pid)
         self.service_ipc: Optional[ServiceIPCServer] = None
         self.command_ipc: Optional[CMDServer] = None
+        self._control_server: Optional[ShutdownServer] = None
         self.session_monitor = SessionMonitor(self._queue_session_event)
         self._session_events: "queue.Queue[SessionEvent]" = queue.Queue()
         self._ui_commands: "queue.Queue[tuple[str, str]]" = queue.Queue()
@@ -407,6 +429,13 @@ class MajestyGuardDaemon:
             expected_client_pid=self._owned_overlay_pid,
         )
         self.command_ipc.start()
+        if self._persistent_idle_loop:
+            try:
+                security = build_user_pipe_security_attributes(f"0x{CONTROL_PIPE_RIGHTS:08x}")
+                self._control_server = ShutdownServer(self._handle_control_request, self._is_control_peer, security)
+                self._control_server.start()
+            except (RuntimeError, OSError):
+                log.exception("Could not open the protection control channel; shutdown requests will be denied")
         if self.state == State.SOFT_LOCK:
             try:
                 (_MG_STATE_DIR / "lock_state.txt").write_text("LOCKED\n", encoding="utf-8")
@@ -491,6 +520,7 @@ class MajestyGuardDaemon:
                 _atomic_write_file(_MG_STATE_DIR / "startup.status", f"{token} {result}")
             except OSError as exc:
                 log.warning("Could not report startup status: %s", exc)
+        self._control_ready = True
         self._run_loop()
 
     def stop(self) -> None:
@@ -850,6 +880,7 @@ class MajestyGuardDaemon:
         audit_log.record("camera_fault", fault=tracker.fault.value)
         self._camera_fault_active = True
         self._finish_verification_timing("camera_fault")
+        self._end_attempt("ambiguous", "camera_fault")
         self._soft_lock_verify_until = 0.0
         self._soft_lock_verification_started_at = 0.0
         self._write_camera_health_snapshot()
@@ -1066,9 +1097,16 @@ class MajestyGuardDaemon:
 
     def _handle_ui_command(self, command: str, detail: str) -> None:
         if command == "emergency_lock":
-            self._state_gate().clear_urgent()
-            log.warning("UI requested emergency lock from %s", detail or "unknown")
-            self._transition(State.HOSTILE_LOCK)
+            gate = self._state_gate()
+            with gate.lock:
+                gate.clear_urgent()
+                if getattr(self, "state", None) is State.SHUTTING_DOWN:
+                    audit_log.record("control_refused_after_commit", action="emergency_lock")
+                    return
+                log.warning("UI requested emergency lock from %s", detail or "unknown")
+                self._transition(State.HOSTILE_LOCK)
+            return
+        if getattr(self, "state", None) is State.SHUTTING_DOWN:
             return
         if command == "windows_lock_used":
             self._begin_windows_lock_confirmation()
@@ -1104,12 +1142,69 @@ class MajestyGuardDaemon:
         once Windows reports a locked session through a WTS notification or session query.
         Until then the soft lock stays authoritative.
         """
+        with self._state_gate().lock:
+            if self.state == State.SHUTTING_DOWN:
+                return
+            self._begin_windows_lock_confirmation_locked()
+
+    def _begin_windows_lock_confirmation_locked(self) -> None:
         if self.state == State.SYSTEM_LOCKED or windows_session_locked() is True:
             self._complete_windows_lock_handoff()
             return
         self._windows_lock_exit_pending = True
         self._windows_lock_pending_until = time.monotonic() + WINDOWS_LOCK_CONFIRM_S
         log.info("[CMD] Windows lock requested - keeping protection until the lock is observed")
+
+    def _commit_control_shutdown(self) -> str:
+        gate = self._state_gate()
+        with gate.lock:
+            if self.state == State.SHUTTING_DOWN:
+                return "accepted"
+            if not getattr(self, "_control_ready", False) or self._stop.is_set():
+                return "starting"
+            if getattr(self, "_windows_lock_exit_pending", False):
+                return "windows_lock_pending"
+            if getattr(self, "_idle_probe_starting", False) or getattr(self, "_idle_check_deadline", 0) > 0:
+                return "probe_active"
+            if gate.urgent_pending or getattr(self, "_session_events", None) and not self._session_events.empty():
+                return "state_pending"
+            reason = SHUTDOWN_STATE_POLICY.get(self.state, "state_unknown")
+            if reason == "accepted":
+                gate.bump()
+                self.state = State.SHUTTING_DOWN
+                self._loop_wake.set()
+            return reason
+
+    @staticmethod
+    def _is_control_peer(pid: int) -> bool:
+        # A restarted Control Center can adopt a worker. Parent PID alone does not prove identity.
+        # Same-account processes that can modify this installation remain outside this boundary.
+        import psutil
+
+        try:
+            proc = psutil.Process(pid)
+            started = proc.create_time()
+            if not verify_client_identity(pid, label="ShutdownServer"):
+                return False
+            image = Path(proc.exe()).resolve()
+            if getattr(sys, "frozen", False):
+                root = Path(sys.executable).resolve().parent.parent
+                matches = image == root / "MajestyGuard" / "MajestyGuard.exe"
+            else:
+                argv = proc.cmdline()
+                matches = (image == Path(psutil.Process().exe()).resolve()
+                           and (argv[1:] in (["-m", "app.main"], ["-m", "app.main", "--background"])
+                                and Path(proc.cwd()).resolve() == _ROOT_DIR.resolve()
+                                or len(argv) > 1 and Path(argv[1]).resolve() == _ROOT_DIR / "app" / "main.py"))
+            return matches and psutil.Process(pid).create_time() == started
+        except (psutil.Error, OSError, ValueError):
+            return False
+
+    def _handle_control_request(self, action: str) -> str:
+        result = self._commit_control_shutdown()
+        audit_log.record("control_committed" if result == "accepted" else "control_denied",
+                         action=action, reason=result)
+        return result
 
     def _expire_windows_lock_confirmation(self) -> None:
         until = getattr(self, "_windows_lock_pending_until", 0.0)
@@ -1246,12 +1341,15 @@ class MajestyGuardDaemon:
 
     def _shutdown(self) -> None:
         log.info("Shutting down")
+        self._end_attempt("ambiguous", "worker_shutdown")
         if hasattr(self, "_stop"):
             self._stop.set()
         if hasattr(self, "_whcdf_stop"):
             self._whcdf_stop.set()
         if getattr(self, "session_monitor", None):
             self.session_monitor.stop()
+        if getattr(self, "_control_server", None):
+            self._control_server.stop()
         # Before the pipe closes: the overlay is asked to exit over it.
         self._stop_owned_overlay()
         if hasattr(self, "ipc"):
@@ -1284,9 +1382,14 @@ class MajestyGuardDaemon:
             if self._stop.is_set():
                 break
             self._loop_guard().beat()
+            if self.state is State.SHUTTING_DOWN:
+                self.teardown()
+                break
             self._drain_session_events()
             self._drain_ui_commands()
             self._expire_windows_lock_confirmation()
+            if self.state is State.SHUTTING_DOWN:
+                continue
             if hasattr(self, "_exit_at") and time.monotonic() >= self._exit_at:
                 log.info("[MainLoop] Scheduled exit time reached — tearing down")
                 self.teardown()
@@ -1405,21 +1508,32 @@ class MajestyGuardDaemon:
         return True
 
     def _start_idle_probe(self, *, ready=None) -> tuple[float, float]:
-        self._publish_lock_marker("VERIFYING")
-        self._set_idle_check_phase("STARTING_UI")
-        self._launch_ui()
-        self.ipc.broadcast_state("idle_detected", detail="System Idle Detected")
-        self._set_idle_check_phase("CAMERA_OPENING")
-        started = time.perf_counter()
-        opened = self._open_camera()  # overlaps startup of the UI process; IPC retains the latest state
-        ended = time.perf_counter()
-        if ready is not None:
-            ready()
-        if opened:
-            self._idle_check_deadline = time.monotonic() + IDLE_OWNER_PROBE_SECONDS
-            self._set_idle_check_phase("PROBING")
-            self.ipc.broadcast_state("scanning", detail="Verifying...")
-        return started, ended
+        gate = self._state_gate()
+        with gate.lock:
+            if self.state == State.SHUTTING_DOWN:
+                now = time.perf_counter()
+                return now, now
+            self._idle_probe_starting = True
+        try:
+            self._start_attempt("idle_probe")
+            self._publish_lock_marker("VERIFYING")
+            self._set_idle_check_phase("STARTING_UI")
+            self._launch_ui()
+            self.ipc.broadcast_state("idle_detected", detail="System Idle Detected")
+            self._set_idle_check_phase("CAMERA_OPENING")
+            started = time.perf_counter()
+            opened = self._open_camera()
+            ended = time.perf_counter()
+            if ready is not None:
+                ready()
+            if opened:
+                self._idle_check_deadline = time.monotonic() + IDLE_OWNER_PROBE_SECONDS
+                self._set_idle_check_phase("PROBING")
+                self.ipc.broadcast_state("scanning", detail="Verifying...")
+            return started, ended
+        finally:
+            with gate.lock:
+                self._idle_probe_starting = False
 
     def _handle_passive_soft_lock(self) -> None:
         now = time.monotonic()
@@ -1467,7 +1581,8 @@ class MajestyGuardDaemon:
 
     def _launch_ui(self) -> None:
         with self._state_gate().lock:
-            self._launch_ui_locked()
+            if getattr(self, "state", None) is not State.SHUTTING_DOWN:
+                self._launch_ui_locked()
 
     def _launch_ui_locked(self) -> None:
         ui_path = _ROOT_DIR / "ui" / "main.py"
@@ -1674,12 +1789,14 @@ class MajestyGuardDaemon:
         if self._idle_check_deadline <= 0.0 or time.monotonic() < self._idle_check_deadline:
             return False
         self._idle_check_deadline = 0.0
+        self._end_attempt("rejected", "idle_deadline")
         log.info("Idle owner probe elapsed without a verified owner")
         self._enter_soft_lock("idle_check_timeout")
         return True
 
     def _finish_idle_check_owner(self, *, confidence: float, liveness: float) -> None:
         """Return a successful idle probe to the lightweight monitor or persistent idle park."""
+        self._end_attempt("accepted", "owner_verified")
         FaceState.set_recognized(liveness_score=liveness)
         self._absent_frames = 0
         self._stranger_frames = 0
@@ -1709,6 +1826,7 @@ class MajestyGuardDaemon:
         result = self._require_face_engine().process_frame(frame)
         if self._discard_stale_result():
             return
+        self._note_attempt_frame(result)
         self._broadcast_detection_result(result)
         self._log_frame_result("Scanning", frame_no, result)
 
@@ -1998,6 +2116,7 @@ class MajestyGuardDaemon:
         result = self._require_face_engine().process_frame(frame, liveness_mode=liveness_mode)
         if self._discard_stale_result():
             return
+        self._note_attempt_frame(result)
         self._mark_verification_phase("first_result")
         if self._expire_soft_lock_verification_if_needed():
             return
@@ -2133,6 +2252,7 @@ class MajestyGuardDaemon:
 
     def _start_soft_lock_verification(self, detail: str) -> None:
         now = time.monotonic()
+        self._start_attempt("soft_lock_verify")
         self._soft_lock_verify_until = now + SOFT_LOCK_VERIFY_WINDOW_SECONDS
         self._soft_lock_verification_started_at = now
         self._verification_phase_ms = {}
@@ -2156,10 +2276,25 @@ class MajestyGuardDaemon:
         phases = getattr(self, "_verification_phase_ms", None)
         if phases is None:
             return
+        category = {"owner_verified": "accepted", "timeout": "rejected", "stranger": "rejected"}
+        self._end_attempt(category.get(outcome, "ambiguous"), outcome)
         self._mark_verification_phase("decision")
         fields = " ".join(f"{phase}_ms={ms}" for phase, ms in phases.items())
         log.info("[VerifyTiming] outcome=%s %s", outcome, fields)
         self._verification_phase_ms = None
+
+    def _start_attempt(self, kind: str) -> None:
+        if isinstance(attempts := getattr(self, "_attempts", None), VerificationAttempts):
+            attempts.start(kind)
+
+    def _end_attempt(self, outcome: str, reason: str) -> None:
+        if isinstance(attempts := getattr(self, "_attempts", None), VerificationAttempts):
+            attempts.end(outcome, reason)
+
+    def _note_attempt_frame(self, result) -> None:
+        if (getattr(result, "fusion_used", False) is True
+                and isinstance(attempts := getattr(self, "_attempts", None), VerificationAttempts)):
+            attempts.note_fusion()
 
     def _lock_overlay_state_name(self) -> str:
         if self.state == State.SOCIAL_LOCK:
@@ -2171,11 +2306,14 @@ class MajestyGuardDaemon:
     def _enter_soft_lock(self, reason: str) -> None:
         gate = self._state_gate()
         with gate.lock:
+            if self.state == State.SHUTTING_DOWN:
+                return
             gate.bump()
             self._enter_soft_lock_locked(reason)
 
     def _enter_soft_lock_locked(self, reason: str) -> None:
         old = self.state
+        self._end_attempt("ambiguous", "lock_transition")
         self._publish_lock_marker()
         self.state = State.SOFT_LOCK
         audit_log.record("soft_lock", reason=reason, frm=old.name)
@@ -2214,6 +2352,8 @@ class MajestyGuardDaemon:
     def _park_idle_state(self) -> None:
         gate = self._state_gate()
         with gate.lock:
+            if self.state == State.SHUTTING_DOWN:
+                return
             gate.bump()
             self.state = State.IDLE
 
@@ -2487,6 +2627,10 @@ class MajestyGuardDaemon:
 
     def _transition_locked(self, new_state: State) -> None:
         old = self.state
+        if old == State.SHUTTING_DOWN:
+            return
+        if new_state in (State.SYSTEM_LOCKED, State.HOSTILE_LOCK):
+            self._end_attempt("ambiguous", "lock_transition")
         if new_state in (State.SOCIAL_LOCK, State.HOSTILE_LOCK):
             self._publish_lock_marker()
         self.state = new_state
@@ -2668,7 +2812,8 @@ if __name__ == "__main__":
             is_clean_teardown = False
             state_was_locked = False
             if _ACTIVE_DAEMON is not None:
-                is_clean_teardown = getattr(_ACTIVE_DAEMON, "_is_tearing_down", False)
+                is_clean_teardown = (getattr(_ACTIVE_DAEMON, "_is_tearing_down", False)
+                                     or _ACTIVE_DAEMON.state is State.SHUTTING_DOWN)
                 state_was_locked = _ACTIVE_DAEMON.state in (
                     State.SOFT_LOCK, State.SOCIAL_LOCK, State.HOSTILE_LOCK, State.SYSTEM_LOCKED
                 )

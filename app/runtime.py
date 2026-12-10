@@ -15,6 +15,8 @@ from typing import Callable, Optional, Sequence
 import psutil
 
 from app import process_identity
+from app.shutdown_channel import request_shutdown
+from daemon.audit_log import AuditLog
 from app.config import (
     BACKGROUND_ACTIVITY_MODES,
     MAX_IDLE_TIMEOUT_SECONDS,
@@ -55,6 +57,8 @@ log = logging.getLogger(__name__)
 def packaged_child_env() -> dict[str, str]:
     env = dict(os.environ)
     if getattr(sys, "frozen", False):
+        # Packaged workers get explicit settings below, not arbitrary developer overrides.
+        env = {name: value for name, value in env.items() if not name.upper().startswith("MG_")}
         env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
         bundle_dir = getattr(sys, "_MEIPASS", None)
         if bundle_dir and "PATH" in env:
@@ -102,6 +106,8 @@ class Supervisor:
         self._gave_up = False
         self._last_recovery_at: Optional[float] = None
         self._protection_start_issue = ""
+        self._control_note = ""
+        self._control_audit = AuditLog(self._settings_path.parent / "control-audit.log")
 
     def status(self) -> RuntimeStatus:
         if self._enrollment_process is not None and self._enrollment_process.poll() is not None:
@@ -370,79 +376,94 @@ class Supervisor:
         """
         if not self.session_locked():
             return False
+        return self._control_worker()[0] != process_identity.STALE
+
+    def _control_worker(self):
+        """Return identity, PID, and the original Popen when this is our child."""
         process = self._process
         if process is not None and process.poll() is None:
-            return True
-        state = self._orphan_state()
-        if process is None:
-            # No child of ours: only a record that is positively dead releases the controls
-            # (a missing record is not evidence that nothing holds the lock).
-            return state != process_identity.STALE
-        # A child we know has died cannot hold the lock, but another daemon that is provably
-        # alive (relaunched by the monitor, say) still can.
-        return state == process_identity.LIVE
-
-    def _stop_orphan(self, deadline: float) -> bool:
-        """Stop a daemon we did not start and confirm that process exited."""
-        state = self._orphan_state()
-        if state == process_identity.STALE:
-            return True
-        if state == process_identity.UNKNOWN:
-            return not self._has_daemon_record() and not self.session_locked()
+            return process_identity.LIVE, getattr(process, "pid", 0), process
         pid, created = self._daemon_record()
-        if self.controls_locked():
-            return False
-        remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
-        if not process_identity.terminate_if_same(pid, created, probe=self._identity_probe, wait_ms=remaining_ms):
-            return False  # Keep the record when identity or exit could not be confirmed.
-        for name in (process_identity.RECORD_NAME, "daemon.pid"):
-            try:
-                (self._state_dir() / name).unlink(missing_ok=True)
-            except OSError:
-                pass
-        return True
+        if not pid and not self._has_daemon_record():
+            if process is not None or not self.session_locked():
+                return process_identity.STALE, 0, None
+        state = process_identity.classify(pid, created, probe=self._identity_probe)
+        if state == process_identity.LIVE and created is None:
+            state = process_identity.UNKNOWN
+        return state, pid, None
 
-    def stop(self, timeout_seconds: float = 5.0) -> bool:
-        """Stop the worker and confirm its tracked descendants have exited."""
+    def control_note(self) -> str:
+        return self._control_note
+
+    def _control_event(self, event, action, reason):
+        self._control_audit.record(event, action=action, reason=reason)
+
+    def quit_protection(self) -> bool:
+        return self.stop(action="quit")
+
+    def stop(self, timeout_seconds: float = 5.0, *, action: str = "stop") -> bool:
+        """Ask the daemon to stop itself; confirm exit before reporting success."""
+        self._control_note = ""
         if self.controls_locked():
+            self._control_event("control_blocked", action, "locked")
             return False
-        process = self._process
-        owned_process = process is not None
         try:
             children = self._owned_daemon_children()
             if self.controls_locked():
+                self._control_event("control_blocked", action, "locked")
                 return False
+            state, pid, process = self._control_worker()
+            if state != process_identity.STALE:
+                if state != process_identity.LIVE or not pid:
+                    return self._shutdown_unconfirmed(action, "unknown_worker")
+                adopted = None
+                if process is None:
+                    identity = self._daemon_record()
+                    adopted = psutil.Process(pid)
+                    if identity[0] != pid or self._daemon_record() != identity or self._control_worker() != (state, pid, None):
+                        return self._shutdown_unconfirmed(action, "identity_changed")
+                    children = adopted.children(recursive=True)
+                worker = process if process is not None else adopted
+                result = request_shutdown(pid, action)
+                if result != "accepted":
+                    try:
+                        worker.wait(timeout=0)
+                    except (subprocess.TimeoutExpired, psutil.TimeoutExpired):
+                        if result is None:
+                            return self._shutdown_unconfirmed(action)
+                        self._control_note = "Protection is busy or locked. Try again after the check or lock ends."
+                        return False
+                    if self._control_worker()[0] != process_identity.STALE:
+                        return self._shutdown_unconfirmed(action, "identity_changed")
+                else:
+                    worker.wait(timeout=max(0.1, float(timeout_seconds)))
+                    if self._control_worker()[0] != process_identity.STALE:
+                        return self._shutdown_unconfirmed(action, "exit_not_confirmed")
             deadline = time.monotonic() + max(0.1, float(timeout_seconds))
-            if process is not None and process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=max(0.0, deadline - time.monotonic()))
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait(timeout=0.5)
-            # Stop all known descendants before waiting, so a slow helper
-            # cannot consume the entire budget while others keep running.
-            for child in reversed(children):
-                try:
-                    child.kill()
-                except psutil.NoSuchProcess:
-                    pass
             for child in children:
                 try:
                     child.wait(timeout=max(0.1, deadline - time.monotonic()))
                 except psutil.NoSuchProcess:
                     pass
-        except (OSError, subprocess.TimeoutExpired, psutil.Error):
-            log.exception("Could not confirm that all protection processes stopped")
+        except (subprocess.TimeoutExpired, psutil.TimeoutExpired):
+            self._control_event("control_exit_unconfirmed", action, "exit_timeout")
+            self._control_note = "Shutdown was requested, but exit is not confirmed. Sign out of Windows if it stays stuck."
             return False
-        else:
-            self._process = None
-            self._worker_children.clear()
-            self._resume_after_enrollment = False
-            self._last_recovery_at = None
-            # A process launched and reaped by this Supervisor is accounted for. If this
-            # Supervisor adopted a pre-existing daemon, stop it only with proven identity.
-            return True if owned_process else self._stop_orphan(deadline)
+        except (OSError, psutil.Error):
+            log.exception("Could not confirm that all protection processes stopped")
+            return self._shutdown_unconfirmed(action, "worker_error")
+        self._process = None
+        self._worker_children.clear()
+        self._resume_after_enrollment = False
+        self._last_recovery_at = None
+        if state == process_identity.STALE:
+            self._clear_lock_state()
+        return True
+
+    def _shutdown_unconfirmed(self, action: str, reason: str = "worker_unreachable") -> bool:
+        self._control_event("control_blocked", action, reason)
+        self._control_note = "Protection shutdown could not be confirmed. To end it, sign out of Windows and back in."
+        return False
 
     def _clear_lock_state(self) -> None:
         """After an allowed pause nothing can enforce a stale LOCKED marker."""
@@ -457,16 +478,16 @@ class Supervisor:
 
     def pause(self) -> bool:
         if self.controls_locked():
+            self._control_event("control_blocked", "pause", "locked")
             return False
         settings = load_settings(self._settings_path)
         if not self._save_settings(
             replace(settings, paused=True),
         ):
             return False
-        if not self.stop():
+        if not self.stop(action="pause"):
             self._save_settings(settings)
             return False
-        self._clear_lock_state()
         return True
 
     def resume(self) -> bool:

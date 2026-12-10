@@ -68,12 +68,13 @@ def test_cmd_server_rejects_matching_pid_that_fails_stability_check(monkeypatch)
     assert server._is_expected_client(4242) is False
 
 
-def test_cmd_server_fails_closed_when_stability_check_cannot_run():
-    server = CMDServer(lambda *_: None, expected_client_pid=lambda: 4242)
+def test_cmd_server_fails_closed_when_stability_check_cannot_run(monkeypatch):
+    import psutil
 
-    # No patching: the real stability check runs against PID 4242, which
-    # does not exist in the test process table. psutil lookup must fail
-    # closed (reject) rather than accept an unverifiable client.
+    server = CMDServer(lambda *_: None, expected_client_pid=lambda: 4242)
+    def missing(pid):
+        raise psutil.NoSuchProcess(pid)
+    monkeypatch.setattr(psutil, "Process", missing)
     assert server._is_expected_client(4242) is False
 
 

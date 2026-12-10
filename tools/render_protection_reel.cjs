@@ -26,7 +26,7 @@ async function main() {
     if (reel.split(from).length !== 2) throw new Error("Unrecognized reel: " + from);
     reel = reel.replace(from, to);
   };
-  adapt("clamp(minDim / 410, 0.72, 1.38)", "minDim / 245");
+  adapt("clamp(minDim / 410, 0.72, 1.38)", "minDim / 340");
   adapt("h * 0.44", "h * 0.5");
   adapt("drawBackdrop(theme, t, cx, cy, minDim);", "ctx.clearRect(0, 0, w, h);");
   adapt("minDim * 0.25", "minDim * 0.431");
@@ -46,23 +46,33 @@ async function main() {
     html = html.replace(from, to);
   }
   if (intro) {
-    // Keep every chapter, but not the full-card white flash or simulated telemetry.
-    replaceOnce("ctx.fillStyle = theme.flashBg;", 'ctx.fillStyle = "transparent";');
-    replaceOnce("drawBackdrop(theme, t, cx, cy, minDim);", "ctx.clearRect(0, 0, w, h);");
-    replaceOnce("const cx = w * 0.5 + sx;", "const cx = w * 0.5;");
-    replaceOnce("const cy = h * 0.46 + sy;", "const cy = h * 0.5;");
-    replaceOnce("minDim * 0.22) + \"px 'Syne'", "minDim * 0.062) + \"px 'Syne'");
-    replaceOnce("cy - minDim * 0.16", "cy - minDim * 0.32");
-    replaceOnce("cy + minDim * 0.18", "cy + minDim * 0.32");
-    replaceOnce("cx + lerp(-90, 40, prog(t, 0, 1))", "cx");
-    replaceOnce("cx + lerp(90, -40, prog(t, 0, 1))", "cx");
-    replaceOnce("const heroCy = cy - pDolly * minDim * 0.095;", "const heroCy = cy - pDolly * minDim * 0.062;");
-    replaceOnce("cy - pDolly * minDim * 0.09, minDim * 0.29", "cy - pDolly * minDim * 0.062, minDim * 0.29");
-    replaceOnce("const wordY = heroCy + 106 * heroScale;", "const wordY = cy + minDim * 0.27;");
+    // The export has its own ignition pass. Retain the timing of the later beats,
+    // but remove the source's second shutter, camera shake, and flash cut.
+    const firstBeat = html.indexOf("        // Micro camera impact shake");
+    const secondBeat = html.indexOf("        /* ---- BEAT 2", firstBeat);
+    if (firstBeat < 0 || secondBeat < 0) throw new Error("Unrecognized intro beats");
+    html = html.slice(0, firstBeat) + `
+        const cx = w / 2;
+        const cy = h / 2;
+    ` + html.slice(secondBeat);
+    replaceOnce("if (t >= 0.80 && t < 2.15) {", "if (t >= 0.80 && t < 2.38) {");
+    replaceOnce("            pIn\n          );", "            pIn * (1 - easeInOutCubic(prog(t, 2.12, 2.38)))\n          );");
+    replaceOnce("            ctx.fillStyle = \"#FFFFFF\";\n            ctx.shadowColor = theme.accent;\n            ctx.shadowBlur = 36 * pCollapse;",
+                "            ctx.fillStyle = theme.accent;\n            ctx.globalAlpha = 0.65 * (1 - easeInOutCubic(prog(t, 2.12, 2.38)));\n            ctx.shadowColor = theme.accent;\n            ctx.shadowBlur = 20;");
+    replaceOnce("const pReset = easeInExpo(prog(t, 6.28, 6.80));", `const pReset = easeInExpo(prog(t, 6.28, 6.80));
+          const settle = easeInOutCubic(prog(t, 5.94, 6.55));
+          const opticalCenterY = cy - pDolly * minDim * 0.052 * (1 - settle);`);
+    replaceOnce("const heroScale = baseScale\n            * lerp(1.26, 1.0, easeOutExpo(prog(t, 2.22, 2.95)))\n            * lerp(1.0, 0.88, pDolly)\n            * (1 + 0.018 * Math.sin(t * Math.PI * 2 / BEAT_SEC) * pDolly)\n            * (1 + pReset * 0.45);",
+                "const heroScale = minDim / 340 * lerp(1.03, 0.98, easeInOutCubic(prog(t, 2.22, 3.60)));");
+    replaceOnce("const heroCy = cy - pDolly * minDim * 0.095;", "const heroCy = opticalCenterY;");
+    replaceOnce("cy - pDolly * minDim * 0.09, minDim * 0.29", "opticalCenterY, minDim * lerp(0.29, 0.40, settle)");
+    replaceOnce("const wordY = heroCy + 106 * heroScale;", "const wordY = cy + minDim * 0.265;");
+    replaceOnce("const letterSpace = lerp(12, 4, pWord);", "const letterSpace = lerp(5, 3, pWord);");
+    replaceOnce("easeOutBack(clamp(prog(t, 3.65 + i * 0.022, 4.05 + i * 0.022), 0, 1))",
+                "easeOutExpo(prog(t, 3.65 + i * 0.022, 4.05 + i * 0.022))");
+    replaceOnce("wordY + lerp(32, 0, cp)", "wordY + lerp(15, 0, cp)");
     replaceOnce("const rgbShift = t < 2.65 ? (1 - prog(t, 2.22, 2.65)) * 12 : (t >= 3.25 && t < 3.45 ? (1 - prog(t, 3.25, 3.45)) * 5 : 0);", "const rgbShift = 0;");
     replaceOnce("lerp(-0.76, 0, springDamped(pSwing, 2.5, 4.2))", "lerp(-0.46, 0, easeOutExpo(pSwing))");
-    replaceOnce("theme.dark ? \"#050709\" : \"#101218\"", '"#182026"');
-    html = html.replaceAll("color: theme.flashInk,", "color: theme.accent,");
     replaceOnce("              BOOT_STEPS[stepIdx],", '              "",');
     replaceOnce("              uiFade\n", "              0\n");
     replaceOnce('ctx.fillText(Math.round(progress01 * 100) + "%", px + pillW - 16, dotY + 0.5);', "");
@@ -72,10 +82,10 @@ async function main() {
         resize();
         ${intro ? `
         const theme = THEMES.obsidian;
-        if (time >= .92) renderIntroReel(theme, time);
-        if (time < .96) {
+        if (time >= .80) renderIntroReel(theme, time);
+        if (time < 1.15) {
           const lockup = easeInOutCubic(prog(time, 0, .62));
-          const release = 1 - easeInOutCubic(prog(time, .82, .96));
+          const release = 1 - easeInOutCubic(prog(time, .82, 1.15));
           const center = 210;
           const radius = 140 + 18 * lockup;
           ctx.save();

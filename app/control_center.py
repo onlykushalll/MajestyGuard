@@ -21,10 +21,10 @@ from PyQt6.QtWidgets import (
     QBoxLayout,
     QComboBox,
     QDialog,
+    QDialogButtonBox,
     QFrame,
     QGridLayout,
     QHBoxLayout,
-    QInputDialog,
     QLabel,
     QLineEdit,
     QMainWindow,
@@ -39,6 +39,7 @@ from PyQt6.QtWidgets import (
 )
 
 from app import activity
+from app.about_film import AboutFilm
 from app.access_pin import AccessPin, IDLE_SECONDS, valid_pin
 from app.aperture import Aperture
 from app.cc_theme import THEMES, reduced_motion, stylesheet
@@ -205,6 +206,7 @@ class ControlCenter(QMainWindow):
         self._access_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._access_timer.timeout.connect(self._expire_app_access)
         self._app_auth_pending = False
+        self._pin_dialog: QDialog | None = None
         theme = self._appearance.value("theme", "daylight")
         self.setProperty("ccReduceMotion", self._appearance.value("reduceMotion", False, type=bool))
         self.setProperty("ccTheme", theme if isinstance(theme, str) and theme in THEMES else "daylight")
@@ -212,6 +214,7 @@ class ControlCenter(QMainWindow):
         self._tray_health = None
         self._quitting = False
         self._about_dialog: QDialog | None = None
+        self._about_film: AboutFilm | None = None
         self._motion_preview: MotionPreview | None = None
         self._practice = None
         self._release_watch = None
@@ -333,6 +336,8 @@ class ControlCenter(QMainWindow):
                 self._pin_field.setFocus()
         if hasattr(self, "_quick"):
             self._quick.hide()
+        if self._about_dialog is not None:
+            self._about_dialog.reject()
 
     def _verify_app_access(self) -> bool:
         if self._app_auth_pending or self._controls_locked() or self._operation is not None:
@@ -369,13 +374,48 @@ class ControlCenter(QMainWindow):
         self.refresh()
 
     def _ask_pin(self, title, message):
-        return QInputDialog.getText(self, title, message, QLineEdit.EchoMode.Password)
+        dialog = QDialog(self)
+        dialog.setObjectName("pinDialog")
+        dialog.setWindowTitle(title)
+        dialog.setWindowFlag(Qt.WindowType.WindowContextHelpButtonHint, False)
+        dialog.setFixedWidth(310)
+        box = QVBoxLayout(dialog)
+        box.setContentsMargins(16, 14, 16, 14)
+        box.setSpacing(10)
+        box.addWidget(_label(message, "detail", dialog, True))
+        field = QLineEdit(dialog)
+        field.setAccessibleName("MajestyGuard PIN")
+        field.setPlaceholderText("PIN")
+        field.setEchoMode(QLineEdit.EchoMode.Password)
+        field.setMaxLength(12)
+        field.setInputMethodHints(Qt.InputMethodHint.ImhDigitsOnly | Qt.InputMethodHint.ImhSensitiveData)
+        box.addWidget(field)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel, dialog)
+        confirm = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        confirm.setText("Pause" if title == "Pause protection" else "Confirm")
+        confirm.setObjectName("primary")
+        confirm.setDefault(True)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        box.addWidget(buttons)
+        self._pin_dialog = dialog
+        field.setFocus()
+        try:
+            accepted = dialog.exec() == QDialog.DialogCode.Accepted
+            return (field.text() if accepted else "", accepted)
+        finally:
+            field.clear()
+            self._pin_dialog = None
+            dialog.deleteLater()
 
-    def _confirm_pin_action(self, action):
+    def _confirm_pin_action(self, action, *, from_tray=False):
+        def blocked():
+            return self._refuse_if_protection_locked() or (not from_tray and self._app_gate_locked())
+
+        if self._app_auth_pending or blocked():
+            return False
         if not self._pin.configured:
             return True  # preserve existing Windows-password gate on upgrade
-        if self._app_auth_pending or self._refuse_while_locked():
-            return False
         self._app_auth_pending = True
         try:
             if self._pin.wait_seconds():
@@ -383,17 +423,28 @@ class ControlCenter(QMainWindow):
                 self.refresh()
                 return False
             pin, accepted = self._ask_pin(action, "Enter your MajestyGuard PIN")
-            if not accepted or self._refuse_while_locked():
+            if not accepted or blocked():
                 return False
             verified, note = self._pin.check(pin)
-            if verified and not self._refuse_while_locked():
-                self._note_app_input()
+            if verified and not blocked():
+                if self._app_access_granted:
+                    self._note_app_input()
                 return True
             self._action_note = note or _LOCKED_NOTE
             self.refresh()
             return False
         finally:
             self._app_auth_pending = False
+
+    def _confirm_deactivation(self, action):
+        if self._app_auth_pending or self._refuse_if_protection_locked():
+            return False
+        if self._supervisor.status() in (RuntimeStatus.PAUSED, RuntimeStatus.STOPPED):
+            return True
+        if not self._pin.configured:
+            return not self._refuse_while_locked()
+        # A tray request can authenticate this action without opening or unlocking the app.
+        return self._confirm_pin_action(action, from_tray=self._app_gate_locked())
 
     def _setup_app_pin(self, *, recovery=False):
         deadline = monotonic() + IDLE_SECONDS
@@ -1211,7 +1262,7 @@ class ControlCenter(QMainWindow):
         return page
 
     def show_about(self) -> None:
-        if self._operation is not None or self._controls_locked():
+        if self._operation is not None or self._controls_locked() or self._app_gate_locked():
             return
         if self._about_dialog is not None:
             self._about_dialog.raise_()
@@ -1242,6 +1293,11 @@ class ControlCenter(QMainWindow):
         content.setContentsMargins(0, 0, 4, 0)
         scroll.setWidget(body)
         box.addWidget(scroll, 1)
+        watch = QPushButton("Watch product film", body)
+        watch.setObjectName("watchProductFilm")
+        watch.setCursor(Qt.CursorShape.PointingHandCursor)
+        watch.clicked.connect(self._show_about_film)
+        content.addWidget(watch, 0, Qt.AlignmentFlag.AlignLeft)
         priv, pbox = _card(body)
         pbox.addWidget(_label("Privacy overlay", "cardTitle", priv))
         pbox.addWidget(_label("The overlay covers your desktop while apps keep running. It is not the Windows lock screen. "
@@ -1289,7 +1345,8 @@ class ControlCenter(QMainWindow):
         grid = QGridLayout()
         grid.setHorizontalSpacing(14)
         grid.setVerticalSpacing(8)
-        for r, (combo, what) in enumerate(((f"Ctrl + 1 to {len(_PAGES)}", "Switch tab"), ("Ctrl + R", "Re-enroll face"),
+        for r, (combo, what) in enumerate((("Ctrl + Shift + L", "Lock now while protection is running"),
+                                           (f"Ctrl + 1 to {len(_PAGES)}", "Switch tab"), ("Ctrl + R", "Re-enroll face"),
                                            ("Ctrl + D", "Open diagnostics"))):
             cap = _label(combo, "keycap", keys)
             cap.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -1305,7 +1362,26 @@ class ControlCenter(QMainWindow):
         self._about_dialog = page
         page.open()
 
+    def _show_about_film(self) -> None:
+        if (self._about_dialog is None or self._operation is not None
+                or self._controls_locked() or self._app_gate_locked()):
+            return
+        if self._about_film is not None:
+            self._about_film.raise_()
+            return
+        film = AboutFilm(self._about_dialog)
+        self._about_film = film
+        film.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        film.finished.connect(self._about_film_closed)
+        film.open()
+        film.play()
+
+    def _about_film_closed(self, _result: int) -> None:
+        self._about_film = None
+
     def _about_closed(self, _result: int) -> None:
+        if self._about_film is not None:
+            self._about_film.reject()
         self._about_dialog = None
         self._touchpad_settings_button = None
         self._touchpad_note = None
@@ -1543,7 +1619,7 @@ class ControlCenter(QMainWindow):
             btn.style().polish(btn)
 
     # --------------------------------------------------------------- refresh
-    def _apply_lock_state(self, locked: bool) -> None:
+    def _apply_lock_state(self, locked: bool, *, operation_pending: bool = False) -> None:
         for widget in (self._reenroll_btn, self._startover_btn, self._timeout_input,
                        self._save_timeout_button, self._info_button, self._background_activity, self._app_lock_switch,
                        self._history_visibility, self._practice_button, self._display_choice,
@@ -1551,7 +1627,9 @@ class ControlCenter(QMainWindow):
                        self._app_lock_shortcut, *self._preset_buttons):
             widget.setEnabled(not locked)
         if locked:
-            if self._app_access_granted:
+            if self._pin_dialog is not None:
+                self._pin_dialog.reject()
+            if self._app_access_granted and not operation_pending:
                 self._relock_control_center()
             if self._practice is not None:
                 self._practice.reject()
@@ -1567,10 +1645,15 @@ class ControlCenter(QMainWindow):
             self._detail_label.setText(_LOCKED_NOTE)
 
     def _refuse_while_locked(self) -> bool:
-        if self._operation is not None:
+        if self._refuse_if_protection_locked():
             return True
         if self._app_gate_locked():
             self.show_center()
+            return True
+        return False
+
+    def _refuse_if_protection_locked(self) -> bool:
+        if self._operation is not None:
             return True
         if not self._controls_locked():
             return False
@@ -1920,7 +2003,7 @@ class ControlCenter(QMainWindow):
         if (self._supervisor.status() is not RuntimeStatus.RUNNING
                 or getattr(self._supervisor, "enrollment_running", lambda: False)()):
             return
-        if not self._confirm_pin_action("Pause protection"):
+        if not self._confirm_deactivation("Pause protection") or self._supervisor.status() is not RuntimeStatus.RUNNING:
             return
 
         def done(ok):
@@ -1954,7 +2037,7 @@ class ControlCenter(QMainWindow):
         self._operation = (_LIFECYCLE_WORKER.submit(work), done)
         self._brand.set_busy(True)
         self._quick.brand.set_busy(True)
-        self._apply_lock_state(True)
+        self._apply_lock_state(True, operation_pending=True)
         self._detail_label.setText(label)
         if protection_start:
             self._status_label.setText("Starting protection")
@@ -2018,8 +2101,6 @@ class ControlCenter(QMainWindow):
     def save_idle_timeout(self) -> None:
         if self._refuse_while_locked():
             return
-        if not self._confirm_pin_action("Change lock timeout"):
-            return
         seconds = self._timeout_input.value()
         self._mark_current_preset()
         if self._supervisor.set_idle_timeout(seconds):
@@ -2035,8 +2116,7 @@ class ControlCenter(QMainWindow):
     def _save_background_activity(self, _index: int) -> None:
         choice = self._background_activity
         save = getattr(self._supervisor, "set_background_activity", None)
-        if (not self._refuse_while_locked() and self._confirm_pin_action("Change locked media behavior")
-                and callable(save) and save(choice.currentData())):
+        if not self._refuse_while_locked() and callable(save) and save(choice.currentData()):
             self._media_note.setText("Saved for the next overlay lock.")
         else:
             previous = choice.blockSignals(True)
@@ -2049,8 +2129,7 @@ class ControlCenter(QMainWindow):
 
     def _save_destination(self, index):
         save = getattr(self._supervisor, "set_signin_on_overlay", None)
-        if (self._refuse_while_locked() or not self._confirm_pin_action("Change lock destination")
-                or not callable(save) or not save(index == 1)):
+        if self._refuse_while_locked() or not callable(save) or not save(index == 1):
             self._lock_destination.setCurrentIndex(int(load_settings(self._settings_path).windows_signin_on_overlay))
             self._destination_note.setText("Lock destination was not changed.")
         else:
@@ -2059,7 +2138,7 @@ class ControlCenter(QMainWindow):
                                            "Saved for the next protection start. Touchpad gestures may expose apps over the overlay.")
 
     def start_reenrollment(self) -> None:
-        if self._refuse_while_locked() or not self._confirm_pin_action("Refresh face profile"):
+        if self._refuse_while_locked():
             return
         self._run_lifecycle("Opening face setup...", self._supervisor.start_enrollment, self._enrollment_result)
 
@@ -2070,7 +2149,7 @@ class ControlCenter(QMainWindow):
         self._enroll_sub.setText(message)
 
     def start_over_enrollment(self) -> None:
-        if self._refuse_while_locked() or not self._confirm_pin_action("Replace face profile"):
+        if self._refuse_while_locked():
             return
         self._run_lifecycle("Opening face setup...",
                             lambda: self._supervisor.start_enrollment(start_over=True), self._enrollment_result)
@@ -2132,13 +2211,13 @@ class ControlCenter(QMainWindow):
         self._diagnostic_note.show()
 
     def stop_protection(self) -> None:
-        if self._refuse_while_locked() or not self._confirm_pin_action("Stop protection"):
+        if not self._confirm_deactivation("Stop protection"):
             return
         self._run_lifecycle("Stopping protection...", self._supervisor.stop,
                             lambda ok: self._result_note(ok, "Could not stop protection."))
 
     def _run_primary_action(self) -> None:
-        if self._refuse_while_locked():
+        if self._app_auth_pending or self._refuse_if_protection_locked():
             return
         enrolled = self._supervisor.enrollment_present()
         status = self._supervisor.status()
@@ -2147,14 +2226,18 @@ class ControlCenter(QMainWindow):
                 or getattr(self._supervisor, "enrollment_running", lambda: False)()):
             self.refresh()
             return
+        if status is not RuntimeStatus.RUNNING or not enrolled:
+            if self._refuse_while_locked():
+                return
         if not enrolled:
             enrollment = getattr(self._supervisor, "start_enrollment", None)
-            if callable(enrollment) and self._confirm_pin_action("Set up face profile"):
+            if callable(enrollment):
                 self._run_lifecycle("Opening face setup...", enrollment,
                                     lambda ok: self._result_note(ok, "Face setup could not open."))
             return
         if status is RuntimeStatus.RUNNING:
-            if not self._confirm_pin_action("Pause protection"):
+            if (not self._confirm_deactivation("Pause protection")
+                    or self._supervisor.status() is not RuntimeStatus.RUNNING):
                 return
             self._run_lifecycle("Pausing protection...", self._supervisor.pause,
                                 lambda ok: self._result_note(ok, "Could not pause protection. Check Diagnostics."))
@@ -2186,15 +2269,14 @@ class ControlCenter(QMainWindow):
         self._tray.show()
 
     def quit_application(self) -> None:
-        if self._refuse_while_locked():
-            self.show_center()
+        if self._app_auth_pending or self._refuse_if_protection_locked():
             return
         if getattr(self._supervisor, "enrollment_running", lambda: False)():
             self._action_note = "Close face setup before quitting MajestyGuard."
             self.refresh()
             self.show_center()
             return
-        if self._confirm_pin_action("Quit MajestyGuard"):
+        if self._confirm_deactivation("Quit MajestyGuard"):
             work = getattr(self._supervisor, "quit_protection", self._supervisor.stop)
             self._run_lifecycle("Closing MajestyGuard...", work, self._finish_quit)
 

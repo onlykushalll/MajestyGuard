@@ -294,6 +294,9 @@ class Feedback:
     calibration: float = 0.0        # 0..1
     fill: dict = field(default_factory=dict)  # bucket -> 0..1 for required buckets
     face_box: Optional[tuple[float, float, float, float]] = None
+    target_count: int = 0
+    target_goal: int = 0
+    target_hint: str = ""
 
 
 @dataclass
@@ -657,11 +660,21 @@ class CoverageCollector:
 
     def _fb(self, accepted: bool, reason: str = "", bucket: Optional[str] = None) -> Feedback:
         self._progress = max(self._progress, self._compute_progress())
+        target = self.next_target()
+        count = self._count(target) if target else 0
+        goal = self.config.minimums(self.pitch_reliable).get(target, 0)
+        hint = ""
+        if self.config.guided and bucket in (UP_LEFT, UP_RIGHT, DOWN_LEFT, DOWN_RIGHT):
+            if target in (LEFT_MILD, RIGHT_MILD):
+                hint = "chin_level"
+            elif target in (UP, DOWN):
+                hint = "face_forward"
         return Feedback(
             state=self.state, progress=self._progress, accepted=accepted, reason=reason,
-            bucket=bucket, cue=self.next_cue(), target=self.next_target(), total=len(self.samples),
+            bucket=bucket, cue=CUE_FOR_BUCKET.get(target, ""), target=target, total=len(self.samples),
             calibration=self._calibration_fraction(),
             fill=self._fill() if self.state != CALIBRATING else {},
+            target_count=count, target_goal=goal, target_hint=hint,
         )
 
     # ---- finalize --------------------------------------------------------

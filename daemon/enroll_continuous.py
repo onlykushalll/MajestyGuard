@@ -79,10 +79,13 @@ class Analyzer:
     liveness_score: Callable[[np.ndarray, Any], float]
     enhance: Callable[[np.ndarray], np.ndarray]
     config: CoverageConfig
+    embed: Callable[[np.ndarray, Any], Any] | None = None
 
     def observe(self, raw_frame: np.ndarray, t: float, frame_id: int) -> Observation:
         frame = self.enhance(raw_frame)
         faces: list = []
+        emb = None
+        raw_embedding = None
         try:
             faces = self.detect(frame)
             if len(faces) != 1:
@@ -108,20 +111,27 @@ class Analyzer:
                 face_box=(1.0 - x2 / w, y1 / h, 1.0 - x1 / w, y2 / h),
             )
             pose = pose_from_5pt(getattr(face, "kps", None))
-            emb = getattr(face, "normed_embedding", None)
-            if pose is None or emb is None:
-                return obs                      # collector reports no_embedding / quality
-            obs.yaw, obs.pitch, obs.roll = pose
-            obs.embedding = np.asarray(emb, dtype=np.float32).copy()
             cfg = self.config
-            # Liveness is the expensive step: run it only for frames that
-            # already passed every cheaper gate.
-            if not framing and det >= cfg.min_det and obs.quality >= cfg.min_quality:
+            if (pose is None or framing or not np.isfinite(det) or det < cfg.min_det
+                    or not np.isfinite(obs.quality) or obs.quality < cfg.min_quality):
+                return obs
+            obs.yaw, obs.pitch, obs.roll = pose
+            # Describe only single-face frames that pass the inexpensive gates.
+            if self.embed is not None:
+                raw_embedding = self.embed(frame, face)
+            emb = getattr(face, "normed_embedding", None)
+            if emb is not None and np.all(np.isfinite(emb)) and np.any(emb):
                 obs.live_score = float(self.liveness_score(frame, face))
+                obs.embedding = np.asarray(emb, dtype=np.float32).copy()
             return obs
         finally:
-            for f in faces:
-                e = getattr(f, "normed_embedding", None)
+            for e in (emb, raw_embedding):
+                if isinstance(e, np.ndarray) and e.flags.writeable:
+                    e.fill(0)
+            for face in faces:
+                # In the production detector-only path the Face owns the raw
+                # vector, including if recognition raised before returning it.
+                e = getattr(face, "embedding" if self.embed else "normed_embedding", None)
                 if isinstance(e, np.ndarray) and e.flags.writeable:
                     e.fill(0)
             if frame is not raw_frame:
@@ -353,6 +363,7 @@ def _build_analyzer(config: CoverageConfig):
     from import_speedups import skip_unused_insightface_modules
     skip_unused_insightface_modules()
     from insightface.app import FaceAnalysis
+    from insightface.app.common import Face
     from liveness_detector import LivenessDetector
 
     models = resolve_resource_dir("models_insightface")
@@ -369,9 +380,18 @@ def _build_analyzer(config: CoverageConfig):
     log.info("Loading liveness model")
     liveness = LivenessDetector(model_dir=str(live_dir), defer_heavy_models=True)
     liveness.reset_session()
+
+    def detect_faces(frame):
+        boxes, landmarks = app.det_model.detect(frame, max_num=0, metric="default")
+        return [
+            Face(bbox=box[:4], kps=None if landmarks is None else landmarks[i], det_score=box[4])
+            for i, box in enumerate(boxes)
+        ]
+
     analyzer = Analyzer(
-        detect=app.get, measure_quality=measure_face_quality,
+        detect=detect_faces, measure_quality=measure_face_quality,
         liveness_score=liveness.score_fast, enhance=enhance_frame, config=config,
+        embed=app.models["recognition"].get,
     )
     return analyzer, liveness
 
@@ -417,19 +437,20 @@ def open_enrollment_camera(cv2, index, stop):
 
 def self_test() -> int:
     """Exercise native imports and model initialization without capture or UI."""
-    from types import SimpleNamespace
-
     _load_window()
     liveness = None
     synthetic_frame = None
+    synthetic_embedding = None
     try:
         from scipy import signal
 
         signal.butter(2, (0.1, 0.4), btype="band")
         analyzer, liveness = _build_analyzer(CoverageConfig())
+        from insightface.app.common import Face
+
         synthetic_frame = np.full((480, 640, 3), 128, dtype=np.uint8)
         synthetic_frame[200:400, 220:420:2] = 180
-        synthetic_face = SimpleNamespace(
+        synthetic_face = Face(
             bbox=np.array([220.0, 200.0, 420.0, 400.0], dtype=np.float32),
             kps=np.array(
                 [[280.0, 260.0], [360.0, 260.0], [320.0, 300.0], [290.0, 345.0], [350.0, 345.0]],
@@ -440,11 +461,16 @@ def self_test() -> int:
         detected = analyzer.detect(synthetic_frame)
         if not isinstance(detected, list):
             raise RuntimeError("FaceAnalysis detect() returned invalid result")
+        synthetic_embedding = analyzer.embed(synthetic_frame, synthetic_face)
+        if synthetic_embedding.shape != (512,) or not np.all(np.isfinite(synthetic_embedding)):
+            raise RuntimeError("Invalid recognition vector from self-test")
         score = float(analyzer.liveness_score(synthetic_frame, synthetic_face))
         if not (0.0 <= score <= 1.0):
             raise RuntimeError(f"Invalid liveness score from self-test: {score}")
         return 0
     finally:
+        if isinstance(synthetic_embedding, np.ndarray):
+            synthetic_embedding.fill(0)
         if isinstance(synthetic_frame, np.ndarray) and synthetic_frame.flags.writeable:
             synthetic_frame.fill(0)
         if liveness is not None and hasattr(liveness, "close"):

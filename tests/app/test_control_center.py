@@ -193,6 +193,88 @@ def test_app_pin_timeout_during_confirmation_cancels_the_action(qapp, tmp_path, 
     view.hide()
 
 
+def test_unlocked_center_does_not_reprompt_for_normal_actions(qapp, tmp_path, monkeypatch):
+    sup = FakeSupervisor(RuntimeStatus.RUNNING)
+    view = ControlCenter(sup, tmp_path / "settings.json")
+    assert view._pin.set_pin("780419")
+    view._app_lock_enabled = True
+    view.show_center()
+    view._grant_app_access()
+    monkeypatch.setattr(view, "_ask_pin", lambda *_: pytest.fail("An unlocked settings action asked for a PIN"))
+    view.apply_timeout_preset(120)
+    view.start_reenrollment()
+    assert sup.idle_timeout == 120 and sup.enrollment_calls == 1
+    view.hide()
+
+
+def test_tray_pause_from_closed_center_asks_once_without_unlocking_center(qapp, tmp_path, monkeypatch):
+    sup = FakeSupervisor(RuntimeStatus.RUNNING)
+    view = ControlCenter(sup, tmp_path / "settings.json")
+    assert view._pin.set_pin("780419")
+    view._app_lock_enabled = True
+    view._relock_control_center()
+    requests = []
+    monkeypatch.setattr(view, "_ask_pin", lambda title, _: (requests.append(title) or "780419", True))
+    view._tray_primary_action.trigger()
+    assert requests == ["Pause protection"] and sup.status() is RuntimeStatus.PAUSED
+    assert view._app_gate_locked() and not view.isVisible()
+    monkeypatch.setattr(qapp, "quit", lambda: None)
+    view.quit_application()
+    assert requests == ["Pause protection"] and view._quitting
+
+
+def test_pause_aborts_if_protection_locks_while_pin_is_open(qapp, tmp_path, monkeypatch):
+    sup = FakeSupervisor(RuntimeStatus.RUNNING)
+    sup.controls_locked = lambda: False
+    view = ControlCenter(sup, tmp_path / "settings.json")
+    assert view._pin.set_pin("780419")
+    view._app_lock_enabled = True
+    view._relock_control_center()
+    def answer(*_):
+        sup.controls_locked = lambda: True
+        return "780419", True
+    monkeypatch.setattr(view, "_ask_pin", answer)
+    view._tray_primary_action.trigger()
+    assert sup.stop_calls == 0
+
+
+def test_pin_prompt_is_compact_and_does_not_keep_the_pin(qapp, tmp_path):
+    from PyQt6.QtCore import QTimer
+    from PyQt6.QtWidgets import QLineEdit
+
+    view = ControlCenter(FakeSupervisor(RuntimeStatus.RUNNING), tmp_path / "settings.json")
+    seen = []
+
+    def fill():
+        dialog = view._pin_dialog
+        field = dialog.findChild(QLineEdit)
+        seen.append((dialog.width(), field.echoMode(), field.maxLength(), dialog))
+        field.setText("780419")
+        dialog.accept()
+
+    QTimer.singleShot(0, fill)
+    assert view._ask_pin("Pause protection", "Enter your MajestyGuard PIN") == ("780419", True)
+    width, mode, limit, dialog = seen[0]
+    assert (width, mode, limit) == (310, QLineEdit.EchoMode.Password, 12)
+    assert not dialog.findChild(QLineEdit).text() and view._pin_dialog is None
+
+
+def test_async_pause_keeps_the_open_control_center_unlocked(qapp, tmp_path, monkeypatch):
+    sup = FakeSupervisor(RuntimeStatus.RUNNING)
+    view = ControlCenter(sup, tmp_path / "settings.json", async_actions=True)
+    assert view._pin.set_pin("780419")
+    view._app_lock_enabled = True
+    view.show_center()
+    view._grant_app_access()
+    monkeypatch.setattr(view, "_ask_pin", lambda *_: ("780419", True))
+    view._primary_button.click()
+    view._operation[0].result(timeout=3)
+    view._complete_operation()
+    assert sup.status() is RuntimeStatus.PAUSED
+    assert not view._app_gate_locked()
+    view.hide()
+
+
 def test_header_app_lock_link_reaches_pin_settings(qapp, tmp_path):
     view = ControlCenter(FakeSupervisor(RuntimeStatus.PAUSED), tmp_path / "settings.json")
     view.show()
@@ -819,6 +901,32 @@ def test_touchpad_settings_button_opens_windows_settings_only_on_click(qapp, tmp
     view._touchpad_settings_button.click()
     assert calls == ["ms-settings:devices-touchpad"]
     view._about_dialog.accept()
+    view.close()
+
+
+def test_about_film_plays_locally_and_stops_on_control_center_relock(qapp, tmp_path, monkeypatch):
+    from PyQt6.QtGui import QMovie
+    from PyQt6.QtWidgets import QPushButton
+
+    monkeypatch.setattr(control_center_module.QDesktopServices, "openUrl",
+                        lambda *_: pytest.fail("The product film must not open a browser"))
+    view = ControlCenter(FakeSupervisor(RuntimeStatus.PAUSED), tmp_path / "settings.json")
+    view.show_about()
+    about = view._about_dialog
+    assert view._about_film is None
+    about.findChild(QPushButton, "watchProductFilm").click()
+    film = view._about_film
+    movie = film._movie
+    assert movie.isValid() and movie.frameCount() > 100
+    assert film.isVisible() and not movie.currentPixmap().isNull()
+    assert not film.findChildren(QPushButton)
+    assert movie.state() == QMovie.MovieState.Running
+    view._app_lock_enabled = True
+    view._relock_control_center()
+    assert movie.state() == QMovie.MovieState.NotRunning
+    assert view._about_film is None and view._about_dialog is None
+    view.show_about()
+    assert view._about_dialog is None
     view.close()
 
 

@@ -51,6 +51,32 @@ def test_island_morph_follows_same_path_at_different_refresh_rates():
     assert 92 < fast[0] < 220
 
 
+def test_manual_lock_shows_locking_then_locked_without_changing_the_lock_state(qapp):
+    w = island.IslandWidget()
+    try:
+        manual = get_state("locked_passive", detail="manual_lock")
+        w.apply_state(manual)
+        assert w._state.name == "locked_passive" and w._state.label == "Locking..."
+        assert w._manual_lock_timer.isActive()
+        w.apply_state(manual)
+        w._finish_manual_lock_feedback()
+        assert w._state.name == "locked_passive" and w._state.label == "Locked"
+        assert not w._manual_lock_timer.isActive()
+    finally:
+        w.close()
+
+
+def test_manual_lock_feedback_cannot_replace_a_newer_verification(qapp):
+    w = island.IslandWidget()
+    try:
+        w.apply_state(get_state("locked_passive", detail="manual_lock"))
+        w.apply_state(get_state("verifying_lock"))
+        w._finish_manual_lock_feedback()
+        assert w._state.name == "verifying_lock" and not w._manual_lock_timer.isActive()
+    finally:
+        w.close()
+
+
 @pytest.mark.parametrize("lock_name", ["hostile_lock", "camera_fault", "verify_failed"])
 def test_stranger_shake_defers_extended_lock_states(qapp, lock_name):
     w = island.IslandWidget()

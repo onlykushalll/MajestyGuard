@@ -727,9 +727,13 @@ def main() -> None:
             log.info("Exit state received — shutting down UI cleanly")
             _shutdown()
             return
+        manual_lock = state.name == "locked_passive" and state.detail == "manual_lock"
+        if manual_lock:
+            widget.apply_state(state)
         if shield is not None:
             shield.apply_state(state)
-        widget.apply_state(state)
+        if not manual_lock:
+            widget.apply_state(state)
         widget.raise_()
 
     sig.state_changed.connect(_apply_state)

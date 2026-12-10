@@ -362,7 +362,9 @@ class MajestyGuardDaemon:
         self.service_ipc: Optional[ServiceIPCServer] = None
         self.command_ipc: Optional[CMDServer] = None
         self._control_server: Optional[ShutdownServer] = None
-        self.session_monitor = SessionMonitor(self._queue_session_event)
+        self.session_monitor = SessionMonitor(
+            self._queue_session_event, manual_lock_hotkey=IDLE_CHECK_MODE and PERSISTENT_IDLE_LOOP,
+        )
         self._session_events: "queue.Queue[SessionEvent]" = queue.Queue()
         self._ui_commands: "queue.Queue[tuple[str, str]]" = queue.Queue()
         self._vcam_keepwarm_enabled = True
@@ -1069,6 +1071,9 @@ class MajestyGuardDaemon:
             self._handle_ui_command(command, detail)
 
     def _handle_session_event(self, event: SessionEvent) -> None:
+        if event == SessionEvent.MANUAL_PRIVACY_LOCK:
+            self._lock_from_shortcut()
+            return
         if event in (SessionEvent.SESSION_LOCK, SessionEvent.SESSION_LOGOFF):
             log.info("Session event %s -> SYSTEM_LOCKED", event.value)
             self._windows_lock_pending_until = 0.0
@@ -1094,6 +1099,22 @@ class MajestyGuardDaemon:
             "Ignoring unknown session event: %s",
             getattr(event, "value", event),
         )
+
+    def _lock_from_shortcut(self) -> None:
+        gate = self._state_gate()
+        with gate.lock:
+            if (self._stop.is_set() or getattr(self, "_windows_lock_exit_pending", False)
+                    or self.state not in (State.IDLE, State.SCANNING, State.ACTIVE, State.CAMERA_UNAVAILABLE)):
+                return
+            # Starting the UI is idempotent, and the IPC retains the lock for a late client.
+            try:
+                self._launch_ui()
+            except OSError:
+                log.exception("Could not show the privacy overlay for Ctrl+Shift+L")
+                return
+            gate.bump()
+            self._enter_soft_lock_locked("manual_lock")
+        self._release_camera()
 
     def _handle_ui_command(self, command: str, detail: str) -> None:
         if command == "emergency_lock":
@@ -1493,14 +1514,17 @@ class MajestyGuardDaemon:
             if idle_seconds <= SOFT_LOCK_IDLE_REARM_SECONDS:
                 self._input_idle_soft_lock_armed = True
             elif time.monotonic() < getattr(self, "_soft_lock_release_grace_until", 0.0):
-                time.sleep(0.2)
+                self._loop_wake.wait(0.2)
                 return True
             else:
                 self._input_idle_soft_lock_armed = True
 
         target_idle = self._current_idle_timeout()
         if idle_seconds < target_idle:
-            time.sleep(0.2)
+            self._loop_wake.wait(0.2)
+            return True
+        if self._loop_wake.is_set():
+            # Apply queued Windows events (including Lock now) before starting a probe.
             return True
 
         log.info("System idle threshold reached (%.1fs >= %.1fs) — starting owner probe", idle_seconds, target_idle)

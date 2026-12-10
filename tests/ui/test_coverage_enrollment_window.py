@@ -113,6 +113,13 @@ def test_calibration_copy_and_no_percent(win):
     assert "Hold still" in win.hint.text()
 
 
+def test_guided_view_shows_current_angle_evidence_and_actionable_hint(win):
+    win.apply_feedback(fb(cue="left", target=ec.LEFT_MILD, target_count=2, target_goal=4,
+                          total=9, target_hint="chin_level"))
+    assert win.evidence.text() == "2 of 4 views at this angle   |   9 accepted total"
+    assert win.hint.text() == "Keep your chin level as you turn"
+
+
 def test_save_is_explicit_and_cannot_race_a_second_click_or_escape(win):
     saved, cancelled = [], []
     win.save_requested.connect(lambda: saved.append(1))

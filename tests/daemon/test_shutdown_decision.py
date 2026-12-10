@@ -76,6 +76,23 @@ def test_lock_that_wins_before_shutdown_is_not_discarded():
         assert daemon.state == State.SOCIAL_LOCK
 
 
+@pytest.mark.parametrize("lock_first", [True, False])
+def test_manual_lock_and_shutdown_cannot_both_win(lock_first):
+    daemon = daemon_at()
+    daemon._launch_ui_locked = Mock()
+    daemon._release_camera = Mock()
+    daemon._enter_soft_lock_locked.side_effect = lambda _: setattr(daemon, "state", State.SOFT_LOCK)
+    if lock_first:
+        daemon._lock_from_shortcut()
+        assert daemon._commit_control_shutdown() == "locked"
+        daemon._launch_ui_locked.assert_called_once()
+    else:
+        assert daemon._commit_control_shutdown() == "accepted"
+        daemon._lock_from_shortcut()
+        assert daemon.state == State.SHUTTING_DOWN
+        daemon._launch_ui_locked.assert_not_called()
+
+
 def test_inflight_camera_probe_denies_shutdown_until_probe_completes(monkeypatch):
     daemon = daemon_at()
     daemon._launch_ui_locked = Mock()

@@ -44,6 +44,51 @@ def test_unknown_wts_session_event_is_ignored():
     assert decode_wts_session_event(0xFFFF) is None
 
 
+def test_manual_lock_hotkey_registers_without_repeat_and_unregisters():
+    from types import SimpleNamespace
+
+    events, calls = [], []
+    api = SimpleNamespace(
+        RegisterHotKey=lambda *args: calls.append(("register", args)),
+        UnregisterHotKey=lambda *args: calls.append(("unregister", args)),
+    )
+    monitor = SessionMonitor(events.append, manual_lock_hotkey=True)
+    monitor._hwnd = 123
+    monitor._register_manual_lock_hotkey(api)
+    _, (_, hotkey_id, mods, virtual_key) = calls[0]
+    assert (mods, virtual_key) == (0x4006, ord("L"))
+    monitor._wnd_proc(123, 0x0312, hotkey_id + 1, 0)
+    monitor._wnd_proc(123, 0x0312, hotkey_id, ord("L") << 16)
+    monitor._wnd_proc(123, 0x0312, hotkey_id, (ord("L") << 16) | 6)
+    assert events == [SessionEvent.MANUAL_PRIVACY_LOCK]
+    monitor._unregister_manual_lock_hotkey(api)
+    assert calls[-1] == ("unregister", (123, hotkey_id))
+    monitor._wnd_proc(123, 0x0312, hotkey_id, (ord("L") << 16) | 6)
+    assert events == [SessionEvent.MANUAL_PRIVACY_LOCK]
+
+
+def test_monitor_without_shortcut_does_not_reserve_the_keys():
+    monitor = SessionMonitor(lambda _: None)
+    monitor._register_manual_lock_hotkey(object())
+    assert not monitor._manual_lock_registered
+
+
+def test_manual_lock_hotkey_collision_leaves_session_events_available():
+    from types import SimpleNamespace
+
+    events = []
+
+    def unavailable(*_):
+        raise OSError("Shortcut already taken")
+
+    monitor = SessionMonitor(events.append, manual_lock_hotkey=True)
+    monitor._hwnd = 123
+    monitor._register_manual_lock_hotkey(SimpleNamespace(RegisterHotKey=unavailable))
+    assert not monitor._manual_lock_registered
+    monitor._wnd_proc(123, 0x02B1, 0x7, 0)
+    assert events == [SessionEvent.SESSION_LOCK]
+
+
 def test_listener_retries_with_backoff_and_never_reopens_after_stop(monkeypatch):
     monitor = SessionMonitor(lambda event: None)
     waits = []

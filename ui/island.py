@@ -6,6 +6,7 @@ compact glanceable states, springy morphs, and staged content transitions.
 """
 from __future__ import annotations
 
+from dataclasses import replace
 import logging
 import time
 import math
@@ -247,7 +248,27 @@ class IslandWidget(QWidget):
         self._welcome_dwell_timer.setSingleShot(True)
         self._welcome_dwell_timer.timeout.connect(self._begin_pill_fade)
 
+        self._manual_lock_target: IslandState | None = None
+        self._manual_lock_timer = QTimer(self, singleShot=True)
+        self._manual_lock_timer.timeout.connect(self._finish_manual_lock_feedback)
+
+    def _finish_manual_lock_feedback(self) -> None:
+        if self._manual_lock_target is not None:
+            self.apply_state(self._manual_lock_target)
+
     def apply_state(self, state: IslandState) -> None:
+        manual_lock = state.name == "locked_passive" and state.detail == "manual_lock"
+        if manual_lock and self._manual_lock_target is not None:
+            return
+        self._manual_lock_timer.stop()
+        self._manual_lock_target = None
+        if manual_lock:
+            state = replace(state, detail="")
+            if self._state.name != state.name:
+                self._manual_lock_target = state
+                self._manual_lock_timer.start(950)
+                state = replace(state, label="Locking...")
+
         if state.name != "idle" and self._state.name == "idle":
             self._read_display()
         if state.name == "idle":

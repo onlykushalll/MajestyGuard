@@ -1,10 +1,14 @@
 """Regression tests for the monitor -> bounded owner-check lifecycle."""
 from __future__ import annotations
 
-import threading
+import queue
 import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
 
 DAEMON = Path(__file__).resolve().parents[2] / "daemon"
 sys.path.insert(0, str(DAEMON))
@@ -54,6 +58,86 @@ def _bare_daemon() -> MajestyGuardDaemon:
 def test_idle_owner_probe_is_short_and_separate_from_locked_verification():
     assert daemon_main.IDLE_OWNER_PROBE_SECONDS == 14.0
     assert daemon_main.SOFT_LOCK_VERIFY_WINDOW_SECONDS == 15.0
+
+
+@pytest.mark.parametrize("state", [State.IDLE, State.SCANNING, State.ACTIVE, State.CAMERA_UNAVAILABLE])
+def test_manual_lock_skips_probe_and_goes_straight_to_passive_overlay(monkeypatch, tmp_path, state):
+    from session_monitor import SessionEvent
+
+    monkeypatch.setattr(daemon_main, "_MG_STATE_DIR", tmp_path)
+    monkeypatch.setattr(daemon_main.audit_log, "record", Mock())
+    daemon = _bare_daemon()
+    daemon.state = state
+    daemon._idle_check_deadline = 200.0
+    daemon._launch_ui = Mock()
+    daemon._start_idle_probe = Mock()
+    daemon._open_camera = Mock()
+    daemon._release_camera = Mock()
+    daemon._handle_session_event(SessionEvent.MANUAL_PRIVACY_LOCK)
+    assert daemon.state == State.SOFT_LOCK
+    assert daemon._idle_check_deadline == 0
+    assert daemon._is_soft_lock_passive()
+    assert daemon.ipc.states == [("locked_passive", {"detail": "manual_lock"})]
+    assert (tmp_path / "lock_state.txt").read_text().strip() == "LOCKED"
+    daemon._launch_ui.assert_called_once_with()
+    daemon._release_camera.assert_called_once_with()
+    daemon._start_idle_probe.assert_not_called()
+    daemon._open_camera.assert_not_called()
+
+
+@pytest.mark.parametrize("state,pending", [
+    (State.SOFT_LOCK, False), (State.SOCIAL_LOCK, False), (State.HOSTILE_LOCK, False),
+    (State.SYSTEM_LOCKED, False), (State.ACTIVE, True),
+])
+def test_manual_lock_keeps_existing_lock_or_windows_handoff(monkeypatch, tmp_path, state, pending):
+    from session_monitor import SessionEvent
+
+    monkeypatch.setattr(daemon_main, "_MG_STATE_DIR", tmp_path)
+    daemon = _bare_daemon()
+    daemon.state = state
+    daemon._windows_lock_exit_pending = pending
+    daemon._soft_lock_verify_until = 123.0
+    daemon._launch_ui = Mock()
+    daemon._handle_session_event(SessionEvent.MANUAL_PRIVACY_LOCK)
+    assert daemon.state == state
+    assert daemon._soft_lock_verify_until == 123.0
+    assert not daemon.ipc.states
+    daemon._launch_ui.assert_not_called()
+
+
+def test_queued_manual_lock_wakes_parked_worker_and_is_idempotent(monkeypatch, tmp_path):
+    from session_monitor import SessionEvent
+
+    monkeypatch.setattr(daemon_main, "_MG_STATE_DIR", tmp_path)
+    monkeypatch.setattr(daemon_main.audit_log, "record", Mock())
+    daemon = _bare_daemon()
+    daemon._persistent_idle_loop = True
+    daemon._session_events = queue.Queue()
+    daemon._launch_ui = Mock()
+    daemon._release_camera = Mock()
+    daemon._current_idle_timeout = lambda: 60
+    daemon._start_idle_probe = Mock()
+    monkeypatch.setattr(daemon_main, "get_idle_seconds", lambda: 60)
+    daemon._queue_session_event(SessionEvent.MANUAL_PRIVACY_LOCK)
+    daemon._queue_session_event(SessionEvent.MANUAL_PRIVACY_LOCK)
+    assert daemon._loop_wake.is_set() and daemon.state == State.IDLE
+    assert daemon._handle_persistent_idle_park()
+    daemon._start_idle_probe.assert_not_called()
+    daemon._drain_session_events()
+    assert daemon.state == State.SOFT_LOCK
+    assert [s for s, _ in daemon.ipc.states] == ["locked_passive"]
+    daemon._launch_ui.assert_called_once_with()
+
+
+def test_manual_lock_does_not_claim_success_when_ui_cannot_start(monkeypatch, tmp_path):
+    from session_monitor import SessionEvent
+
+    monkeypatch.setattr(daemon_main, "_MG_STATE_DIR", tmp_path)
+    daemon = _bare_daemon()
+    daemon._launch_ui = Mock(side_effect=FileNotFoundError)
+    daemon._handle_session_event(SessionEvent.MANUAL_PRIVACY_LOCK)
+    assert daemon.state == State.IDLE and not daemon.ipc.states
+    assert not (tmp_path / "lock_state.txt").exists()
 
 
 def test_idle_check_timeout_enters_passive_overlay(monkeypatch, tmp_path):

@@ -80,6 +80,8 @@ REASON_TEXT = {
     "too_dark": "Put a light in front of you, not behind you",
     "too_bright": "Move away from direct light",
     "blur": "Pause briefly so the camera can focus",
+    "chin_level": "Keep your chin level as you turn",
+    "face_forward": "Face forward as you move your chin",
 }
 
 _BLUE = QColor(127, 178, 255)
@@ -438,11 +440,11 @@ class CoverageEnrollmentWindow(QWidget):
             fills = list(fb.fill.values())
             evidence = (f"{fb.total} accepted views   |   {sum(v >= 1 for v in fills)} of "
                         f"{len(fills)} angles covered") if fills else ""
-            if fb.face_box and not fb.accepted and evidence:
-                evidence = "Face located  /  " + evidence
+            if 0 < fb.target_goal and fb.target_count < fb.target_goal:
+                evidence = f"{fb.target_count} of {fb.target_goal} views at this angle   |   {fb.total} accepted total"
             self.evidence.setText(evidence)
             self.title.setText(CUE_TEXT.get(fb.cue, CUE_TEXT[""]))
-            self.hint.setText("" if fb.accepted else REASON_TEXT.get(fb.reason, ""))
+            self.hint.setText(REASON_TEXT.get(fb.target_hint or fb.reason, ""))
         elif fb.state == "complete":
             self.title.setText("Checking your scan")
             self.hint.setText("")

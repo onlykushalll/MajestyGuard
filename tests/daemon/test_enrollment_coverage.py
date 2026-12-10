@@ -349,6 +349,23 @@ def test_cue_points_at_missing_coverage(rig):
     assert rig.collector.next_cue() in ("left", "right", "up", "down", "up_left", "up_right")
 
 
+def test_guided_progress_counts_only_accepted_views_at_requested_angle():
+    rig = Rig(config=ec.CoverageConfig.guided_webcam())
+    calibrated = rig.calibrate()
+    assert (calibrated.target, calibrated.target_count, calibrated.target_goal) == (ec.CENTER, 0, 4)
+    for _ in range(6):
+        rig.hold(0.0, 0.0, n=3)
+        if rig.collector.next_target() == ec.LEFT_MILD:
+            break
+    assert rig.collector.next_target() == ec.LEFT_MILD
+    diagonal = rig.hold(-0.3, -0.3, n=5)[-1]
+    assert (diagonal.target, diagonal.target_count, diagonal.target_hint) == (ec.LEFT_MILD, 0, "chin_level")
+    rejected = rig.frame(-0.3, 0, live=0.4)
+    assert rejected.target_count == 0 and rejected.reason == "liveness"
+    left = rig.hold(-0.3, 0, n=4)[-1]
+    assert left.target == ec.LEFT_MILD and left.target_count > 0
+
+
 def test_progress_is_monotonic_and_completes_at_one(rig):
     seen, states = [], []
     for _ in range(900):

@@ -47,3 +47,52 @@ def test_local_pipe_roundtrip_and_same_server_can_answer_again():
         assert calls == ["pause", "quit"]
     finally:
         server.stop()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows named pipes")
+def test_supervisor_and_worker_use_the_pipe_across_processes(tmp_path):
+    import subprocess
+    import sys
+
+    program = """
+import sys
+import threading
+from app.shutdown_channel import ShutdownServer
+from app.process_identity import write_own_record
+from daemon.pipe_security import build_user_pipe_security_attributes
+
+received = threading.Event()
+def answer(action):
+    if action != "quit":
+        return "state_unknown"
+    received.set()
+    return "accepted"
+
+server = ShutdownServer(answer, lambda pid: pid == int(sys.argv[1]),
+                        build_user_pipe_security_attributes("0x00100083"))
+server.start()
+assert write_own_record(sys.argv[2])
+completed = received.wait(10)
+server.stop()
+raise SystemExit(0 if completed else 1)
+"""
+    import time
+    from pathlib import Path
+    from app.runtime import Supervisor
+
+    record = tmp_path / "daemon.proc"
+    child = subprocess.Popen([sys.executable, "-c", program, str(os.getpid()), str(record)],
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    try:
+        limit = time.monotonic() + 4
+        while not record.is_file() and time.monotonic() < limit:
+            time.sleep(.02)
+        assert record.is_file()
+        supervisor = Supervisor(tmp_path, Path(sys.executable), tmp_path / "settings.json")
+        supervisor._process = child
+        assert supervisor.quit_protection()
+        assert child.poll() == 0
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=4)

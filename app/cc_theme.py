@@ -40,7 +40,7 @@ def reduced_motion(widget):
 def stylesheet(p):
     font = "'Segoe UI Variable', 'Segoe UI', sans-serif"
     return f"""
-    QMainWindow, QDialog#aboutDialog, QScrollArea#pageScroll, QWidget#pageContent {{ background:{p.bg}; }}
+    QMainWindow, QDialog#aboutDialog, QDialog#pinDialog, QScrollArea#pageScroll, QWidget#pageContent {{ background:{p.bg}; }}
     QFrame#quickControls {{ background:{p.panel}; border:1px solid {p.line}; }}
     QWidget {{ font-family:{font}; }}
     QWidget#tabUnderline {{ background:{p.accent}; border-radius:1px; }}
@@ -86,7 +86,7 @@ def stylesheet(p):
     QPushButton#mastButton:hover, QPushButton#mastInfo:hover, QPushButton#mastButton:focus,
     QPushButton#mastInfo:focus {{ background:#394852; border-color:#D0E1EC; }}
     QPushButton#plateAction {{ background:#E6F2FD; color:#122838; border:1px solid #C1D2E0;
-      border-radius:5px; padding:9px 18px; }}
+      border-radius:5px; padding:6px 12px; }}
     QPushButton#plateAction:hover, QPushButton#plateAction:focus {{ background:white; border-color:#689ACA; }}
     QPushButton#plateAction:disabled {{ background:#33414A; color:#BBCCD6; border-color:#586773; }}
     QPushButton#ledgerRow {{ background:transparent; padding:0; border:0;

@@ -18,6 +18,11 @@ from typing import Callable, Optional
 log = logging.getLogger("majestyguard.session")
 
 WM_WTSSESSION_CHANGE = 0x02B1
+WM_HOTKEY = 0x0312
+_MANUAL_LOCK_HOTKEY_ID = 1
+_MANUAL_LOCK_MODIFIERS = 0x0002 | 0x0004  # Ctrl + Shift
+_MOD_NOREPEAT = 0x4000
+_MANUAL_LOCK_KEY = ord("L")
 WTS_SESSION_LOGON = 0x5
 WTS_SESSION_LOGOFF = 0x6
 WTS_SESSION_LOCK = 0x7
@@ -29,6 +34,7 @@ class SessionEvent(Enum):
     SESSION_LOGOFF = "session_logoff"
     SESSION_LOCK = "session_lock"
     SESSION_UNLOCK = "session_unlock"
+    MANUAL_PRIVACY_LOCK = "manual_privacy_lock"
 
 
 _WTS_EVENT_MAP = {
@@ -85,6 +91,8 @@ class SessionMonitor:
         self,
         callback: Callable[[SessionEvent], None],
         probe: Callable[[], Optional[bool]] = None,
+        *,
+        manual_lock_hotkey: bool = False,
     ):
         self._callback = callback
         self._probe = probe if probe is not None else windows_session_locked
@@ -94,6 +102,8 @@ class SessionMonitor:
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._hwnd: Optional[int] = None
+        self._manual_lock_hotkey = manual_lock_hotkey
+        self._manual_lock_registered = False
         self.available = False
 
     def start(self) -> bool:
@@ -172,6 +182,7 @@ class SessionMonitor:
             )
             registered = True
             self.available = True
+            self._register_manual_lock_hotkey(win32gui)
             log.info("Windows session monitor started")
             self.reconcile()
             while not self._stop.is_set():
@@ -193,6 +204,7 @@ class SessionMonitor:
         finally:
             self.available = False
             if self._hwnd:
+                self._unregister_manual_lock_hotkey(win32gui)
                 if registered:
                     try:
                         win32ts.WTSUnRegisterSessionNotification(self._hwnd)
@@ -209,6 +221,26 @@ class SessionMonitor:
                 except Exception:
                     pass
         return retry
+
+    def _register_manual_lock_hotkey(self, win32gui) -> None:
+        if not self._manual_lock_hotkey:
+            return
+        try:
+            win32gui.RegisterHotKey(self._hwnd, _MANUAL_LOCK_HOTKEY_ID,
+                                    _MANUAL_LOCK_MODIFIERS | _MOD_NOREPEAT, _MANUAL_LOCK_KEY)
+        except Exception as exc:
+            log.warning("Privacy lock shortcut Ctrl+Shift+L unavailable: %s", exc)
+        else:
+            self._manual_lock_registered = True
+
+    def _unregister_manual_lock_hotkey(self, win32gui) -> None:
+        if not self._manual_lock_registered:
+            return
+        self._manual_lock_registered = False
+        try:
+            win32gui.UnregisterHotKey(self._hwnd, _MANUAL_LOCK_HOTKEY_ID)
+        except Exception as exc:
+            log.debug("Could not release the privacy lock shortcut: %s", exc)
 
     def reconcile(self) -> Optional[SessionEvent]:
         """Emit the event we missed, if any, by comparing what we last reported with reality.
@@ -263,6 +295,13 @@ class SessionMonitor:
             self._last_locked = False
 
     def _wnd_proc(self, hwnd, msg, wparam, lparam):
+        if msg == WM_HOTKEY and wparam == _MANUAL_LOCK_HOTKEY_ID:
+            if (self._manual_lock_registered and not self._stop.is_set()
+                    and not self._last_locked and hwnd == self._hwnd
+                    and (lparam & 0xFFFF & ~_MOD_NOREPEAT) == _MANUAL_LOCK_MODIFIERS
+                    and (lparam >> 16) == _MANUAL_LOCK_KEY):
+                self._callback(SessionEvent.MANUAL_PRIVACY_LOCK)
+            return 0
         if msg == WM_WTSSESSION_CHANGE:
             event = decode_wts_session_event(wparam)
             if event is not None:

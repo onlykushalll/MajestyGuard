@@ -101,6 +101,44 @@ def test_bad_framing_or_quality_skips_liveness():
     assert calls["live"] == 0 and calls2["live"] == 0
 
 
+@pytest.mark.parametrize("height,quality,det,kps", [
+    (0.15, 0.8, 0.9, NEUTRAL_KPS),
+    (0.30, 0.2, 0.9, NEUTRAL_KPS),
+    (0.30, 0.8, 0.1, NEUTRAL_KPS),
+    (0.30, 0.8, 0.9, None),
+])
+def test_unsuitable_frame_does_not_run_recognition(height, quality, det, kps):
+    face = good_face(det=det)
+    face.kps = kps
+    an, calls = make_analyzer([face], height=height, quality=quality)
+    an.embed = lambda *_: pytest.fail("Recognition ran on a rejected frame")
+    obs = an.observe(FRAME(), 1.0, 1)
+    assert obs.embedding is None
+    assert calls["live"] == 0
+
+
+def test_detector_only_face_is_described_after_quality_gate():
+    face = good_face()
+    raw = face.normed_embedding.copy() * 2
+    expected = face.normed_embedding.copy()
+    del face.normed_embedding
+    an, calls = make_analyzer([face])
+
+    def describe(frame, candidate):
+        assert candidate is face
+        assert calls["live"] == 0
+        candidate.embedding = raw
+        candidate.normed_embedding = raw / np.linalg.norm(raw)
+        return raw
+
+    an.embed = describe
+    obs = an.observe(FRAME(), 1.0, 1)
+    np.testing.assert_allclose(obs.embedding, expected)
+    assert not raw.any() and not face.normed_embedding.any()
+    assert calls["live"] == 1
+    run.release_observation(obs)
+
+
 def test_missing_landmarks_means_no_embedding_and_no_liveness():
     face = good_face()
     face.kps = None
@@ -496,6 +534,7 @@ def test_self_test_exercises_pipeline_without_camera_or_ui_loop(monkeypatch):
             liveness_score=liveness.score_fast,
             enhance=lambda f: f,
             config=config,
+            embed=lambda frame, face: np.ones(DIM, dtype=np.float32),
         )
         return analyzer, liveness
 

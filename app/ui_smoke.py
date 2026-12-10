@@ -98,6 +98,11 @@ def run() -> int:
         if (dialog is None or dialog.property("ccTheme") != center.property("ccTheme")
                 or not _has_content(dialog)):
             return 7
+        center._show_about_film()
+        film = center._about_film
+        if film is None or not film._movie.isValid() or film._movie.currentPixmap().isNull():
+            return 16
+        film.reject()
         dialog.accept()
         # Exercise the packaged Windows credential store against this temp profile only.
         if not center._pin.set_pin("749260"):

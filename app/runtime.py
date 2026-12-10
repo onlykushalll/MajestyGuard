@@ -382,7 +382,24 @@ class Supervisor:
         """Return identity, PID, and the original Popen when this is our child."""
         process = self._process
         if process is not None and process.poll() is None:
-            return process_identity.LIVE, getattr(process, "pid", 0), process
+            pid = getattr(process, "pid", 0)
+            worker_pid, created = self._daemon_record()
+            if (pid and worker_pid and worker_pid != pid and created is not None
+                    and process_identity.classify(worker_pid, created, probe=self._identity_probe)
+                    == process_identity.LIVE):
+                try:
+                    # The Windows venv redirector can be the Popen child while the
+                    # interpreter behind it owns the daemon record and pipe.
+                    parent = psutil.Process(pid)
+                    worker = psutil.Process(worker_pid)
+                    if (worker.ppid() == pid and worker.create_time() >= parent.create_time()
+                            and process.poll() is None
+                            and process_identity.classify(worker_pid, created, probe=self._identity_probe)
+                            == process_identity.LIVE):
+                        pid = worker_pid
+                except psutil.Error:
+                    pass
+            return process_identity.LIVE, pid, process
         pid, created = self._daemon_record()
         if not pid and not self._has_daemon_record():
             if process is not None or not self.session_locked():

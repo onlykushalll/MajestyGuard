@@ -1450,6 +1450,10 @@ class SoftLockOverlay(QWidget):
                         _font(9.5 * s, QFont.Weight.DemiBold, spacing=1.4), self._ink(int(185 * fade), 1),
                         Qt.AlignmentFlag.AlignLeft)
         headline, sub = _layout.message_for(name, self._state.detail or "", self._tab_gate.armed)
+        if (_overlay_locked and not self._tab_gate.armed
+                and name in {"locked_passive", "soft_locked", "social_lock"}
+                and (_gesture_guard is None or _gesture_guard.unconfirmed)):
+            sub = "Touchpad gestures may still work."
         mx, my, mw, mh = lay.message
         self._draw_text(painter, QRectF(mx, my, mw, mh * 0.42), headline,
                         _font(18 * s, QFont.Weight.DemiBold), self._ink(int(240 * fade)), Qt.AlignmentFlag.AlignLeft)

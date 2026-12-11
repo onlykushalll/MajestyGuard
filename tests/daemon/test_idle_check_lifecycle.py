@@ -13,8 +13,8 @@ import pytest
 DAEMON = Path(__file__).resolve().parents[2] / "daemon"
 sys.path.insert(0, str(DAEMON))
 
-import main as daemon_main
-from main import MajestyGuardDaemon, State
+from daemon import main as daemon_main
+from daemon.main import MajestyGuardDaemon, State
 
 
 class FakeIpc:

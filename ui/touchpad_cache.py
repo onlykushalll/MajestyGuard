@@ -5,6 +5,7 @@ import ctypes as C
 import logging
 from contextlib import contextmanager
 from threading import Event, Lock, Thread
+from time import monotonic
 from uuid import UUID
 
 log = logging.getLogger("MajestyGuard.UI")
@@ -35,10 +36,14 @@ def refresh_settings(shell, expected):
 
 class RefreshQueue:
     """One worker, at most one queued transition. Never writes a gesture setting."""
-    def __init__(self, refresh):
+    def __init__(self, refresh, retry_delays=(0.25, 1.0)):
         self._refresh = refresh
+        self._retry_delays = tuple(retry_delays)
         self._lock = Lock()
         self._pending = None
+        self._changed = Event()
+        self._since = None
+        self._unconfirmed = False
         self._idle = Event()
         self._idle.set()
 
@@ -46,30 +51,48 @@ class RefreshQueue:
         with self._lock:
             marker.touch()
             self._pending = (marker, dict(expected))
+            self._changed.set()
+            self._since = monotonic()
+            self._unconfirmed = False
             if self._idle.is_set():
                 self._idle.clear()
                 try:
                     Thread(target=self._run, name="mg-touchpad-refresh", daemon=True).start()
                 except RuntimeError:
+                    self._unconfirmed = True
                     self._idle.set()
                     raise
 
     def wait(self, timeout):
         return self._idle.wait(timeout)
 
+    @property
+    def unconfirmed(self):
+        with self._lock:
+            return self._unconfirmed or (self._since is not None and monotonic() - self._since >= 2.)
+
     def _run(self):
         while True:
             with self._lock:
                 marker, expected = self._pending
                 self._pending = None
-            try:
-                self._refresh(expected)
-                succeeded = True
-            except Exception as exc:
-                succeeded = False
-                log.warning("Effective touchpad settings not confirmed: %s", exc)
+                self._changed.clear()
+            succeeded = confirmed = False
+            for attempt in range(len(self._retry_delays) + 1):
+                try:
+                    confirmed = self._refresh(expected) is not False
+                    succeeded = True
+                    break
+                except Exception as exc:
+                    if attempt == len(self._retry_delays):
+                        log.warning("Effective touchpad settings not confirmed: %s", exc)
+                        break
+                    if self._changed.wait(self._retry_delays[attempt]):
+                        break  # Unlock or a new lock superseded this request.
             with self._lock:
                 if self._pending is None:
+                    self._unconfirmed = not confirmed
+                    self._since = None
                     if succeeded:
                         try:
                             marker.unlink(missing_ok=True)

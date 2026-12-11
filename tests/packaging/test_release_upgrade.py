@@ -1,7 +1,7 @@
 """Opt-in private binary check. Use a disposable VM with a local MGReleaseTest user.
 
-Set MG_TEST_SIGNED_UPGRADE=1, MG_SETUP_019, MG_UPDATE_019_TO_0112, and
-MG_SETUP_0112 inside the guest. For older targets select MG_TEST_SIGNED_TARGET
+Set MG_TEST_SIGNED_UPGRADE=1, MG_SETUP_019, MG_UPDATE_019_TO_0113, and
+MG_SETUP_0113 inside the guest. For older targets select MG_TEST_SIGNED_TARGET
 and supply the corresponding signed pair in _TARGETS.
 There is no download, elevation, startup opt-in, or application launch.
 """
@@ -29,6 +29,10 @@ _TARGETS = {
     "0.1.12": (
         ("MG_UPDATE_019_TO_0112", "9060d88629ee010901e36b1430487c7581927685a78309b6d0ca5ce96d35dd78"),
         ("MG_SETUP_0112", "33743320ba6d32956ea398bc33b606e743930463c1a4e9729a52acc0f4a760b9"),
+    ),
+    "0.1.13": (
+        ("MG_UPDATE_019_TO_0113", "5024dee2f880e92d9f57fe2b010872c3e7d9c3dab6d11212d54417cc6301e37b"),
+        ("MG_SETUP_0113", "4ddb47862b3bb48a75b12732a79b01baeac4a724fca6b8828715ace3314e6001"),
     ),
 }
 
@@ -60,7 +64,7 @@ def test_exact_private_release_upgrade():
         ("Microsoft Corporation", "Virtual Machine"), ("innotek GmbH", "VirtualBox"),
         ("Oracle Corporation", "VirtualBox"), ("VMware, Inc.", "VMware Virtual Platform"),
     }, "Refusing to install outside a recognized virtual machine"
-    target = os.environ.get("MG_TEST_SIGNED_TARGET", "0.1.12")
+    target = os.environ.get("MG_TEST_SIGNED_TARGET", "0.1.13")
     previous, update, full = checked_artifacts(target, os.environ)
 
     local = Path(os.environ["LOCALAPPDATA"])

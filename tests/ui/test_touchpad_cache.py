@@ -83,3 +83,64 @@ def test_failed_refresh_survives_exit_for_startup_retry(tmp_path):
     second.submit(marker, {})
     assert second.wait(3)
     assert not marker.exists()
+
+
+def test_transient_explorer_failure_retries_without_another_lock(tmp_path):
+    attempts = []
+    def refresh(expected):
+        attempts.append(expected)
+        if len(attempts) == 1:
+            raise OSError("Explorer starting")
+    queue = RefreshQueue(refresh, retry_delays=(0,))
+    marker = tmp_path / "pending"
+    queue.submit(marker, {"tag": 1})
+    assert queue.wait(2)
+    assert attempts == [{"tag": 1}] * 2
+    assert not queue.unconfirmed
+    assert not marker.exists()
+
+
+def test_unlock_supersedes_lock_backoff(tmp_path):
+    failing = Event()
+    attempts = []
+    def refresh(expected):
+        attempts.append(expected["lock"])
+        if expected["lock"]:
+            failing.set()
+            raise OSError("Explorer restarting")
+    queue = RefreshQueue(refresh, retry_delays=(30,))
+    marker = tmp_path / "pending"
+    queue.submit(marker, {"lock": True})
+    assert failing.wait(2)
+    queue.submit(marker, {"lock": False})
+    assert queue.wait(2)
+    assert attempts == [True, False]
+    assert not queue.unconfirmed
+
+
+def test_no_readback_never_counts_as_confirmed(tmp_path):
+    queue = RefreshQueue(lambda _: False)
+    queue.submit(tmp_path / "pending", {})
+    assert queue.wait(2)
+    assert queue.unconfirmed
+
+
+def test_hung_refresh_warns_without_starting_a_second_thread(tmp_path, monkeypatch):
+    import touchpad_cache
+    now = [0.]
+    monkeypatch.setattr(touchpad_cache, "monotonic", lambda: now[0])
+    started, release = Event(), Event()
+    def refresh(_):
+        started.set()
+        assert release.wait(2)
+    queue = RefreshQueue(refresh)
+    queue.submit(tmp_path / "pending", {})
+    try:
+        assert started.wait(1)
+        assert not queue.unconfirmed
+        now[0] = 10.
+        assert queue.unconfirmed
+    finally:
+        release.set()
+    assert queue.wait(2)
+    assert not queue.unconfirmed

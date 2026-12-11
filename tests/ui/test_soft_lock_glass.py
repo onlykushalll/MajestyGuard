@@ -48,6 +48,36 @@ def _src(w=400, h=300):
     return img
 
 
+@pytest.mark.parametrize("unconfirmed,armed,warn", [
+    (True, False, True), (False, False, False), (True, True, False),
+])
+def test_painted_gesture_warning_preserves_confirmation(overlay, monkeypatch, unconfirmed, armed, warn):
+    from types import SimpleNamespace
+    from PyQt6.QtGui import QImage, QPainter
+
+    monkeypatch.setattr(soft_lock, "_gesture_guard", SimpleNamespace(unconfirmed=unconfirmed))
+    monkeypatch.setattr(soft_lock, "_overlay_locked", True)
+    if armed:
+        overlay._tab_gate.press(True)
+    drawn = []
+
+    class RecordingPainter(QPainter):
+        def drawText(self, *args):
+            drawn.append(args[-1])
+            return super().drawText(*args)
+
+    image = QImage(overlay.size(), QImage.Format.Format_ARGB32_Premultiplied)
+    image.fill(0)
+    painter = RecordingPainter(image)
+    try:
+        overlay._paint_clock(painter)
+    finally:
+        painter.end()
+    normal_detail = soft_lock._layout.message_for("soft_locked", "", armed)[1]
+    assert ("Touchpad gestures may still work." in drawn) is warn
+    assert (normal_detail in drawn) is not warn
+
+
 def test_lens_source_accepted_for_current_lock(overlay):
     src = _src()
     overlay._on_lens_source_ready(src, overlay._lock_generation)

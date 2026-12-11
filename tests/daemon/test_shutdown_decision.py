@@ -3,8 +3,8 @@ from unittest.mock import Mock
 
 import pytest
 
-import main as daemon_main
-from main import MajestyGuardDaemon, State
+from daemon import main as daemon_main
+from daemon.main import MajestyGuardDaemon, State
 from state_gate import TransitionGate
 
 

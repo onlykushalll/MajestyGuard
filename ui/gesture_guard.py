@@ -19,7 +19,6 @@ import json
 import logging
 import os
 import sys
-import time
 from pathlib import Path
 from typing import Callable, Dict, Optional
 
@@ -87,17 +86,11 @@ def _refresh_shell(expected):
         if not notify_touchpad_settings_changed():
             raise OSError("Windows did not acknowledge the settings broadcast")
         log.info("Touchpad settings broadcast; effective shell assignments unverified on this build")
-        return
-    for attempt in range(2):
-        try:
-            with explorer_cache() as cache:
-                refresh_settings(cache, expected)
-            log.info("Explorer touchpad assignments refreshed and read back")
-            return
-        except OSError:
-            if attempt:
-                raise
-            time.sleep(0.12)
+        return False  # Delivery is not effective-settings readback.
+    with explorer_cache() as cache:
+        refresh_settings(cache, expected)
+    log.info("Explorer touchpad assignments refreshed and read back")
+    return True
 
 
 _refresh_queue = RefreshQueue(_refresh_shell)
@@ -135,6 +128,10 @@ class WinRegistry:
             name: expected[name] if name in expected else self.get(name) for name in SETTINGS
         })
 
+    @property
+    def unconfirmed(self):
+        return _refresh_queue.unconfirmed
+
 
 def default_restore_path() -> Path:
     base = os.environ.get("LOCALAPPDATA", os.environ.get("ProgramData", r"C:\ProgramData"))
@@ -158,6 +155,10 @@ class GestureGuard:
     @property
     def engaged(self) -> bool:
         return self._applied
+
+    @property
+    def unconfirmed(self) -> bool:
+        return not self._applied or bool(getattr(self._reg, "unconfirmed", False))
 
     # ------------------------------------------------------------------ engage
     def engage(self) -> bool:

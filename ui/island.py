@@ -1553,7 +1553,7 @@ class IslandWidget(QWidget):
             return
         symbol, hint, key = {
             "social_lock": ("shield", "Owner verification required", "Space"),
-            "hostile_lock": ("hold", "Use Windows sign-in", "Tab"),
+            "hostile_lock": ("hold", "Press twice for Windows sign-in", "Tab"),
             "camera_fault": ("camera", "Retry camera check", "Space"),
         }.get(state.name, ("latch", "Verify to resume", "Space"))
         display_hint = state.detail if state.detail else hint
@@ -1572,22 +1572,32 @@ class IslandWidget(QWidget):
         p.setOpacity(p.opacity() * self._alpha * self._content_alpha * aperture)
         cx, cy = rect.left() + 32.0, rect.center().y() + .5
         accent = QColor(state.accent_color)
+        # Tie the badge to the existing morph rather than starting another clock.
+        reveal = 1. if self._reduce_motion else min(aperture, self._content_alpha)
+        settle = (1. - reveal) ** 2
         glass = QColor(accent)
-        glass.setAlpha(48)
+        glass.setAlpha(72)
         finish = QLinearGradient(QPointF(cx-11, cy-13), QPointF(cx+11, cy+13))
         finish.setColorAt(0, glass)
         finish.setColorAt(.62, QColor(255, 255, 255, 9))
         finish.setColorAt(1, QColor(255, 255, 255, 20))
-        p.setPen(QPen(QColor(255, 255, 255, 38), .8))
+        p.setPen(QPen(QColor(255, 255, 255, 52), .9))
         p.setBrush(finish)
-        p.drawEllipse(QPointF(cx, cy), 15.5, 15.5)
+        radius = 16.5 - 2.5 * settle
+        p.drawEllipse(QPointF(cx, cy), radius, radius)
+        rim = QColor(accent)
+        rim.setAlpha(154)
+        p.setPen(QPen(rim, 1.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawArc(QRectF(cx-radius, cy-radius, radius*2, radius*2), 52*16, int(74*16*reveal))
         p.save()
         p.translate(cx + (self._shake_offset if symbol == "reject" else 0), cy)
+        p.scale(1.-.16*settle, 1.-.16*settle)
         p.setPen(QPen(accent, 1.65, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
                       Qt.PenJoinStyle.RoundJoin))
         p.setBrush(Qt.BrushStyle.NoBrush)
         if symbol == "latch":
-            p.drawArc(QRectF(-4, -8, 8, 10), 0, 180 * 16)
+            p.drawArc(QRectF(-4, -8 - 3*settle, 8, 10), 0, 180 * 16)
+            p.drawLine(QPointF(-4, -3 - 3*settle), QPointF(-4, -3))
             p.drawRoundedRect(QRectF(-6.5, -3.5, 13, 10.5), 2.5, 2.5)
             p.drawLine(QPointF(0, .5), QPointF(0, 3))
         elif symbol in ("shield", "hold"):
@@ -1616,19 +1626,19 @@ class IslandWidget(QWidget):
         tx = int(cx + 24)
         right = rect.right() - 16
         if key:
-            p.setFont(_font_px(8, QFont.Weight.DemiBold))
+            p.setFont(_font_px(9, QFont.Weight.DemiBold))
             kw = p.fontMetrics().horizontalAdvance(key) + 16
-            cap = QRectF(right - kw, cy - 10, kw, 20)
-            p.setBrush(QColor(255, 255, 255, 12))
-            p.setPen(QPen(QColor(255, 255, 255, 66), 1))
+            cap = QRectF(right - kw, cy - 12, kw, 24)
+            p.setBrush(QColor(255, 255, 255, 19))
+            p.setPen(QPen(QColor(255, 255, 255, 82), 1))
             p.drawRoundedRect(cap, 5, 5)
             p.setPen(QColor("#D7D9DA"))
             p.drawText(cap.toRect(), Qt.AlignmentFlag.AlignCenter, key)
             right = int(cap.left()) - 8
         width = max(0, right - tx)
         for text, px, weight, color, top, height in (
-            (title, 11, QFont.Weight.DemiBold, "#F4F5F5", -18, 22),
-            (hint, 8, QFont.Weight.Normal, "#B2B7BA", 3, 16),
+            (title, 11.5, QFont.Weight.DemiBold, "#F4F5F5", -19, 21),
+            (hint, 9.5, QFont.Weight.Normal, "#C2C8CB", 2, 18),
         ):
             p.setFont(_font_px(px, weight))
             p.setPen(QColor(color))

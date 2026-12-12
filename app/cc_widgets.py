@@ -12,7 +12,7 @@ from collections import deque
 from app.cc_theme import reduced_motion, theme_for
 from ui.brand import brand_icon as make_tray_icon
 
-from PyQt6.QtCore import QEasingCurve, QPointF, QPropertyAnimation, QRectF, QSize, Qt, QTimer, pyqtProperty
+from PyQt6.QtCore import QEasingCurve, QPoint, QPointF, QPropertyAnimation, QRectF, QSize, Qt, QTimer, pyqtProperty
 from PyQt6.QtGui import (
     QColor,
     QFont,
@@ -24,7 +24,7 @@ from PyQt6.QtGui import (
     QPixmap,
     QRadialGradient,
 )
-from PyQt6.QtWidgets import QAbstractButton, QPushButton, QSizePolicy, QWidget
+from PyQt6.QtWidgets import QAbstractButton, QPushButton, QSizePolicy, QStackedWidget, QWidget
 
 try:  # package layout in the repo / bundle, flat layout when run from ui/
     from ui import tokens as tok
@@ -53,6 +53,72 @@ class WorkspaceBackground(QWidget):
     def paintEvent(self, _event) -> None:
         painter = QPainter(self)
         painter.fillRect(self.rect(), QColor(theme_for(self).bg))
+
+
+class PageStack(QStackedWidget):
+    """Move only the incoming page. Never cache an image of private content."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self._slide = QPropertyAnimation(self)
+        self._slide.setPropertyName(b"pos")
+        self._slide.setDuration(190)
+        self._slide.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+    def settle(self):
+        target = self._slide.targetObject()
+        self._slide.stop()
+        if target is not None:
+            target.move(self.contentsRect().topLeft())
+            self._slide.setTargetObject(None)
+
+    def setCurrentIndex(self, index):
+        previous = self.currentIndex()
+        self.settle()
+        super().setCurrentIndex(index)
+        if previous == index or not self.isVisible() or reduced_motion(self):
+            return
+        origin = self.contentsRect().topLeft()
+        self._slide.setTargetObject(self.currentWidget())
+        self._slide.setStartValue(origin + QPoint(14 if index > previous else -14, 0))
+        self._slide.setEndValue(origin)
+        self._slide.start()
+
+    def hideEvent(self, event):
+        self.settle()
+        super().hideEvent(event)
+
+
+class InstrumentPlate(QWidget):
+    """Keep the square occupied by the supplied film exactly its native ink."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.lens = None
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        bounds = QRectF(self.rect()).adjusted(.5, .5, -.5, -.5)
+        shape = QPainterPath()
+        shape.addRoundedRect(bounds, 8, 8)
+        p.fillPath(shape, QColor("#182026"))
+        p.setClipPath(shape)
+        for origin in (bounds.topLeft(), bounds.bottomRight()):
+            light = QRadialGradient(origin, min(bounds.width()*.43, 145))
+            light.setColorAt(0, QColor(98, 223, 192, 38))
+            light.setColorAt(1, QColor(98, 223, 192, 0))
+            p.fillPath(shape, light)
+        p.setPen(QPen(QColor(191, 235, 224, 50), 1))
+        p.drawPath(shape)
+        if self.lens is not None and bounds.width() > 348 and bounds.height() > 370:
+            # Side graduations line up with the optical axis, not the panel midpoint.
+            axis = self.lens.geometry().center().y()
+            for y in range(-12, 13):
+                width = 10 if y == 0 else 6 if y % 4 == 0 else 3
+                p.setPen(QColor(133, 237, 211, 215 if y == 0 else 74 if y % 4 == 0 else 42))
+                for x, direction in ((16, 1), (self.width()-17, -1)):
+                    p.drawLine(x, axis+y*7, x+direction*width, axis+y*7)
 
 
 class MemoryTrace(QWidget):
@@ -408,7 +474,8 @@ class TabStrip(QWidget):
     def select(self, button, animate=True):
         old = self._target
         self._target = button
-        rect = button.geometry().adjusted(10, button.height()-3, -10, 0)
+        inset = max(10, (button.width()-88)//2)
+        rect = button.geometry().adjusted(inset, button.height()-3, -inset, 0)
         self._line.raise_()
         self._motion.stop()
         if old is not None and old is not button and animate and self.isVisible() and not reduced_motion(self):
@@ -461,7 +528,7 @@ class NavButton(QAbstractButton):
         selected = self.isChecked()
         hover = self.underMouse() and self.isEnabled()
         palette = theme_for(self)
-        painter.setBrush(QColor(palette.selected if selected else palette.raised) if selected or hover else Qt.BrushStyle.NoBrush)
+        painter.setBrush(QColor(palette.selected) if hover else Qt.BrushStyle.NoBrush)
         painter.setPen(QPen(QColor(palette.accent), 1) if self.hasFocus() else Qt.PenStyle.NoPen)
         painter.drawRoundedRect(rect, 6, 6)
         colour = QColor(palette.accent if selected else palette.muted)
@@ -469,7 +536,7 @@ class NavButton(QAbstractButton):
         font.setPixelSize(14)
         font.setWeight(QFont.Weight.DemiBold if selected else QFont.Weight.Medium)
         painter.setFont(font)
-        painter.setPen(QColor(palette.text if selected else palette.muted))
+        painter.setPen(colour)
         width = painter.fontMetrics().horizontalAdvance(self.text())
         with_icon = not self.compact and width + 38 <= rect.width()
         start = rect.center().x() - (width + (23 if with_icon else 0)) / 2

@@ -497,15 +497,20 @@ class Supervisor:
         if self.controls_locked():
             self._control_event("control_blocked", "pause", "locked")
             return False
-        settings = load_settings(self._settings_path)
-        if not self._save_settings(
-            replace(settings, paused=True),
-        ):
+        if self.enrollment_running():
             return False
+        was_running = self.status() in (RuntimeStatus.RUNNING, RuntimeStatus.STARTING)
+        # Never leave a persisted pause behind if the daemon refuses or the
+        # supervisor exits while waiting for shutdown confirmation.
         if not self.stop(action="pause"):
-            self._save_settings(settings)
             return False
-        return True
+        if self._save_settings(replace(load_settings(self._settings_path), paused=True)):
+            return True
+        self._control_note = "Could not save the pause."
+        if was_running:
+            self._control_note += (" Restarting protection." if self.start()
+                                   else " Protection stopped. Start it again.")
+        return False
 
     def resume(self) -> bool:
         settings = load_settings(self._settings_path)
@@ -564,7 +569,7 @@ class Supervisor:
             return False
         return True
 
-    def start_enrollment(self, *, start_over: bool = False) -> bool:
+    def start_enrollment(self, *, start_over: bool = False, allow_pause: bool = False) -> bool:
         """Launch the guided enrollment tool at most once at a time.
 
         By default a new face may only replace the enrolled one if it is recognisably the same
@@ -589,7 +594,8 @@ class Supervisor:
             return False
         was_running = self.status() in (RuntimeStatus.RUNNING, RuntimeStatus.STARTING)
         if was_running:
-            if not self.stop():
+            # A worker may have started between the UI decision and this job.
+            if not allow_pause or not self.stop():
                 return False
             self._resume_after_enrollment = True
 

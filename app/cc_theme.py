@@ -18,14 +18,14 @@ class Palette:
 
 
 THEMES = {
-    "midnight": Palette("#141617", "#0E1011", "#202324", "#292C2D", "#3D4243",
-                        "#F5F6F3", "#AFB8B8", "#D3ECE3", "#142922", "#263932"),
+    "midnight": Palette("#101618", "#0E1011", "#192123", "#233033", "#354345",
+                        "#F4F8F7", "#A6BBBA", "#97EBD2", "#102B24", "#203D37"),
     "aurora": Palette("#101E1E", "#0D1718", "#182A2A", "#213737", "#37504F",
                       "#ECF9F6", "#ACC7BF", "#86E2CF", "#09251F", "#22403B"),
     "ember": Palette("#201819", "#191314", "#2D2122", "#3B2A2A", "#564044",
                      "#FCF1E9", "#CEB8B1", "#FFB496", "#35190E", "#483028"),
-    "daylight": Palette("#F5F6F7", "#E8EBED", "#FFFFFF", "#E9ECEF", "#CCD1D5",
-                        "#172029", "#50606B", "#204F80", "#FFFFFF", "#DEE9F5"),
+    "daylight": Palette("#F2F6F5", "#E8EBED", "#FFFFFF", "#F5F8F7", "#D3DFDC",
+                        "#142325", "#496064", "#006956", "#FFFFFF", "#DBF1E9"),
 }
 
 
@@ -50,9 +50,9 @@ def stylesheet(p):
     QFrame#aperturePlate {{ border-radius:8px; }}
     QLabel#mastBrand {{ color:#F2F5F7; font:700 20px {font}; }}
     QLabel#mastSub, QLabel#plateDetail {{ color:#C0CDD5; font:14px {font}; }}
-    QLabel#engraving {{ color:#C0CDD5; font:600 12px 'Cascadia Mono', Consolas, monospace; }}
+    QLabel#engraving {{ color:#A6DED1; font:600 12px 'Cascadia Mono', Consolas, monospace; }}
     QLabel#plateTitle {{ color:#F9FAFB; font:600 30px {font}; }}
-    QLabel#journalTitle {{ color:{p.text}; font:600 25px {font}; }}
+    QLabel#journalTitle {{ color:{p.text}; font:600 22px {font}; }}
     QLabel#ledgerValue {{ font:600 16px {font}; }}
     QLabel {{ background:transparent; color:{p.text}; font-size:13px; }}
     QLabel#eyebrow, QLabel#statLabel {{ color:{p.muted}; font:600 11px {font}; }}
@@ -74,6 +74,9 @@ def stylesheet(p):
     QLineEdit#activitySearch {{ background:{p.bg}; color:{p.text}; border:1px solid {p.line};
       border-radius:5px; padding:7px 10px; font:13px {font}; }}
     QLineEdit#activitySearch:focus {{ border:1px solid {p.accent}; }}
+    QLineEdit#accessEntry {{ background:{p.bg}; color:{p.text}; border:1px solid {p.line};
+      border-radius:6px; padding:8px; font:16px {font}; }}
+    QLineEdit#accessEntry:focus {{ border:1px solid {p.accent}; }}
     QLabel#chip, QLabel#pill, QLabel#keycap {{ color:{p.text}; background:{p.raised};
       border:1px solid {p.line}; border-radius:5px; padding:4px 8px; font-size:11px; }}
     QFrame#hair {{ background:{p.line}; min-height:1px; max-height:1px; border:0; }}
@@ -82,11 +85,11 @@ def stylesheet(p):
     QPushButton:hover, QComboBox:hover {{ background:{p.selected}; }}
     QPushButton#mastButton, QPushButton#mastInfo {{ background:#29353D; color:#F2F6F8;
       border:1px solid #53616B; border-radius:5px; }}
-    QPushButton#mastInfo {{ padding:0; }}
+    QPushButton#mastInfo {{ padding:0; border-radius:16px; font:600 15px {font}; }}
     QPushButton#mastButton:hover, QPushButton#mastInfo:hover, QPushButton#mastButton:focus,
     QPushButton#mastInfo:focus {{ background:#394852; border-color:#D0E1EC; }}
-    QPushButton#plateAction {{ background:#E6F2FD; color:#122838; border:1px solid #C1D2E0;
-      border-radius:5px; padding:6px 12px; }}
+    QPushButton#plateAction {{ background:#A0EFDA; color:#102B24; border:1px solid #B2F9E7;
+      border-radius:7px; padding:9px 20px; font:600 14px {font}; }}
     QPushButton#plateAction:hover, QPushButton#plateAction:focus {{ background:white; border-color:#689ACA; }}
     QPushButton#plateAction:disabled {{ background:#33414A; color:#BBCCD6; border-color:#586773; }}
     QPushButton#ledgerRow {{ background:transparent; padding:0; border:0;
@@ -111,9 +114,12 @@ def stylesheet(p):
     QPushButton#infoButton:hover, QPushButton#infoButton:focus {{ color:{p.accent}; }}
     QPushButton#secondary[current="true"], QPushButton#themeOption:checked {{ color:{p.accent}; background:{p.selected}; border:1px solid {p.accent}; }}
     QPushButton:focus, QPushButton#link:focus, QSpinBox:focus, QComboBox:focus {{ border:1px solid {p.accent}; }}
-    QPushButton#primary:focus {{ border:2px solid {p.text}; }}
+    QPushButton#primary:focus {{ border:1px solid {p.text}; }}
     QPushButton:disabled, QPushButton#primary:disabled, QSpinBox:disabled {{ color:{p.muted}; background:{p.panel}; border:1px solid {p.line}; }}
     QSpinBox::up-button, QSpinBox::down-button {{ width:0px; border:none; }}
+    QComboBox::drop-down {{ width:26px; border:0; }}
+    QComboBox QAbstractItemView {{ background:{p.panel}; color:{p.text}; border:1px solid {p.line};
+      selection-background-color:{p.selected}; selection-color:{p.accent}; }}
     QScrollArea#pageScroll {{ border:none; }}
     QScrollBar:vertical {{ background:{p.bg}; width:9px; }}
     QScrollBar::handle:vertical {{ background:{p.line}; border-radius:4px; min-height:32px; }}

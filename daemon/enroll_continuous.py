@@ -45,6 +45,7 @@ MAX_FACE_HEIGHT = 0.68
 MAX_CENTER_OFFSET = 0.34
 MAX_CAMERA_FAILURES = 100  # ~5 s of consecutive failed reads
 DEFAULT_SESSION_SECONDS = 240
+REVIEW_SECONDS = 60
 
 
 def _max_seconds_from_env() -> float:
@@ -229,6 +230,15 @@ class FinishResult:
     ok: bool
     message: str
     selected: int = 0
+
+
+def _await_review(approved, stop, *, now=time.monotonic):
+    """Bound how long unsaved biometric templates can wait for the user's decision."""
+    deadline = now() + REVIEW_SECONDS
+    while not stop.is_set() and now() < deadline:
+        if approved.wait(.1):
+            return not stop.is_set() and now() < deadline
+    return False
 
 
 def compare_fresh_views(cap, analyzer, collector, candidate, previous, stop, notify, *,
@@ -569,10 +579,9 @@ def main(argv: Optional[list[str]] = None) -> int:
                     if stop.is_set():
                         return False
                     window.review_signal.emit(f"{len(result.selected)} templates across "
-                                              f"{len(result.bucket_counts)} view groups.\n{report}")
-                    while not stop.is_set() and not save_approved.wait(.1):
-                        pass
-                    return save_approved.is_set() and not stop.is_set()
+                                              f"{len(result.bucket_counts)} view groups.\n{report}\n"
+                                              f"Choose within {REVIEW_SECONDS} seconds or the scan is discarded.")
+                    return _await_review(save_approved, stop)
 
                 res = finish(collector, dry_run=args.dry_run, gallery_path=args.gallery, meta_path=args.meta,
                              review=review)

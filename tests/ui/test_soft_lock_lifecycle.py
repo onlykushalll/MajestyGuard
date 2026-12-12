@@ -73,6 +73,11 @@ def test_windows_request_keeps_screen_guarded_until_observed(monkeypatch, qapp, 
     monkeypatch.setattr(overlay, "isVisible", lambda: True)
     monkeypatch.setattr(overlay, "dissolve", lambda: releases.append("dissolve"))
     overlay._use_windows_lock()
+    assert overlay._lock_message()[0] == ("Requesting lock" if accepted else "Lock not confirmed")
+    if accepted:
+        overlay._windows_lock_retry_at = 1.
+        assert overlay._lock_message()[0] == "Lock not confirmed"
+        overlay._windows_lock_retry_at = float("inf")
     assert releases == ([] if accepted else ["recover"])
     assert requests == ([True, "reported"] if accepted else [True])
     if accepted:
@@ -95,8 +100,25 @@ def test_lock_destination_only_requests_on_entry(monkeypatch, qapp, strict):
         overlay.apply_state(get_state("soft_locked"))
         overlay.apply_state(get_state("soft_locked"))
         assert requests == ([1] if strict else [])
+        monkeypatch.setattr(soft_lock, "_uninstall_hooks", lambda: None)
+        overlay.apply_state(get_state("active"))
+        overlay.apply_state(get_state("soft_locked"))
+        assert requests == ([1, 1] if strict else [])
     finally:
         overlay.hide()
+
+
+def test_overlay_clears_glass_buffers_once_dissolved(monkeypatch, qapp):
+    monkeypatch.setattr(soft_lock, "_uninstall_hooks", lambda: None)
+    monkeypatch.setattr(soft_lock, "_set_taskbar_visible", lambda *_: None)
+    overlay = soft_lock.SoftLockOverlay()
+    overlay._lens_src = object()
+    overlay._lens_cache["lens"] = object()
+    overlay._background = soft_lock.QPixmap(16, 16)
+    overlay._dissolve_generation = overlay._lock_generation
+    overlay._hide_after_dissolve()
+    assert overlay._background.isNull()
+    assert overlay._lens_src is None and not overlay._lens_cache
 
 
 def test_lock_entry_respects_media_choice_and_never_repeats_the_command(tmp_path, monkeypatch, qapp):

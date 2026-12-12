@@ -765,8 +765,7 @@ class SoftLockOverlay(QWidget):
         self._tick_count = 0
         self._widget_keys: set[int] = set()
         self.hook_space_pressed.connect(self._on_space_pressed, Qt.ConnectionType.QueuedConnection)
-        # Tab hands over to Windows at once while the camera works; during a
-        # camera fault it needs a deliberate second press (see tab_confirm).
+        # Every manual Windows handoff needs a deliberate second press.
         self._tab_gate = TabConfirmGate()
         self.hook_tab_pressed.connect(self._on_tab_pressed, Qt.ConnectionType.QueuedConnection)
         self._state: IslandState = get_state("idle")
@@ -782,6 +781,7 @@ class SoftLockOverlay(QWidget):
         self._allow_close = False
         self._lock_shown_at = None
         self._windows_lock_retry_at = 0.0
+        self._windows_lock_requested = False
         self._lock_generation = 0
         self._dissolve_generation = -1
         self._last_win32_reassert_at = 0.0
@@ -951,11 +951,13 @@ class SoftLockOverlay(QWidget):
                 pass
 
     def apply_state(self, state: IslandState) -> None:
+        was_locked = self._state.name in _LOCK_NAMES
         if state.name not in _LOCK_NAMES:
             self._widget_keys.clear()
+            self._windows_lock_requested = False
+            self._windows_lock_retry_at = 0.0
         if state.name != self._state.name:
             self._tab_gate.reset()
-        if state.name != self._state.name:
             self._state_changed_at = time.monotonic()
         if state.name == self._state.name and self.isVisible():
             self._state = state
@@ -973,18 +975,12 @@ class SoftLockOverlay(QWidget):
         self._state = state
         if state.name in _LOCK_NAMES:
             entering_lock = not self.isVisible()
-            self._resume_lock_state(new_lock=entering_lock)
+            new_session = entering_lock or not was_locked
+            self._resume_lock_state(new_lock=new_session)
             if entering_lock:
                 self._opacity_value = 0.0  # Reset opacity before showing to avoid one-frame flash
                 self._fit_virtual_screen()
-                # Stutter-on-load fix: show first, capture second. grabWindow()
-                # is a slow, blocking OS call — running it before showFullScreen()
-                # froze the desktop for its duration, then the overlay "popped in"
-                # all at once. Now the window (and whatever backdrop is already
-                # cached from a previous lock cycle, or the paintEvent fallback
-                # fill on the very first lock) appears immediately, and the fresh
-                # screenshot capture is deferred one event-loop tick so it runs
-                # after the window has already painted and become visible.
+                # Show first, then render the synthetic glass field off-thread.
                 self._show_locked_surface()
                 self._set_capture_protection(True)
                 self._force_topmost()
@@ -997,19 +993,20 @@ class SoftLockOverlay(QWidget):
 
                 self._lock_shown_at = time.monotonic()
                 self._state_changed_at = self._lock_shown_at
-                if self._signin_on_overlay:
-                    self._use_windows_lock()
             else:
                 self._set_capture_protection(True)
                 self._force_topmost()
                 self.raise_()
                 self.activateWindow()
                 self.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
+            # During an unlock fade the window is still visible, but a new lock
+            # decision must honor the chosen destination exactly once.
+            if new_session and self._signin_on_overlay:
+                self._use_windows_lock()
             self.update()
             return
 
         if state.name not in _LOCK_NAMES:
-            self._windows_lock_retry_at = 0.0
             if self.isVisible():
                 self.dissolve()
             else:
@@ -1234,6 +1231,9 @@ class SoftLockOverlay(QWidget):
             return
         self._timer.stop()
         self.hide()
+        self._background = QPixmap()
+        self._lens_src = None
+        self._lens_cache.clear()
         self._lock_shown_at = None
         self.setWindowOpacity(1.0)  # reset for next show
         self._set_capture_protection(False)
@@ -1311,6 +1311,7 @@ class SoftLockOverlay(QWidget):
         if now < self._windows_lock_retry_at:
             return
         self._windows_lock_retry_at = now + 4.0
+        self._windows_lock_requested = True
         try:
             requested = bool(ctypes.windll.user32.LockWorkStation())
         except Exception:
@@ -1397,6 +1398,18 @@ class SoftLockOverlay(QWidget):
         painter.drawText(rect, align | Qt.AlignmentFlag.AlignVCenter, text)
 
     # -------------------------------------------------------------------- card
+    def _lock_message(self):
+        name = self._state.name
+        if not self._tab_gate.armed:
+            if self._windows_lock_requested:
+                if time.monotonic() < self._windows_lock_retry_at:
+                    return "Requesting lock", "Waiting for Windows sign-in."
+                return "Lock not confirmed", "Privacy overlay only. Press TAB twice to retry."
+            if (_overlay_locked and name in {"locked_passive", "soft_locked", "social_lock"}
+                    and (_gesture_guard is None or _gesture_guard.unconfirmed)):
+                return "Privacy overlay", "Gestures may expose apps. TAB twice locks Windows."
+        return _layout.message_for(name, self._state.detail or "", self._tab_gate.armed)
+
     def _paint_clock(self, painter: QPainter) -> None:
         from datetime import datetime
 
@@ -1449,16 +1462,12 @@ class SoftLockOverlay(QWidget):
         self._draw_text(painter, QRectF(*lay.date), now.strftime("%A, %B %d").upper(),
                         _font(9.5 * s, QFont.Weight.DemiBold, spacing=1.4), self._ink(int(185 * fade), 1),
                         Qt.AlignmentFlag.AlignLeft)
-        headline, sub = _layout.message_for(name, self._state.detail or "", self._tab_gate.armed)
-        if (_overlay_locked and not self._tab_gate.armed
-                and name in {"locked_passive", "soft_locked", "social_lock"}
-                and (_gesture_guard is None or _gesture_guard.unconfirmed)):
-            sub = "Touchpad gestures may still work."
+        headline, sub = self._lock_message()
         mx, my, mw, mh = lay.message
         self._draw_text(painter, QRectF(mx, my, mw, mh * 0.42), headline,
                         _font(18 * s, QFont.Weight.DemiBold), self._ink(int(240 * fade)), Qt.AlignmentFlag.AlignLeft)
         painter.setFont(_font(10 * s, QFont.Weight.Normal))
-        painter.setPen(self._ink(int(176 * fade), 1))
+        painter.setPen(self._ink(int(212 * fade), 1))
         painter.drawText(QRectF(mx, my + mh * 0.44, mw, mh * 0.56),
                          int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap), sub)
 
@@ -1529,7 +1538,7 @@ class SoftLockOverlay(QWidget):
 
         k = 0.5 if mode == "dim" else 1.0
         fade = self._content_alpha()
-        # Treat the available verification key as the primary physical keycap.
+        # Use the same glass treatment and travel on both physical keys.
         cap_h = rect.height() * 0.54
         cap_font = _font(9 * s, QFont.Weight.DemiBold, spacing=0.6)
         painter.setFont(cap_font)
@@ -1539,7 +1548,7 @@ class SoftLockOverlay(QWidget):
         press = (max(0., 1.-(time.monotonic()-pressed_at)/.18)
                  if pressed_at is not None and not self._reduce_motion else 0.)
         cap.translate(0., 1.6*s*press)
-        painter.setBrush(QColor(255, 255, 255, int(36 + 50*press)))
+        painter.setBrush(QColor(255, 255, 255, int(90 + 75*press)))
         painter.setPen(QPen(self._ink(int(95 * k)), 1.3))
         painter.drawRoundedRect(cap, 10.0 * s, 10.0 * s)
         self._draw_text(painter, cap, model.key, cap_font, self._ink(int(225 * k), 1))
@@ -1551,7 +1560,7 @@ class SoftLockOverlay(QWidget):
                         _font(11.5 * s, QFont.Weight.DemiBold), self._ink(int(240 * k * fade)),
                         Qt.AlignmentFlag.AlignLeft)
         self._draw_text(painter, QRectF(tx, rect.top() + rect.height() * 0.52, tw, rect.height() * 0.30), model.sub,
-                        _font(9 * s, QFont.Weight.Normal), self._ink(int(175 * k * fade), 1),
+                        _font(9.5 * s, QFont.Weight.Normal), self._ink(int(208 * k * fade), 1),
                         Qt.AlignmentFlag.AlignLeft)
 
         if mode == "busy":
@@ -1622,6 +1631,11 @@ class SoftLockOverlay(QWidget):
         painter.restore()
 
     def _status_label(self) -> str:
+        if self._windows_lock_requested:
+            return "REQUEST SENT" if time.monotonic() < self._windows_lock_retry_at else "OVERLAY ONLY"
+        if (_overlay_locked and self._state.name in {"locked_passive", "soft_locked", "social_lock"}
+                and (_gesture_guard is None or _gesture_guard.unconfirmed)):
+            return "OVERLAY ONLY"
         return _layout.status_label(self._state.name)
 
 

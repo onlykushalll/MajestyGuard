@@ -18,7 +18,7 @@ import time
 from typing import Optional
 
 from PyQt6.QtCore import QPointF, QRectF, QSettings, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen
+from PyQt6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen, QRadialGradient
 from PyQt6.QtWidgets import QApplication, QPushButton, QStackedWidget, QVBoxLayout, QLabel, QWidget
 
 log = logging.getLogger("MajestyGuard.UI")
@@ -122,7 +122,7 @@ class CoverageRing(QWidget):
         self._face_box = None
         self._accepted = False
         self._fill: dict = {}
-        self._progress = 0.0
+        self._progress = self._shown_progress = 0.0
         self._calibration = 0.0
         self._state = "calibrating"
         self._target: Optional[str] = None
@@ -148,6 +148,7 @@ class CoverageRing(QWidget):
         self._state = fb.state
         self._fill = dict(getattr(fb, "fill", {}) or {})
         self._progress = float(fb.progress)
+        self._shown_progress = min(self._shown_progress, self._progress)
         self._calibration = float(getattr(fb, "calibration", 0.0))
         target = getattr(fb, "target", None)
         self._target = target
@@ -171,6 +172,7 @@ class CoverageRing(QWidget):
             if self._dot_goal is not None:
                 self._dot_layer = float(SECTOR_ANGLE[self._target][1])
             self._flash = 0.0
+            self._shown_progress = self._progress
             self._timer.stop()
         elif self.isVisible() and not self._timer.isActive():
             self._last_tick = time.monotonic()
@@ -192,6 +194,7 @@ class CoverageRing(QWidget):
         self._last_tick = now
         self._pulse = (self._pulse + 2.1 * dt) % math.tau
         self._flash = max(0.0, self._flash - 3.6 * dt)
+        self._shown_progress += (self._progress - self._shown_progress) * -math.expm1(-15 * dt)
         if self._dot_goal is not None and self._dot_angle is not None:
             delta = (self._dot_goal - self._dot_angle + 180.0) % 360.0 - 180.0
             blend = -math.expm1(-9.4 * dt)
@@ -233,10 +236,43 @@ class CoverageRing(QWidget):
             if self._face_box is not None:
                 x1, y1, x2, y2 = self._face_box
                 box = QRectF(x + x1 * dw, y + y1 * dh, (x2 - x1) * dw, (y2 - y1) * dh)
-                p.setPen(QPen(_GREEN if self._accepted else QColor("#E4EEF7"), 2.0))
-                p.setBrush(Qt.BrushStyle.NoBrush)
-                p.drawRoundedRect(box, 8, 8)
+                self._paint_corners(p, box, _GREEN if self._accepted else QColor("#E4EEF7"))
+            else:
+                guide = QRectF(cx-.52*cam_r, cy-.66*cam_r, 1.04*cam_r, 1.32*cam_r)
+                self._paint_corners(p, guide, QColor("#E4EEF7"))
+        elif self._state in ("calibrating", "collecting"):
+            p.translate(cx, cy)
+            p.scale(cam_r/100, cam_r/100)
+            glow = QRadialGradient(QPointF(0, -12), 110)
+            glow.setColorAt(0, QColor("#203D44"))
+            glow.setColorAt(1, QColor("#10171F"))
+            p.fillRect(QRectF(-100, -100, 200, 200), glow)
+            p.setPen(QPen(QColor(131, 222, 210, 45), .8))
+            for offset in range(-80, 81, 20):
+                p.drawLine(offset, -100, offset, 100)
+                p.drawLine(-100, offset, 100, offset)
+            head = QPainterPath()
+            head.moveTo(0, -52)
+            head.cubicTo(64, -52, 32, 43, 0, 43)
+            head.cubicTo(-32, 43, -64, -52, 0, -52)
+            p.setBrush(QColor(98, 218, 201, 24))
+            p.setPen(QPen(QColor(156, 237, 217, 190), 1.25))
+            p.drawPath(head)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawArc(QRectF(-75, 52, 150, 90), 16*12, 16*156)
+            self._paint_corners(p, QRectF(-49, -62, 98, 116), QColor("#91E5D1"))
         p.restore()
+
+    @staticmethod
+    def _paint_corners(p, box, color):
+        side = min(15., box.width() * .2, box.height() * .2)
+        for corner, dx, dy in ((box.topLeft(), 1, 1), (box.topRight(), -1, 1),
+                               (box.bottomLeft(), 1, -1), (box.bottomRight(), -1, -1)):
+            path = QPainterPath(corner + QPointF(dx*side, 0))
+            path.quadTo(corner, corner + QPointF(0, dy*side))
+            for ink, width in ((QColor(10, 27, 30, 110), 3.5), (color, 1.8)):
+                p.setPen(QPen(ink, width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                p.drawPath(path)
 
     def _paint_center_ring(self, p: QPainter, cx: float, cy: float, cam_r: float) -> None:
         frac = float(self._fill.get("center", 0.0))
@@ -247,7 +283,7 @@ class CoverageRing(QWidget):
         p.setBrush(Qt.BrushStyle.NoBrush)
         extra = self._flash * 4.0
         p.drawEllipse(QPointF(cx, cy), cam_r + 3 + extra, cam_r + 3 + extra)
-        if self._target == "center" and not reduced_motion() and self._state == "collecting":
+        if self._target == "center" and self._timer.isActive():
             glow = QColor(_BLUE)
             glow.setAlphaF(0.25 + 0.2 * math.sin(self._pulse))
             p.setPen(QPen(glow, 6.0))
@@ -273,7 +309,7 @@ class CoverageRing(QWidget):
             rad = self._arc_radius(r, layer)
             rect = QRectF(cx - rad, cy - rad, rad * 2, rad * 2)
             start = angle - self.SPAN / 2.0
-            track = QColor(255, 255, 255, 34)
+            track = QColor(110, 198, 253, 125) if bucket == self._target else QColor(172, 208, 214, 48)
             p.setPen(QPen(track, 5.0 if layer == 0 else 7.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
             p.drawArc(rect, int(start * 16), int(self.SPAN * 16))
             frac = 1.0 if done else float(self._fill.get(bucket, 0.0))
@@ -285,7 +321,7 @@ class CoverageRing(QWidget):
     def _paint_progress(self, p: QPainter, cx: float, cy: float, r: float) -> None:
         rad = r * 0.985
         rect = QRectF(cx - rad, cy - rad, rad * 2, rad * 2)
-        value = self._calibration if self._state == "calibrating" else self._progress
+        value = self._calibration if self._state == "calibrating" else self._shown_progress
         p.setPen(QPen(QColor(255, 255, 255, 22), 2.0))
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawEllipse(rect)
@@ -300,12 +336,19 @@ class CoverageRing(QWidget):
         rad = self._arc_radius(r, self._dot_layer)
         a = math.radians(self._dot_angle)
         x, y = cx + rad * math.cos(a), cy - rad * math.sin(a)
-        halo = QColor(255, 255, 255, int(46 + 30 * (0.5 + 0.5 * math.sin(self._pulse))))
+        halo = QColor(110, 223, 215, int(48 + 28 * math.sin(self._pulse)))
+        p.save()
+        p.translate(x, y)
+        p.rotate(-self._dot_angle)
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(halo)
-        p.drawEllipse(QPointF(x, y), 13.0, 13.0)
-        p.setBrush(QColor(255, 255, 255, 235))
-        p.drawEllipse(QPointF(x, y), 5.0, 5.0)
+        p.drawEllipse(QPointF(), 16., 16.)
+        p.setBrush(QColor("#9CF6DF"))
+        p.drawEllipse(QPointF(), 10., 10.)
+        p.setPen(QPen(QColor("#102629"), 2.1, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawLine(-2, -4, 2, 0)
+        p.drawLine(2, 0, -2, 4)
+        p.restore()
 
 
 class CoverageEnrollmentWindow(QWidget):
@@ -331,6 +374,7 @@ class CoverageEnrollmentWindow(QWidget):
         self.finished = False
         self._saving = False
         self._cancelling = False
+        self._capture_closed = False
         self.coverage_load_error = _COVERAGE_LOAD_ERROR
         self.last_feedback = None
 
@@ -356,7 +400,7 @@ class CoverageEnrollmentWindow(QWidget):
         self.percent = QLabel("0%", self)
         self.percent.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.percent.setFont(_font(11, 500))
-        self.percent.setStyleSheet("color:#7F8CA0;background:transparent;")
+        self.percent.setStyleSheet("color:#9CE6D6;font-weight:600;background:transparent;")
         self.cancel_button = QPushButton("Cancel", self)
         self.cancel_button.setFont(_font(11, 500))
         self.cancel_button.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -418,13 +462,13 @@ class CoverageEnrollmentWindow(QWidget):
             self.percent.clear()
 
     def set_preview(self, image) -> None:
-        if not self.finished:
+        if not self.finished and not self._capture_closed:
             if self._visuals.currentIndex() != 0:
                 self.set_loading(False)
             self.ring.set_preview(image)
 
     def apply_feedback(self, fb) -> None:
-        if self.finished or self._cancelling:
+        if self.finished or self._capture_closed:
             return
         if self._visuals.currentIndex() != 0:
             self.set_loading(False)
@@ -432,6 +476,7 @@ class CoverageEnrollmentWindow(QWidget):
         self.ring.set_feedback(fb)
         self.percent.setText(f"{int(fb.progress * 100)}%" if fb.state != "calibrating" else "")
         if fb.state == "calibrating":
+            self.phase.setText("01   /   BASELINE")
             self.title.setText("Look straight at the camera")
             self.hint.setText(REASON_TEXT.get(fb.reason, "Hold still for a moment"))
             self.evidence.setText("Face located" if fb.face_box else "")
@@ -449,12 +494,18 @@ class CoverageEnrollmentWindow(QWidget):
             self.title.setText("Checking your scan")
             self.hint.setText("")
 
+    def _end_capture(self):
+        self._capture_closed = True
+        self.last_feedback = None
+        self.ring.set_preview(None)
+        self._load_mark.set_busy(False)
+        self._visuals.hide()
+
     def _show_check(self, message):
         if self.finished or self._cancelling:
             return
         self.phase.setText("03   /   FRESH VIEW CHECK")
-        self.ring.set_preview(None)
-        self._visuals.hide()
+        self._end_capture()
         self.percent.clear()
         self.title.setText("Check your everyday view")
         self.hint.setText(message)
@@ -463,6 +514,7 @@ class CoverageEnrollmentWindow(QWidget):
     def _show_review(self, message):
         if self.finished or self._cancelling:
             return
+        self._end_capture()
         self.phase.setText("04   /   PROFILE REVIEW")
         self.title.setText("Keep this scan?")
         self.hint.setText(message)
@@ -483,8 +535,8 @@ class CoverageEnrollmentWindow(QWidget):
         self.finished = True
         self._saving = False
         self._cancelling = False
+        self._end_capture()
         self.set_loading(False)
-        self.ring.set_preview(None)
         self.phase.setText("PROFILE SAVED" if ok else "SETUP CLOSED")
         self.evidence.clear()
         self.save_button.hide()
@@ -505,6 +557,7 @@ class CoverageEnrollmentWindow(QWidget):
         if self._cancelling:
             return
         self._cancelling = True
+        self._end_capture()
         self.cancel_button.setEnabled(False)
         self.cancel_button.setText("Canceling...")
         self.cancel_button.setCursor(Qt.CursorShape.ArrowCursor)
@@ -522,6 +575,8 @@ class CoverageEnrollmentWindow(QWidget):
             event.ignore()
             return
         if not self.finished and not self._cancelling:
+            self._cancelling = True
+            self._end_capture()
             self.cancel_requested.emit()
         super().closeEvent(event)
 

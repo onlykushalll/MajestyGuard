@@ -51,7 +51,7 @@ class FakeSupervisor:
     def enrollment_present(self):
         return self._enrollment_present
 
-    def start_enrollment(self):
+    def start_enrollment(self, *, start_over=False, allow_pause=False):
         self.enrollment_calls += 1
         return True
 
@@ -202,9 +202,40 @@ def test_unlocked_center_does_not_reprompt_for_normal_actions(qapp, tmp_path, mo
     view._grant_app_access()
     monkeypatch.setattr(view, "_ask_pin", lambda *_: pytest.fail("An unlocked settings action asked for a PIN"))
     view.apply_timeout_preset(120)
+    assert sup.idle_timeout == 120
+    sup._status = RuntimeStatus.PAUSED
     view.start_reenrollment()
-    assert sup.idle_timeout == 120 and sup.enrollment_calls == 1
+    assert sup.enrollment_calls == 1
     view.hide()
+
+
+@pytest.mark.parametrize("reset", [False, True])
+def test_running_enrollment_requires_confirmation_before_stopping(qapp, tmp_path, monkeypatch, reset):
+    sup = FakeSupervisor(RuntimeStatus.RUNNING)
+    view = ControlCenter(sup, tmp_path / "settings.json")
+    assert view._pin.set_pin("813270")
+    view._app_lock_enabled = True
+    view._grant_app_access()
+    calls = []
+    monkeypatch.setattr(sup, "start_enrollment", lambda **kw: calls.append(kw) or True)
+    monkeypatch.setattr(view, "_ask_pin", lambda *_: ("", False))
+    action = view.start_over_enrollment if reset else view.start_reenrollment
+    action()
+    assert calls == []
+    monkeypatch.setattr(view, "_ask_pin", lambda *_: ("813270", True))
+    action()
+    assert calls == [{"start_over": reset, "allow_pause": True}]
+
+
+def test_relock_dismisses_auxiliary_windows(qapp, tmp_path):
+    view = ControlCenter(FakeSupervisor(RuntimeStatus.RUNNING), tmp_path / "settings.json")
+    view._app_lock_enabled = True
+    view._grant_app_access()
+    view.show_motion_preview()
+    assert view._motion_preview is not None
+    view._relock_control_center()
+    assert view._motion_preview is None
+    assert view._app_gate_locked()
 
 
 def test_tray_pause_from_closed_center_asks_once_without_unlocking_center(qapp, tmp_path, monkeypatch):
@@ -283,6 +314,25 @@ def test_header_app_lock_link_reaches_pin_settings(qapp, tmp_path):
     assert view._stack.currentWidget().widget().layout().itemAt(0).widget() is view._app_lock_card
     assert view._app_lock_switch.isVisible()
     view.hide()
+
+
+def test_destination_is_explicit_and_failed_change_rolls_back(qapp, tmp_path, monkeypatch):
+    sup = FakeSupervisor(RuntimeStatus.PAUSED)
+    calls = []
+    monkeypatch.setattr(sup, "set_signin_on_overlay", lambda v: calls.append(v) or False, raising=False)
+    view = ControlCenter(sup, tmp_path / "settings.json")
+    group = view._lock_destination
+    assert group.checkedId() == 0 and not calls
+    group.button(1).click()
+    assert calls == [True] and group.checkedId() == 0
+    view._apply_lock_state(True)
+    group.button(1).click()
+    assert calls == [True] and all(not b.isEnabled() for b in group.buttons())
+    view._apply_lock_state(False)
+    monkeypatch.setattr(sup, "set_signin_on_overlay", lambda v: calls.append(v) or True)
+    group.button(1).click()
+    assert group.checkedId() == 1 and calls == [True, True]
+    assert "next protection start" in view._destination_note.text()
 
 
 def test_hide_overview_history_persists_without_touching_the_log(qapp, tmp_path):
@@ -737,7 +787,7 @@ def test_recovery_note_and_reset_are_wired_to_supervisor(qapp, tmp_path):
         def recovery_note(self):
             return "Protection restarted automatically."
 
-        def start_enrollment(self, *, start_over=False):
+        def start_enrollment(self, *, start_over=False, allow_pause=False):
             self.reset_calls += int(start_over)
             return True
 
@@ -1320,12 +1370,16 @@ def test_page_transition_drops_old_effect_and_honors_reduced_motion(qapp, tmp_pa
     motion.setCurrentTime(60)
     intermediate = view._tab_bar._line.geometry()
     view.show_page(2)
+    assert old.pos().isNull()
+    assert view._stack._slide.state().value
     assert motion.startValue() == intermediate
     motion.setCurrentTime(motion.duration())
     assert view._nav[2].geometry().contains(view._tab_bar._line.geometry())
     monkeypatch.setenv("MG_UI_REDUCE_MOTION", "1")
     view.show_page(0)
     assert not motion.state().value
+    assert not view._stack._slide.state().value
+    assert view._stack.currentWidget().pos().isNull()
     view.hide()
 
 

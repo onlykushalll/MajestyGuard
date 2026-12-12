@@ -18,6 +18,15 @@ DIM = 512
 NEUTRAL_KPS = np.array([[30, 40], [70, 40], [50, 58], [34, 80], [66, 80]], dtype=np.float32)
 
 
+@pytest.mark.parametrize("delay,expected", [(1, True), (60, False), (61, False)])
+def test_review_must_finish_before_deadline(delay, expected):
+    import threading
+    times = iter([0, 0, delay])
+    approved = threading.Event()
+    approved.set()
+    assert run._await_review(approved, threading.Event(), now=lambda: next(times)) is expected
+
+
 def fake_protect(data, description):
     return b"ENC:" + data
 

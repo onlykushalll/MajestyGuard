@@ -49,6 +49,9 @@ def refusal(reason: str) -> tuple[str, str]:
 Unprotect = Callable[[bytes], bytes]
 
 _RESET_DECISION: Optional[bool] = None
+_RESET_STARTED = 0.0
+# One guided scan (240s), model startup, fresh views and the final review.
+RESET_WINDOW_SECONDS = 360
 
 
 def authorize_reset_once() -> bool:
@@ -57,14 +60,18 @@ def authorize_reset_once() -> bool:
     Cached, so the writer can ask before the scan starts and check_continuity later reuses the
     answer instead of interrupting the person with a second prompt after minutes of capturing.
     """
-    global _RESET_DECISION
+    global _RESET_DECISION, _RESET_STARTED
     if _RESET_DECISION is None:
         try:
             from enroll_reauth import verify_windows_password
 
             _RESET_DECISION = bool(verify_windows_password())
+            _RESET_STARTED = time.monotonic()
         except Exception:
             _RESET_DECISION = False
+    if _RESET_DECISION and not 0 <= time.monotonic() - _RESET_STARTED < RESET_WINDOW_SECONDS:
+        # Expiry is final. Do not open another credential dialog on a worker thread.
+        _RESET_DECISION = False
     return _RESET_DECISION
 
 

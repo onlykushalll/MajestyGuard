@@ -1,9 +1,7 @@
 """Two-step confirmation for the Tab -> Windows password fallback.
 
-While the camera works, Tab goes straight to the Windows lock screen. When the
-camera is faulty the overlay is the only thing standing between the desktop and
-whoever is at the keyboard, so handing over to Windows needs a deliberate second
-press: Tab once to arm, Tab again within ``window_s`` seconds to confirm. A stray
+The overlay asks for confirmation in every state, including camera faults:
+Tab once to arm, Tab again within ``window_s`` seconds to confirm. A stray
 or accidental press just expires. Pure logic, no Qt, so it is trivially testable.
 """
 from __future__ import annotations

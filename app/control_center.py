@@ -43,7 +43,10 @@ from app.about_film import AboutFilm
 from app.access_pin import AccessPin, IDLE_SECONDS, valid_pin
 from app.aperture import Aperture
 from app.cc_theme import THEMES, reduced_motion, stylesheet
-from app.cc_widgets import Dot, EventMarker, MemoryTrace, NavButton, RouteMark, Surface, TabStrip, Toggle, TransportButton, WorkspaceBackground, make_tray_icon
+from app.cc_widgets import (
+    Dot, EventMarker, InstrumentPlate, MemoryTrace, NavButton, PageStack, RouteMark,
+    Surface, TabStrip, Toggle, TransportButton, WorkspaceBackground, make_tray_icon,
+)
 from app.config import load_settings
 from app.diagnostics import ResourceSampler, TimingSnapshot, format_ms, read_timing_snapshot
 from app.motion_preview import MotionPreview
@@ -59,7 +62,7 @@ class SupervisorProtocol(Protocol):
     def start(self) -> bool: ...
     def stop(self) -> bool: ...
     def enrollment_present(self) -> bool: ...
-    def start_enrollment(self) -> bool: ...
+    def start_enrollment(self, *, start_over: bool = False, allow_pause: bool = False) -> bool: ...
     def open_log_directory(self) -> Path: ...
     def pause(self) -> bool: ...
     def resume(self) -> bool: ...
@@ -254,19 +257,20 @@ class ControlCenter(QMainWindow):
     def _build_access_panel(self) -> None:
         self._access_stack = QStackedWidget(self)
         self._access_stack.addWidget(self.takeCentralWidget())
-        self._access_panel = QWidget(self._access_stack)
+        self._access_panel = WorkspaceBackground(self._access_stack)
         outer = QVBoxLayout(self._access_panel)
         outer.setContentsMargins(24, 24, 24, 24)
         outer.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        form = QWidget(self._access_panel)
-        form.setMaximumWidth(340)
+        form = Surface(self._access_panel)
+        form.setFixedWidth(382)
         outer.addWidget(form, 0, Qt.AlignmentFlag.AlignCenter)
         layout = QVBoxLayout(form)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(10)
+        layout.setContentsMargins(32, 30, 32, 22)
+        layout.setSpacing(12)
         mark = QLabel(form)
-        mark.setPixmap(make_tray_icon(THEMES[self.property("ccTheme")].accent).pixmap(44, 44))
+        mark.setPixmap(make_tray_icon(THEMES[self.property("ccTheme")].accent).pixmap(56, 56))
         layout.addWidget(mark, 0, Qt.AlignmentFlag.AlignHCenter)
+        layout.addWidget(_label("MAJESTYGUARD", "mono", form), 0, Qt.AlignmentFlag.AlignHCenter)
         title = _label("Control Center locked", "status", form, True)
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(title)
@@ -275,8 +279,10 @@ class ControlCenter(QMainWindow):
         self._pin_field.setPlaceholderText("MajestyGuard PIN")
         self._pin_field.setEchoMode(QLineEdit.EchoMode.Password)
         self._pin_field.setMaxLength(12)
-        self._pin_field.setMinimumHeight(36)
-        self._pin_field.setObjectName("activitySearch")
+        self._pin_field.setMinimumHeight(44)
+        self._pin_field.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self._pin_field.setInputMethodHints(Qt.InputMethodHint.ImhDigitsOnly | Qt.InputMethodHint.ImhSensitiveData)
+        self._pin_field.setObjectName("accessEntry")
         self._pin_field.returnPressed.connect(self._unlock_control_center)
         layout.addWidget(self._pin_field)
         self._unlock_access = QPushButton(self._unlock_label(), self._access_panel)
@@ -336,8 +342,13 @@ class ControlCenter(QMainWindow):
                 self._pin_field.setFocus()
         if hasattr(self, "_quick"):
             self._quick.hide()
-        if self._about_dialog is not None:
-            self._about_dialog.reject()
+        self._dismiss_auxiliary_windows()
+
+    def _dismiss_auxiliary_windows(self):
+        for window in (self._pin_dialog, self._motion_preview, self._practice,
+                       self._about_film, self._about_dialog):
+            if window is not None:
+                window.reject()
 
     def _verify_app_access(self) -> bool:
         if self._app_auth_pending or self._controls_locked() or self._operation is not None:
@@ -399,6 +410,10 @@ class ControlCenter(QMainWindow):
         buttons.rejected.connect(dialog.reject)
         box.addWidget(buttons)
         self._pin_dialog = dialog
+        expiry = QTimer(dialog)
+        expiry.setSingleShot(True)
+        expiry.timeout.connect(dialog.reject)
+        expiry.start(IDLE_SECONDS * 1000)
         field.setFocus()
         try:
             accepted = dialog.exec() == QDialog.DialogCode.Accepted
@@ -607,7 +622,7 @@ class ControlCenter(QMainWindow):
         self._page_sub = _label("", "pageSub", root, True)
         content.addWidget(self._page_title)
         content.addWidget(self._page_sub)
-        self._stack = QStackedWidget(root)
+        self._stack = PageStack(root)
         content.addWidget(self._stack, 1)
         outer.addLayout(content, 1)
 
@@ -636,7 +651,7 @@ class ControlCenter(QMainWindow):
         page = QWidget(self)
         page.setObjectName("pageContent")
         box = QVBoxLayout(page)
-        box.setContentsMargins(0, 0, 0, 0)
+        box.setContentsMargins(0, 0, 7, 0)
         box.setSpacing(14)
         return page, box
 
@@ -644,8 +659,8 @@ class ControlCenter(QMainWindow):
         page, box = self._page()
         split = QHBoxLayout()
         self._overview_split = split
-        split.setSpacing(24)
-        plate = QFrame(page)
+        split.setSpacing(16)
+        plate = InstrumentPlate(page)
         plate.setObjectName("aperturePlate")
         deck = QVBoxLayout(plate)
         deck.setContentsMargins(20, 16, 20, 20)
@@ -657,6 +672,7 @@ class ControlCenter(QMainWindow):
         title.addWidget(self._camera_caption)
         deck.addLayout(title)
         self._aperture = Aperture(plate)
+        plate.lens = self._aperture
         deck.addWidget(self._aperture, 1)
         self._status_label = _label("", "plateTitle", plate, True)
         self._detail_label = _label("", "plateDetail", plate, True)
@@ -671,25 +687,26 @@ class ControlCenter(QMainWindow):
         self._primary_button.clicked.connect(self._run_primary_action)
         deck.addWidget(self._primary_button, 0, Qt.AlignmentFlag.AlignHCenter)
         split.addWidget(plate, 4)
-        journal = QWidget(page)
+        journal = Surface(page)
         body = QVBoxLayout(journal)
-        body.setContentsMargins(0, 4, 0, 0)
-        body.setSpacing(4)
+        body.setContentsMargins(20, 18, 20, 18)
+        body.setSpacing(6)
         body.addWidget(_label("This session", "journalTitle", journal))
         values = []
         for caption, index, icon in (("Idle check", 1, "protection"), ("Camera", _ACTIVITY_PAGE, "camera"),
                                      ("Last unlock", _ACTIVITY_PAGE, "activity")):
             button = QPushButton(journal)
             button.setObjectName("ledgerRow")
-            button.setMinimumHeight(40)
+            button.setMinimumHeight(48)
             button.setCursor(Qt.CursorShape.PointingHandCursor)
             button.setAccessibleName(caption)
             button.setToolTip("Open " + _PAGES[index][1])
             button.clicked.connect(lambda _, i=index: self.show_page(i))
             row = QHBoxLayout(button)
-            row.setContentsMargins(5, 2, 5, 2)
+            row.setContentsMargins(3, 3, 6, 3)
+            row.setSpacing(10)
             row.addWidget(RouteMark(icon, button))
-            row.addWidget(_label(caption, "detail", button), 1)
+            row.addWidget(_label(caption, "rowTitle", button), 1)
             value = _label("--", "ledgerValue", button)
             row.addWidget(value)
             row.addSpacing(6)
@@ -720,21 +737,22 @@ class ControlCenter(QMainWindow):
         body.addStretch()
         split.addWidget(journal, 5)
         box.addLayout(split, 1)
-        rule = QFrame(page)
+        rule = QFrame(journal)
         rule.setObjectName("hair")
-        box.addWidget(rule)
+        body.addWidget(rule)
+        body.addSpacing(4)
         footer = QHBoxLayout()
         values = []
         for caption in ("Face profile", "Session state", "Last cold start"):
             column = QVBoxLayout()
             column.setSpacing(2)
-            column.addWidget(_label(caption, "rowMeta", page))
-            value = _label("", "rowTitle", page, True)
+            column.addWidget(_label(caption, "rowMeta", journal))
+            value = _label("", "rowTitle", journal, True)
             column.addWidget(value)
             values.append(value)
             footer.addLayout(column, 1)
         self._gallery_chip, self._lock_chip, self._perf_chip = values
-        box.addLayout(footer)
+        body.addLayout(footer)
         return page
 
     def _display_history_visibility(self):
@@ -777,7 +795,7 @@ class ControlCenter(QMainWindow):
         page, box = self._page()
         idle, idle_box = _card(page)
         idle_box.addWidget(_label("Lock after inactivity", "cardTitle", idle))
-        idle_box.addWidget(_label("After this interval, MajestyGuard checks for your face before showing the privacy overlay.", "detail", idle, True))
+        idle_box.addWidget(_label("After this interval, MajestyGuard checks for your face before locking.", "detail", idle, True))
         row = QHBoxLayout()
         row.setSpacing(10)
         self._timeout_input = QSpinBox(idle)
@@ -792,9 +810,7 @@ class ControlCenter(QMainWindow):
         self._save_timeout_button.setObjectName("secondary")
         self._save_timeout_button.clicked.connect(self.save_idle_timeout)
         row.addWidget(self._save_timeout_button)
-        row.addStretch(1)
-        idle_box.addLayout(row)
-        row = QHBoxLayout()
+        row.addSpacing(10)
         self._preset_buttons: list[QPushButton] = []
         for label_text, secs in (("30s", 30), ("1m", 60), ("2m", 120), ("5m", 300)):
             btn = QPushButton(label_text, idle)
@@ -812,15 +828,29 @@ class ControlCenter(QMainWindow):
 
         boundary, boundary_box = _card(page)
         boundary_box.addWidget(_label("When protection locks", "cardTitle", boundary))
-        self._lock_destination = QComboBox(boundary)
-        self._lock_destination.setAccessibleName("Lock destination")
-        self._lock_destination.addItems(["Privacy overlay with face unlock", "Windows sign-in"])
-        self._lock_destination.setCurrentIndex(int(load_settings(self._settings_path).windows_signin_on_overlay))
-        boundary_box.addWidget(self._lock_destination)
-        self._destination_note = _label("Choose Windows sign-in to protect against Task View and touchpad gestures. "
-                                        "Applies the next time protection starts.", "detail", boundary, True)
+        self._lock_destination = QButtonGroup(boundary)
+        choices = QHBoxLayout()
+        choices.setSpacing(16)
+        for index, (title, note) in enumerate((
+            ("Privacy overlay", "Use face verification to return. Touchpad gestures may expose apps."),
+            ("Windows sign-in", "Lock the Windows session. Return with your usual Windows sign-in method."),
+        )):
+            column = QVBoxLayout()
+            choice = QPushButton(title, boundary)
+            choice.setObjectName("filter")
+            choice.setCheckable(True)
+            choice.setAccessibleDescription(note)
+            choice.setCursor(Qt.CursorShape.PointingHandCursor)
+            self._lock_destination.addButton(choice, index)
+            column.addWidget(choice)
+            column.addWidget(_label(note, "detail", boundary, True))
+            choices.addLayout(column, 1)
+        selected = int(load_settings(self._settings_path).windows_signin_on_overlay)
+        self._lock_destination.button(selected).setChecked(True)
+        boundary_box.addLayout(choices)
+        self._destination_note = _label("Changes apply the next time protection starts.", "detail", boundary, True)
         boundary_box.addWidget(self._destination_note)
-        self._lock_destination.activated.connect(self._save_destination)
+        self._lock_destination.idClicked.connect(self._save_destination)
         box.addWidget(boundary)
 
         media, media_box = _card(page)
@@ -1477,6 +1507,9 @@ class ControlCenter(QMainWindow):
         self._practice = None
 
     def _set_reduced_motion(self, value):
+        if value:
+            self._stack.settle()
+            self._tab_bar.select(self._nav[self.current_page()], False)
         self.setProperty("ccReduceMotion", value)
         self._quick.setProperty("ccReduceMotion", value)
         self._brand.set_busy(self._operation is not None)
@@ -1623,20 +1656,14 @@ class ControlCenter(QMainWindow):
         for widget in (self._reenroll_btn, self._startover_btn, self._timeout_input,
                        self._save_timeout_button, self._info_button, self._background_activity, self._app_lock_switch,
                        self._history_visibility, self._practice_button, self._display_choice,
-                       self._release_alert, self._lock_destination, self._change_pin_button,
+                       self._release_alert, *self._lock_destination.buttons(), self._change_pin_button,
                        self._app_lock_shortcut, *self._preset_buttons):
             widget.setEnabled(not locked)
         if locked:
-            if self._pin_dialog is not None:
-                self._pin_dialog.reject()
             if self._app_access_granted and not operation_pending:
                 self._relock_control_center()
-            if self._practice is not None:
-                self._practice.reject()
-            if self._about_dialog is not None:
-                self._about_dialog.reject()
-            if self._motion_preview is not None:
-                self._motion_preview.reject()
+            else:
+                self._dismiss_auxiliary_windows()
             for control in (self._preview_motion_button, self._pause_reminder_button, self._cancel_reminder_button,
                             self._camera_privacy_button):
                 control.setEnabled(False)
@@ -2130,17 +2157,27 @@ class ControlCenter(QMainWindow):
     def _save_destination(self, index):
         save = getattr(self._supervisor, "set_signin_on_overlay", None)
         if self._refuse_while_locked() or not callable(save) or not save(index == 1):
-            self._lock_destination.setCurrentIndex(int(load_settings(self._settings_path).windows_signin_on_overlay))
+            saved = int(load_settings(self._settings_path).windows_signin_on_overlay)
+            self._lock_destination.button(saved).setChecked(True)
             self._destination_note.setText("Lock destination was not changed.")
         else:
-            self._destination_note.setText("Saved for the next protection start. Windows sign-in uses your normal "
-                                           "Windows credentials, not the MajestyGuard face check." if index else
-                                           "Saved for the next protection start. Touchpad gestures may expose apps over the overlay.")
+            self._destination_note.setText("Saved for the next protection start.")
 
-    def start_reenrollment(self) -> None:
+    def _open_enrollment(self, *, start_over=False):
         if self._refuse_while_locked():
             return
-        self._run_lifecycle("Opening face setup...", self._supervisor.start_enrollment, self._enrollment_result)
+        # Face setup takes exclusive camera ownership and stops the running worker.
+        running = self._supervisor.status() in (RuntimeStatus.RUNNING, RuntimeStatus.STARTING)
+        if running and (not self._confirm_pin_action("Pause for face setup") or self._refuse_while_locked()):
+            return
+        self._run_lifecycle(
+            "Opening face setup...",
+            lambda: self._supervisor.start_enrollment(start_over=start_over, allow_pause=running),
+            self._enrollment_result,
+        )
+
+    def start_reenrollment(self) -> None:
+        self._open_enrollment()
 
     def _enrollment_result(self, ok):
         self.refresh()
@@ -2149,14 +2186,10 @@ class ControlCenter(QMainWindow):
         self._enroll_sub.setText(message)
 
     def start_over_enrollment(self) -> None:
-        if self._refuse_while_locked():
-            return
-        self._run_lifecycle("Opening face setup...",
-                            lambda: self._supervisor.start_enrollment(start_over=True), self._enrollment_result)
+        self._open_enrollment(start_over=True)
 
     def open_diagnostics(self) -> None:
-        if self._app_gate_locked():
-            self.show_center()
+        if self._refuse_while_locked():
             return
         try:
             directory = self._supervisor.open_log_directory()
@@ -2188,7 +2221,7 @@ class ControlCenter(QMainWindow):
             self._camera_hint.setText("Open Windows Settings > Privacy & security > Camera.")
 
     def copy_diagnostics(self) -> None:
-        if self._operation is not None or self._app_gate_locked():
+        if self._refuse_while_locked():
             return
         self._refresh_diagnostics()
         # Share curated fields only. Do not copy paths, logs, enrollment info,
@@ -2226,14 +2259,10 @@ class ControlCenter(QMainWindow):
                 or getattr(self._supervisor, "enrollment_running", lambda: False)()):
             self.refresh()
             return
-        if status is not RuntimeStatus.RUNNING or not enrolled:
-            if self._refuse_while_locked():
-                return
         if not enrolled:
-            enrollment = getattr(self._supervisor, "start_enrollment", None)
-            if callable(enrollment):
-                self._run_lifecycle("Opening face setup...", enrollment,
-                                    lambda ok: self._result_note(ok, "Face setup could not open."))
+            self._open_enrollment()
+            return
+        if status is not RuntimeStatus.RUNNING and self._refuse_while_locked():
             return
         if status is RuntimeStatus.RUNNING:
             if (not self._confirm_deactivation("Pause protection")

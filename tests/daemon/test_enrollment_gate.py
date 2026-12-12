@@ -170,6 +170,19 @@ def test_windows_challenge_is_asked_once_and_the_answer_is_reused(monkeypatch):
     assert calls == [1]
 
 
+def test_reset_approval_expires_without_reprompt(monkeypatch):
+    import enroll_reauth
+    calls = []
+    monkeypatch.setattr(enroll_reauth, "verify_windows_password", lambda: calls.append(1) or True)
+    monkeypatch.setattr(gate, "_RESET_DECISION", None)
+    now = [5.]
+    monkeypatch.setattr(gate, "time", type("Clock", (), {"monotonic": lambda: now[0]}))
+    assert gate.authorize_reset_once()
+    now[0] += 360
+    assert not gate.authorize_reset_once()
+    assert calls == [1]
+
+
 def test_failed_challenge_stays_refused_for_the_process(monkeypatch):
     import enroll_reauth
 

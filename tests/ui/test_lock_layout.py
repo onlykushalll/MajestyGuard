@@ -62,6 +62,15 @@ def test_animated_bounds_cover_every_moving_part():
         assert any(_inside(getattr(lay, name), b) for b in bounds), name
 
 
+def test_repaint_region_covers_outer_edge_of_animated_aura():
+    for w, h in ((1366, 768), (3840, 2160), (480, 800)):
+        layout = L.compute(0, 0, w, h)
+        x, y, width, height = layout.card
+        radius = width * .63
+        aura = (x+width/2-radius, y+height/2-radius/2, 2*radius, radius)
+        assert any(_inside(aura, bounds) for bounds in L.animated_bounds(layout))
+
+
 def test_animated_bounds_cover_both_keys_on_portrait_screens():
     for size in ((360, 640), (540, 960), (720, 1280)):
         layout = L.compute(0, 0, *size)

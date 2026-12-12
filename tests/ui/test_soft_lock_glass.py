@@ -74,7 +74,8 @@ def test_painted_gesture_warning_preserves_confirmation(overlay, monkeypatch, un
     finally:
         painter.end()
     normal_detail = soft_lock._layout.message_for("soft_locked", "", armed)[1]
-    assert ("Touchpad gestures may still work." in drawn) is warn
+    assert ("Gestures may expose apps. TAB twice locks Windows." in drawn) is warn
+    assert (overlay._status_label() == "OVERLAY ONLY") is unconfirmed
     assert (normal_detail in drawn) is not warn
 
 

@@ -104,8 +104,14 @@ def animated_bounds(layout: Layout) -> list[Rect]:
     tx, ty, tw, th = layout.tab_key
     left, top = min(cx0, sx, tx), min(cy0, sy, ty)
     right, bottom = max(cx0+cw, sx+sw, tx+tw), max(cy0+ch, sy+sh, ty+th)
+    # The outermost glow is wider than the card and taller than the old fixed pad.
+    radius = cw * .63 + 2
+    left = min(left-pad, cx0+cw/2-radius)
+    top = min(top-pad*.6, cy0+ch/2-radius/2)
+    right = max(right+pad, cx0+cw/2+radius)
+    bottom = max(bottom+pad*.8, cy0+ch/2+radius/2)
     return [
-        (left-pad, top-pad*0.6, right-left+2*pad, bottom-top+1.4*pad),
+        (left, top, right-left, bottom-top),
         _grow(layout.status, 6.0),
         _grow(layout.brand, 6.0),
     ]

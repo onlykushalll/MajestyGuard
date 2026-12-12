@@ -151,6 +151,23 @@ def test_guide_glides_between_pose_rings_and_resets_at_center(win, monkeypatch):
     assert ring._dot_layer == 1
 
 
+@pytest.mark.parametrize("stop", ["cancel", "check", "review"])
+def test_late_camera_frames_cannot_reopen_finished_capture(win, stop):
+    win.set_preview(_preview())
+    if stop == "cancel":
+        win._on_cancel()
+    elif stop == "check":
+        win._show_check("Checking")
+    else:
+        win._show_review("Review")
+    title = win.title.text()
+    win.set_preview(_preview())
+    win.apply_feedback(fb(target="left_wide", cue="left"))
+    assert win.ring._preview is None
+    assert win.title.text() == title
+    assert not win.ring._timer.isActive()
+
+
 def test_escape_button_and_close_request_cancel(qapp):
     from PyQt6.QtCore import Qt
     from PyQt6.QtGui import QKeyEvent

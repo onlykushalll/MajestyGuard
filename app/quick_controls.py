@@ -5,7 +5,7 @@ from PyQt6.QtCore import QEasingCurve, QPoint, QPropertyAnimation, QRect, QSize,
 from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from app.aperture import Aperture
-from app.cc_widgets import RouteMark, TransportButton
+from app.cc_widgets import InstrumentPlate, RouteMark, TransportButton
 from app.cc_theme import reduced_motion
 from ui.brand import BrandTrace
 
@@ -42,11 +42,12 @@ class QuickControls(QFrame):
         header.addWidget(self._label("MajestyGuard", "brand"), 1)
         header.addWidget(self._label("Quick controls", "rowMeta"))
         box.addLayout(header)
-        plate = QFrame(self)
+        plate = InstrumentPlate(self)
         plate.setObjectName("aperturePlate")
         main = QHBoxLayout(plate)
         main.setContentsMargins(10, 10, 12, 10)
         self.aperture = Aperture(plate, miniature=True)
+        plate.lens = self.aperture
         main.addWidget(self.aperture)
         copy = QVBoxLayout()
         self.headline = self._label("", "quickPlateTitle")

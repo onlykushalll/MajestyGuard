@@ -314,6 +314,28 @@ def test_open_log_directory_returns_current_user_runtime_path(tmp_path):
     assert supervisor.open_log_directory() == local_app_data / "MajestyGuard"
 
 
+def test_pause_not_persisted_until_worker_confirms(tmp_path, monkeypatch):
+    path = tmp_path / "settings.json"
+    supervisor = Supervisor(tmp_path, Path("python.exe"), path)
+    def deny(**kwargs):
+        assert not load_settings(path).paused
+        return False
+    monkeypatch.setattr(supervisor, "stop", deny)
+    assert not supervisor.pause()
+    assert not path.exists()
+
+
+def test_pause_save_failure_restores_running_worker(tmp_path, monkeypatch):
+    supervisor = Supervisor(tmp_path, Path("python.exe"), tmp_path / "settings.json")
+    restarted = []
+    monkeypatch.setattr(supervisor, "status", lambda: RuntimeStatus.RUNNING)
+    monkeypatch.setattr(supervisor, "stop", lambda **kwargs: True)
+    monkeypatch.setattr(supervisor, "_save_settings", lambda settings: False)
+    monkeypatch.setattr(supervisor, "start", lambda: restarted.append(True) or True)
+    assert not supervisor.pause()
+    assert restarted == [True]
+
+
 def test_pause_stops_owned_daemon_and_persists_paused_state(tmp_path):
     settings_path = tmp_path / "settings.json"
     supervisor = Supervisor(tmp_path, Path("python.exe"), settings_path)
@@ -478,7 +500,9 @@ def test_start_enrollment_stops_running_daemon_and_resumes_after_completion(tmp_
     monkeypatch.setattr(supervisor, "_spawn_enrollment", lambda *_args: enroll_proc)
     monkeypatch.setattr(supervisor, "_spawn", lambda *_args: FakeProcess(returncode=None))
 
-    assert supervisor.start_enrollment() is True
+    assert supervisor.start_enrollment() is False
+    assert not running_daemon.shutdown_requested
+    assert supervisor.start_enrollment(allow_pause=True) is True
     assert running_daemon.shutdown_requested == "stop" and not running_daemon.terminated
     assert supervisor._process is None
 
@@ -517,7 +541,7 @@ def test_start_enrollment_spawn_failure_restores_the_daemon(tmp_path, monkeypatc
     monkeypatch.setattr(supervisor, "_spawn_enrollment", _boom)
     monkeypatch.setattr(supervisor, "_spawn", lambda *_args: FakeProcess(returncode=None))
 
-    assert supervisor.start_enrollment() is False
+    assert supervisor.start_enrollment(allow_pause=True) is False
     assert old_daemon.shutdown_requested == "stop" and not old_daemon.terminated
     assert supervisor.status() is RuntimeStatus.RUNNING  # protection restored
     assert supervisor._resume_after_enrollment is False

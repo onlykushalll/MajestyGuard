@@ -1424,6 +1424,8 @@ class SoftLockOverlay(QWidget):
                 return "Lock not confirmed", "Privacy overlay only. Press TAB twice to retry."
             if self._state.multiple_faces:
                 return "Multiple faces", "Only you should be in view for the next check."
+            if name == "verifying_lock" and self._state.progress is not None:
+                return "Checking one face", "Stay in view on your own until the check finishes."
             if (_overlay_locked and name in {"locked_passive", "soft_locked", "social_lock"}
                     and (_gesture_guard is None or _gesture_guard.unconfirmed)):
                 return "Privacy overlay", "Gestures may expose apps. TAB twice locks Windows."

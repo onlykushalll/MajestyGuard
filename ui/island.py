@@ -1403,6 +1403,22 @@ class IslandWidget(QWidget):
     def _paint_scan_rail(self, painter: QPainter, rect: QRectF, state: IslandState) -> None:
         track = QColor(255, 255, 255, int(self._alpha * self._content_alpha * 26))
         painter.setPen(Qt.PenStyle.NoPen)
+        if state.name == "verifying_lock" and state.progress is not None:
+            # The daemon counts consecutive solo matches. Animate only the next
+            # segment; never let elapsed time imply a completed match.
+            count = round(state.progress * 3)
+            width = (rect.width() - 8) / 3
+            if width <= 0:
+                return
+            pulse = .5 if self._reduce_motion else .5 - .5 * math.cos(math.tau * self._scan_phase)
+            for i in range(3):
+                color = QColor(state.accent_color)
+                alpha = 235 if i < count else 70 + 65 * pulse
+                color.setAlpha(int(self._alpha * self._content_alpha * alpha))
+                painter.setBrush(color if i <= count else track)
+                painter.drawRoundedRect(QRectF(rect.left() + i * (width + 4), rect.top(),
+                                                width, rect.height()), 2.5, 2.5)
+            return
         painter.setBrush(track)
         painter.drawRoundedRect(rect, 2.5, 2.5)
 

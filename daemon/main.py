@@ -1595,8 +1595,13 @@ class MajestyGuardDaemon:
         if idle_seconds < target_idle:
             self._loop_wake.wait(0.2)
             return True
-        if self._loop_wake.is_set():
-            # Apply queued Windows events (including Lock now) before starting a probe.
+        # Confirm the boundary on the next poll. Input can race the first
+        # sample, but must never dismiss an already started verification.
+        if self._loop_wake.wait(0.2) or self._stop.is_set():
+            return True
+        idle_seconds = get_idle_seconds()
+        target_idle = self._current_idle_timeout()
+        if idle_seconds < target_idle or self._loop_wake.is_set():
             return True
 
         log.info("System idle threshold reached (%.1fs >= %.1fs) — starting owner probe", idle_seconds, target_idle)
@@ -1632,7 +1637,9 @@ class MajestyGuardDaemon:
             if opened:
                 with gate.lock:
                     if self._idle_probe_is_current(epoch):
-                        self._idle_check_deadline = time.monotonic() + IDLE_OWNER_PROBE_SECONDS
+                        now = time.monotonic()
+                        self._idle_check_deadline = now + IDLE_OWNER_PROBE_SECONDS
+                        self._next_idle_full_scan = now + 1.0
                         self._set_idle_check_phase("PROBING")
                         self.ipc.broadcast_state("scanning", detail="Verifying...")
                         return started, ended
@@ -1852,19 +1859,18 @@ class MajestyGuardDaemon:
     def _current_idle_timeout(self) -> float:
         settings_file = _MG_STATE_DIR / "settings.json"
         try:
-            if settings_file.is_file():
-                mtime = settings_file.stat().st_mtime
-                if mtime != getattr(self, "_settings_mtime", 0.0):
+            mtime = settings_file.stat().st_mtime_ns
+            if mtime != getattr(self, "_settings_mtime", None):
+                data = json.loads(settings_file.read_text(encoding="utf-8"))
+                val = data.get("idle_timeout_seconds") if isinstance(data, dict) else None
+                if isinstance(val, int) and not isinstance(val, bool) and 15 <= val <= 1800:
+                    self._dynamic_idle_timeout = float(val)
                     self._settings_mtime = mtime
-                    data = json.loads(settings_file.read_text(encoding="utf-8"))
-                    val = data.get("idle_timeout_seconds")
-                    if isinstance(val, int) and not isinstance(val, bool) and 15 <= val <= 1800:
-                        self._dynamic_idle_timeout = float(val)
-                        log.info("Hot-reloaded idle timeout from settings.json: %.0fs", self._dynamic_idle_timeout)
-                return float(getattr(self, "_dynamic_idle_timeout", SOFT_LOCK_IDLE_SECONDS))
-        except Exception:
+                    log.info("Hot-reloaded idle timeout from settings.json: %.0fs", self._dynamic_idle_timeout)
+        except (OSError, ValueError):
+            # Keep the last known setting and retry the same revision next poll.
             pass
-        return float(SOFT_LOCK_IDLE_SECONDS)
+        return float(getattr(self, "_dynamic_idle_timeout", SOFT_LOCK_IDLE_SECONDS))
 
     def _maybe_enter_soft_lock_for_input_idle(self) -> bool:
         if getattr(self, "state", None) not in (State.ACTIVE, State.CAMERA_UNAVAILABLE):
@@ -1910,8 +1916,19 @@ class MajestyGuardDaemon:
         self._enter_camera_fault()
 
     def _tick_idle(self, frame: np.ndarray) -> None:
-        if self.presence.has_face(frame):
-            log.info("STATE: IDLE -> SCANNING (face detected)")
+        detected = self.presence.has_face(frame)
+        with self._state_gate().lock:
+            if self.state != State.IDLE or self._discard_stale_result():
+                return
+            if not detected:
+                # A miss by the cheap prefilter is not evidence of absence.
+                # Only retry inside a bounded probe, using normal verification.
+                now = time.monotonic()
+                if not (self._idle_check_mode and now < self._idle_check_deadline
+                        and now >= getattr(self, "_next_idle_full_scan", 0.0)):
+                    return
+                self._next_idle_full_scan = now + 2.0
+            log.info("STATE: IDLE -> SCANNING (%s)", "face detected" if detected else "prefilter retry")
             self._stranger_frames = 0
             self._transition(State.SCANNING)
 
@@ -1926,7 +1943,8 @@ class MajestyGuardDaemon:
             return False
         self._idle_check_deadline = 0.0
         self._end_attempt("rejected", "idle_deadline")
-        log.info("Idle owner probe elapsed without a verified owner")
+        log.info("Idle owner probe elapsed without a verified owner (input idle now %.1fs, setting %.1fs)",
+                 get_idle_seconds(), self._current_idle_timeout())
         self._enter_soft_lock("idle_check_timeout")
         return True
 
@@ -2277,12 +2295,16 @@ class MajestyGuardDaemon:
             # One missed bystander detection must not immediately undo the hold.
             self._solo_confirmed_frames = self._solo_confirmed_frames + 1 if matched else 0
 
-        self.ipc.broadcast_state(
-            "verifying_lock",
-            confidence=self._presence_confidence(result),
-            liveness=result.liveness_score,
-            detail="Checking one face" if solo_required else "Face verification",
-        )
+        if solo_required:
+            self.ipc.broadcast_state("verifying_lock", detail="Checking one face",
+                                     progress=self._solo_confirmed_frames / SOLO_RECOVERY_FRAMES)
+        else:
+            self.ipc.broadcast_state(
+                "verifying_lock",
+                confidence=self._presence_confidence(result),
+                liveness=result.liveness_score,
+                detail="Face verification",
+            )
 
         if solo_required:
             if matched:

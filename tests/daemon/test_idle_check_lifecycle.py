@@ -206,6 +206,60 @@ def test_manual_lock_does_not_claim_success_when_ui_cannot_start(monkeypatch, tm
     assert not (tmp_path / "lock_state.txt").exists()
 
 
+@pytest.mark.parametrize("second, starts", [(0.02, 0), (30.3, 1)])
+def test_idle_probe_confirms_inactivity_before_opening_camera(monkeypatch, second, starts):
+    daemon = _bare_daemon()
+    daemon._persistent_idle_loop = True
+    daemon._release_camera = Mock()
+    daemon._current_idle_timeout = lambda: 30
+    daemon._start_idle_probe = Mock()
+    daemon._loop_wake.wait = Mock(return_value=False)
+    monkeypatch.setattr(daemon_main, "get_idle_seconds", Mock(side_effect=[30.1, second]))
+    assert daemon._handle_persistent_idle_park()
+    assert daemon._start_idle_probe.call_count == starts
+
+
+def test_saved_idle_timeout_survives_transient_read_error(monkeypatch, tmp_path):
+    monkeypatch.setattr(daemon_main, "_MG_STATE_DIR", tmp_path)
+    daemon = _bare_daemon()
+    path = tmp_path / "settings.json"
+    path.write_text('{"idle_timeout_seconds":300}')
+    assert daemon._current_idle_timeout() == 300
+    daemon._settings_mtime = -1
+    with monkeypatch.context() as m:
+        m.setattr(Path, "read_text", Mock(side_effect=PermissionError))
+        assert daemon._current_idle_timeout() == 300
+    assert daemon._settings_mtime == -1
+    assert daemon._current_idle_timeout() == 300
+    assert daemon._settings_mtime != -1
+
+
+def test_presence_miss_gets_bounded_full_scan_only_during_probe(monkeypatch):
+    daemon = _bare_daemon()
+    daemon._idle_check_mode = True
+    daemon.presence = Mock()
+    daemon.presence.has_face.return_value = False
+    daemon._transition = Mock()
+    monkeypatch.setattr(daemon_main.time, "monotonic", lambda: 100)
+    daemon._idle_check_deadline = 0
+    daemon._tick_idle(None)
+    daemon._transition.assert_not_called()
+    daemon._idle_check_deadline = 110
+    daemon._tick_idle(None)
+    daemon._tick_idle(None)
+    daemon._transition.assert_called_once_with(State.SCANNING)
+
+
+def test_prefilter_cannot_reverse_a_newer_lock():
+    daemon = _bare_daemon()
+    daemon.presence = Mock()
+    daemon.presence.has_face.return_value = True
+    daemon._tick_token = daemon._state_gate().epoch
+    daemon._state_gate().bump()
+    daemon._tick_idle(None)
+    assert daemon.state == State.IDLE
+
+
 def test_idle_check_timeout_enters_passive_overlay(monkeypatch, tmp_path):
     now = {"value": 100.0}
     monkeypatch.setattr(daemon_main.time, "monotonic", lambda: now["value"])

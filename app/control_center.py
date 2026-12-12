@@ -39,6 +39,7 @@ from PyQt6.QtWidgets import (
 )
 
 from app import activity
+from app import __version__
 from app.about_film import AboutFilm
 from app.access_pin import AccessPin, IDLE_SECONDS, valid_pin
 from app.aperture import Aperture
@@ -303,6 +304,10 @@ class ControlCenter(QMainWindow):
         self._relock_control_center()
 
     def _app_gate_locked(self) -> bool:
+        # A local PIN authorizes one sensitive command, not a browsing session.
+        # Preserve the older Windows-password-only gate until its user migrates.
+        if self._pin.configured:
+            return False
         self._expire_app_access()
         return self._app_lock_enabled and not self._app_access_granted
 
@@ -338,8 +343,6 @@ class ControlCenter(QMainWindow):
             self._recover_pin.setVisible(self._pin.configured)
             self._unlock_access.setText(self._unlock_label())
             self._access_stack.setCurrentIndex(int(self._app_gate_locked()))
-            if self._pin.configured and self._app_lock_enabled:
-                self._pin_field.setFocus()
         if hasattr(self, "_quick"):
             self._quick.hide()
         self._dismiss_auxiliary_windows()
@@ -379,8 +382,12 @@ class ControlCenter(QMainWindow):
                 self._access_status.setText("Not verified. Use this Windows account's password, not its PIN.")
 
     def _grant_app_access(self):
-        self._app_access_granted = True
-        self._note_app_input()
+        self._app_access_granted = not self._pin.configured
+        if self._app_access_granted:
+            self._note_app_input()
+        else:
+            self._access_timer.stop()
+            self._access_until = 0
         self._access_stack.setCurrentIndex(0)
         self.refresh()
 
@@ -424,8 +431,10 @@ class ControlCenter(QMainWindow):
             dialog.deleteLater()
 
     def _confirm_pin_action(self, action, *, from_tray=False):
+        deadline = monotonic() + IDLE_SECONDS
         def blocked():
-            return self._refuse_if_protection_locked() or (not from_tray and self._app_gate_locked())
+            return (monotonic() >= deadline or self._refuse_if_protection_locked()
+                    or (not from_tray and self._app_gate_locked()))
 
         if self._app_auth_pending or blocked():
             return False
@@ -485,17 +494,17 @@ class ControlCenter(QMainWindow):
         self._appearance.remove("appAccessLock")
         self._appearance.sync()
         self._app_lock_enabled = True
-        self._app_lock_note.setText("Locks when closed, minimized or idle for 1 minute.")
+        self._app_lock_note.setText(self._pin_scope_note)
         self._grant_app_access()
         return True
 
     def _recover_app_access(self):
-        if not self._pin.configured or not self._app_gate_locked() or not self._verify_app_access():
+        if not self._pin.configured or not self._verify_app_access():
             return
         self._app_auth_pending = True
         try:
             if not self._setup_app_pin(recovery=True):
-                self._access_status.setText("PIN was not changed.")
+                self._app_lock_note.setText("PIN was not changed.")
         finally:
             self._app_auth_pending = False
 
@@ -509,10 +518,10 @@ class ControlCenter(QMainWindow):
                 finally:
                     self._app_auth_pending = False
             elif self._pin.configured:
-                if self._confirm_pin_action("Turn off Control Center lock") and self._pin.remove():
+                if self._confirm_pin_action("Turn off action PIN") and self._pin.remove():
                     self._app_lock_enabled = False
                     self._relock_control_center()
-                    self._app_lock_note.setText("Control Center lock is off.")
+                    self._app_lock_note.setText("Action PIN is off.")
                     return
             elif self._verify_app_access():
                 self._appearance.remove("appAccessLock")
@@ -582,7 +591,7 @@ class ControlCenter(QMainWindow):
         self._side_pill = _label("", "mastSub", header)
         bar.addWidget(self._side_pill)
         bar.addSpacing(12)
-        self._app_lock_shortcut = QPushButton("App lock", header)
+        self._app_lock_shortcut = QPushButton("Action PIN", header)
         self._app_lock_shortcut.setObjectName("mastButton")
         self._app_lock_shortcut.setToolTip("Set or manage the MajestyGuard PIN")
         self._app_lock_shortcut.clicked.connect(self._show_app_lock_settings)
@@ -596,7 +605,7 @@ class ControlCenter(QMainWindow):
         self._info_button.setObjectName("mastInfo")
         self._info_button.setFixedSize(32, 32)
         self._info_button.setAccessibleName("About MajestyGuard")
-        self._info_button.setToolTip("About MajestyGuard")
+        self._info_button.setToolTip(f"About MajestyGuard {__version__}")
         self._info_button.clicked.connect(self.show_about)
         bar.addWidget(self._info_button)
         outer.addWidget(header)
@@ -877,14 +886,16 @@ class ControlCenter(QMainWindow):
         access, access_box = _card(page)
         self._app_lock_card = access
         access_row = QHBoxLayout()
-        access_row.addWidget(_label("Lock Control Center", "rowTitle", access), 1)
+        access_row.addWidget(_label("Protect sensitive actions", "rowTitle", access), 1)
         self._app_lock_switch = Toggle(access)
-        self._app_lock_switch.setAccessibleName("Require a PIN to open Control Center")
+        self._app_lock_switch.setAccessibleName("Require a PIN to stop protection or change face enrollment")
         self._app_lock_switch.setChecked(self._app_lock_enabled)
         self._app_lock_switch.toggled.connect(self._save_app_lock)
         access_row.addWidget(self._app_lock_switch)
         access_box.addLayout(access_row)
-        self._app_lock_note = _label("Locks when closed, minimized or idle for 1 minute." if self._pin.configured
+        self._pin_scope_note = ("Your PIN is required to pause or stop protection, change your face profile, "
+                                "or manage the PIN. Opening the app and resuming protection need no PIN.")
+        self._app_lock_note = _label(self._pin_scope_note if self._pin.configured
                                      else ("Legacy Windows-password lock is on." if self._app_lock_enabled
                                            else "Set a separate PIN for this app."), "detail", access, True)
         access_box.addWidget(self._app_lock_note)
@@ -892,7 +903,15 @@ class ControlCenter(QMainWindow):
         self._change_pin_button.setObjectName("secondary")
         self._change_pin_button.setVisible(self._app_lock_enabled)
         self._change_pin_button.clicked.connect(self._change_app_pin)
-        access_box.addWidget(self._change_pin_button, 0, Qt.AlignmentFlag.AlignLeft)
+        pin_actions = QHBoxLayout()
+        pin_actions.addWidget(self._change_pin_button)
+        self._forgot_pin = QPushButton("Forgot PIN?", access)
+        self._forgot_pin.setObjectName("link")
+        self._forgot_pin.setVisible(self._pin.configured)
+        self._forgot_pin.clicked.connect(self._recover_app_access)
+        pin_actions.addWidget(self._forgot_pin)
+        pin_actions.addStretch()
+        access_box.addLayout(pin_actions)
         box.insertWidget(0, access)
 
         pause, pause_box = _card(page)
@@ -1313,6 +1332,10 @@ class ControlCenter(QMainWindow):
         mark.setPixmap(make_tray_icon("#9DB9C4").pixmap(43, 43))
         header.addWidget(mark)
         header.addWidget(_label("MajestyGuard", "pageTitle", page), 1)
+        version = _label(f"v{__version__}", "chip", page)
+        version.setAccessibleName(f"MajestyGuard version {__version__}")
+        version.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        header.addWidget(version, 0, Qt.AlignmentFlag.AlignVCenter)
         box.addLayout(header)
         scroll = QScrollArea(page)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -1336,7 +1359,7 @@ class ControlCenter(QMainWindow):
         controls.setHorizontalSpacing(12)
         controls.setVerticalSpacing(8)
         for row, (key, title, detail) in enumerate((
-            ("Space", "Verify your face", "Look at the camera to resume. Repeated failures increase the retry delay."),
+            ("Space", "Verify your face", "If multiple faces are detected, wait until only you are in view, then retry."),
             ("Tab twice", "Windows sign-in fallback", "Switch to Windows lock, then sign in as usual."),
             ("Win + L", "Lock from the desktop", "Use Windows lock before leaving the PC unattended."),
         )):
@@ -1657,7 +1680,7 @@ class ControlCenter(QMainWindow):
                        self._save_timeout_button, self._info_button, self._background_activity, self._app_lock_switch,
                        self._history_visibility, self._practice_button, self._display_choice,
                        self._release_alert, *self._lock_destination.buttons(), self._change_pin_button,
-                       self._app_lock_shortcut, *self._preset_buttons):
+                       self._app_lock_shortcut, self._forgot_pin, *self._preset_buttons):
             widget.setEnabled(not locked)
         if locked:
             if self._app_access_granted and not operation_pending:
@@ -1741,6 +1764,7 @@ class ControlCenter(QMainWindow):
             elif self._access_status.text().startswith("Try again in "):
                 self._access_status.clear()
         self._change_pin_button.setVisible(self._app_lock_enabled)
+        self._forgot_pin.setVisible(self._pin.configured)
         if self._pin.configured:
             self._change_pin_button.setText("Change PIN")
         maintain = getattr(self._supervisor, "maintain", None)
@@ -2168,7 +2192,8 @@ class ControlCenter(QMainWindow):
             return
         # Face setup takes exclusive camera ownership and stops the running worker.
         running = self._supervisor.status() in (RuntimeStatus.RUNNING, RuntimeStatus.STARTING)
-        if running and (not self._confirm_pin_action("Pause for face setup") or self._refuse_while_locked()):
+        action = "Replace face profile" if start_over else "Set up face recognition"
+        if not self._confirm_pin_action(action) or self._refuse_while_locked():
             return
         self._run_lifecycle(
             "Opening face setup...",
@@ -2332,8 +2357,8 @@ class ControlCenter(QMainWindow):
             self.showMinimized()
 
     def _handle_tray_activation(self, reason: QSystemTrayIcon.ActivationReason) -> None:
-        if reason == QSystemTrayIcon.ActivationReason.Trigger:
+        if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick):
+            if reason == QSystemTrayIcon.ActivationReason.DoubleClick and self._quick.isVisible():
+                return
             anchor = self._tray.geometry()
             self._present_quick(anchor if anchor.isValid() else QRect(QCursor.pos(), QSize(1, 1)))
-        elif reason == QSystemTrayIcon.ActivationReason.DoubleClick:
-            self.show_center()

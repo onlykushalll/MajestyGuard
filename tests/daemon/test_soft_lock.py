@@ -784,6 +784,7 @@ def test_group_ends_attempt_even_with_perfect_owner_match(monkeypatch, mode, ini
         d._tick_soft_lock(object(), frame_no)
         assert d.state is initial
         assert engine.liveness_modes[-1] == "full"
+        assert d.ipc.states[-1][1]["progress"] == (1, 2, 0, 1, 2)[frame_no - 2] / 3
     d._tick_soft_lock(object(), 7)
     assert d.state == State.ACTIVE
     assert not d._multiple_faces_hold

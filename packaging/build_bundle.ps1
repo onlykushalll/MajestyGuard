@@ -111,6 +111,8 @@ function New-FrozenBundle {
     $brandIcon = Join-Path $BuildRoot "majestyguard.ico"
     & $PythonPath (Join-Path $Root "tools\render_brand_icon.py") $brandIcon
     if ($LASTEXITCODE -ne 0) { throw "Could not render the MajestyGuard icon." }
+    & $PythonPath (Join-Path $PSScriptRoot "windows_version.py") $BuildRoot
+    if ($LASTEXITCODE -ne 0) { throw "Could not generate matching release versions." }
 
     $commonArguments = @(
         "--noconfirm",
@@ -128,6 +130,7 @@ function New-FrozenBundle {
         "--onedir",
         "--windowed",
         "--name", "MajestyGuard",
+        "--version-file", (Join-Path $BuildRoot "MajestyGuard.version"),
         "--hidden-import", "ui.tokens",
         "--add-data", "$Root\assets\protection-reel.webp;assets",
         "--add-data", "$Root\assets\protection-intro.webp;assets",
@@ -139,6 +142,7 @@ function New-FrozenBundle {
         "--onedir",
         "--windowed",
         "--name", "MajestyGuardDaemon",
+        "--version-file", (Join-Path $BuildRoot "MajestyGuardDaemon.version"),
         "--paths", (Join-Path $Root "daemon"),
         "--paths", (Join-Path $Root "ui"),
         "--collect-data", "mediapipe",
@@ -158,6 +162,7 @@ function New-FrozenBundle {
         "--onedir",
         "--windowed",
         "--name", "MajestyGuardUI",
+        "--version-file", (Join-Path $BuildRoot "MajestyGuardUI.version"),
         (Join-Path $Root "ui\main.py")
     ))
 }

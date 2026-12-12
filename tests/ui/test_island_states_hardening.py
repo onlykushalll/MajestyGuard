@@ -95,6 +95,26 @@ def test_group_result_does_not_flash_stranger_or_stale_scan(qapp, reduced):
         w.close()
 
 
+def test_solo_recovery_rail_tracks_matches_not_animation_time(qapp):
+    from PyQt6.QtCore import QRectF
+
+    w = island.IslandWidget()
+    w._reduce_motion = True
+    try:
+        for count in (0, 1, 2, 0, 3):
+            image = QImage(110, 9, QImage.Format.Format_ARGB32)
+            image.fill(0)
+            painter = QPainter(image)
+            try:
+                state = get_state("verifying_lock", progress=count / 3)
+                w._paint_scan_rail(painter, QRectF(0, 1, 110, 7), state)
+            finally:
+                painter.end()
+            assert sum(image.pixelColor(x, 4).alpha() > 180 for x in (17, 55, 93)) == count
+    finally:
+        w.close()
+
+
 def test_manual_lock_feedback_yields_to_windows(qapp):
     w = island.IslandWidget()
     try:

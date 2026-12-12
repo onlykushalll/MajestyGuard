@@ -11,8 +11,11 @@ import sys
 from pathlib import Path
 from typing import Sequence
 
+from app import __version__
+
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run the MajestyGuard Control Center.")
+    parser.add_argument("--version", action="version", version=f"MajestyGuard {__version__}")
     parser.add_argument(
         "--background",
         action="store_true",
@@ -146,6 +149,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         root, settings_path = default_paths()
         app = QApplication([sys.argv[0]])
         app.setApplicationName("MajestyGuard")
+        app.setApplicationVersion(__version__)
         app.setQuitOnLastWindowClosed(False)
 
         if not args.background:

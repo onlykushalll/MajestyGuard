@@ -146,7 +146,7 @@ def test_control_center_lock_blocks_tray_actions_until_windows_verifies(qapp, tm
         view.hide()
 
 
-def test_app_pin_relocks_and_protects_primary_and_tray_pause(qapp, tmp_path, monkeypatch):
+def test_action_pin_protects_pause_but_not_browsing(qapp, tmp_path, monkeypatch):
     now = [100.0]
     monkeypatch.setattr(control_center_module, "monotonic", lambda: now[0])
     monkeypatch.setattr("app.access_pin._ROUNDS", 100)
@@ -164,13 +164,12 @@ def test_app_pin_relocks_and_protects_primary_and_tray_pause(qapp, tmp_path, mon
     view._tray_primary_action.trigger()    # fresh confirmed action
     assert supervisor.stop_calls == 1
     now[0] += 60
-    assert view._app_gate_locked()
-    assert view._access_stack.currentWidget() is view._access_panel
-    view._pin_field.setText("780419")
-    view._unlock_access.click()
-    assert not view._app_gate_locked() and not view._pin_field.text()
+    assert not view._app_gate_locked()
+    assert view._access_stack.currentWidget() is not view._access_panel
     view.hide()
-    assert view._app_gate_locked()
+    view.show_center()
+    assert not view._app_gate_locked()
+    view.hide()
 
 
 def test_app_pin_timeout_during_confirmation_cancels_the_action(qapp, tmp_path, monkeypatch):
@@ -189,7 +188,7 @@ def test_app_pin_timeout_during_confirmation_cancels_the_action(qapp, tmp_path, 
     monkeypatch.setattr(view, "_ask_pin", timed_out)
     view.stop_protection()
     assert not supervisor.stop_calls
-    assert view._app_gate_locked()
+    assert not view._app_gate_locked()
     view.hide()
 
 
@@ -204,8 +203,8 @@ def test_unlocked_center_does_not_reprompt_for_normal_actions(qapp, tmp_path, mo
     view.apply_timeout_preset(120)
     assert sup.idle_timeout == 120
     sup._status = RuntimeStatus.PAUSED
-    view.start_reenrollment()
-    assert sup.enrollment_calls == 1
+    view.show_page(3)
+    assert view.current_page() == 3
     view.hide()
 
 
@@ -248,10 +247,44 @@ def test_tray_pause_from_closed_center_asks_once_without_unlocking_center(qapp, 
     monkeypatch.setattr(view, "_ask_pin", lambda title, _: (requests.append(title) or "780419", True))
     view._tray_primary_action.trigger()
     assert requests == ["Pause protection"] and sup.status() is RuntimeStatus.PAUSED
-    assert view._app_gate_locked() and not view.isVisible()
+    assert not view._app_gate_locked() and not view.isVisible()
     monkeypatch.setattr(qapp, "quit", lambda: None)
     view.quit_application()
     assert requests == ["Pause protection"] and view._quitting
+
+
+@pytest.mark.parametrize("reset", [False, True])
+def test_paused_enrollment_still_requires_fresh_action_pin(qapp, tmp_path, monkeypatch, reset):
+    monkeypatch.setattr("app.access_pin._ROUNDS", 100)
+    sup = FakeSupervisor(RuntimeStatus.PAUSED)
+    view = ControlCenter(sup, tmp_path / "settings.json")
+    assert view._pin.set_pin("780419")
+    view._app_lock_enabled = True
+    answers = iter([("", False), ("780419", True)])
+    monkeypatch.setattr(view, "_ask_pin", lambda *_: next(answers))
+    action = view.start_over_enrollment if reset else view.start_reenrollment
+    action()
+    assert sup.enrollment_calls == 0
+    action()
+    assert sup.enrollment_calls == 1
+
+
+def test_pin_user_tray_clicks_open_only_quick_menu(qapp, tmp_path, monkeypatch):
+    from PyQt6.QtWidgets import QSystemTrayIcon
+    monkeypatch.setattr("app.access_pin._ROUNDS", 100)
+    sup = FakeSupervisor(RuntimeStatus.RUNNING)
+    view = ControlCenter(sup, tmp_path / "settings.json")
+    assert view._pin.set_pin("780419")
+    view._app_lock_enabled = True
+    view._relock_control_center()
+    monkeypatch.setattr(view, "_ask_pin", lambda *_: pytest.fail("no PIN just to view the menu"))
+    for click in ("Trigger", "DoubleClick"):
+        view._handle_tray_activation(getattr(QSystemTrayIcon.ActivationReason, click))
+        assert view._quick.isVisible() and not view.isVisible()
+    view._quick.hide()
+    view.show_center()
+    assert view._access_stack.currentWidget() is not view._access_panel
+    view.hide()
 
 
 def test_pause_aborts_if_protection_locks_while_pin_is_open(qapp, tmp_path, monkeypatch):
@@ -930,6 +963,9 @@ def test_info_button_opens_and_closes_about_without_changing_tabs(qapp, tmp_path
     dialog = view._about_dialog
     assert dialog.isVisible()
     assert dialog.windowTitle() == "About MajestyGuard"
+    from app import __version__
+    assert __version__ in view._info_button.toolTip()
+    assert any(label.text() == f"v{__version__}" for label in dialog.findChildren(QLabel))
     assert view.current_page() == 2
     from app.cc_theme import theme_for
     assert theme_for(dialog) == theme_for(view)

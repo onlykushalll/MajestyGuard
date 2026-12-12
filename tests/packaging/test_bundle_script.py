@@ -4,6 +4,17 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def test_release_version_matches_running_app_and_installer():
+    from app import __version__
+
+    recipe = (ROOT / "packaging" / "MajestyGuard.iss").read_text(encoding="utf-8").splitlines()
+    assert f"AppVersion={__version__}" in recipe
+    assert f"VersionInfoVersion={__version__}.0" in recipe
+    build = (ROOT / "packaging" / "build_bundle.ps1").read_text(encoding="utf-8")
+    for name in ("MajestyGuard", "MajestyGuardDaemon", "MajestyGuardUI"):
+        assert f'"--version-file", (Join-Path $BuildRoot "{name}.version")' in build
+
+
 def test_bundle_script_builds_a_fresh_distribution_not_a_copied_venv():
     text = (ROOT / "packaging" / "build_bundle.ps1").read_text(encoding="utf-8")
 

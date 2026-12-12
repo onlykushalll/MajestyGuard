@@ -23,8 +23,9 @@ def run() -> int:
     os.environ["MG_UI_REDUCE_MOTION"] = "1"
     from PyQt6.QtCore import Qt
     from PyQt6.QtGui import QMovie
-    from PyQt6.QtWidgets import QApplication
+    from PyQt6.QtWidgets import QApplication, QLabel
 
+    from app import __version__
     from app.control_center import ControlCenter
     from app.launch import LaunchPanel
     from app.aperture import _INTRO_PATH
@@ -98,6 +99,8 @@ def run() -> int:
         if (dialog is None or dialog.property("ccTheme") != center.property("ccTheme")
                 or not _has_content(dialog)):
             return 7
+        if not any(label.text() == f"v{__version__}" for label in dialog.findChildren(QLabel)):
+            return 17
         center._show_about_film()
         film = center._about_film
         if film is None or not film._movie.isValid() or film._movie.currentPixmap().isNull():
@@ -109,9 +112,8 @@ def run() -> int:
             return 13
         center._app_lock_enabled = True
         center._relock_control_center()
-        center._pin_field.setText("749260")
-        center._unlock_access.click()
-        if center._app_gate_locked() or center._pin_field.text():
+        center._ask_pin = lambda *_: ("749260", True)
+        if center._app_gate_locked() or not center._confirm_pin_action("Pause protection"):
             return 14
         center.hide()
         return 0

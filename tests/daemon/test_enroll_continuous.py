@@ -243,10 +243,38 @@ def test_check_compares_the_same_fresh_views_and_never_trains(frozen):
     notes = []
     result = run.compare_fresh_views(SimpleNamespace(read=read), analyzer, collector,
                                      analyzer.base[None, :], -analyzer.base[None, :],
-                                     stop, notes.append, now=clock, seconds=5)
+                                     stop, lambda reason, n: notes.append((reason, n)), now=clock, seconds=5)
     assert not collector.samples and all(not f.any() for f in cap.issued)
-    assert len(notes) == (1 if frozen else 5)
+    assert notes == ([("", 1), ("duplicate_frame", 1)] if frozen else [("", i) for i in range(1, 6)])
     assert ("No accuracy result" if frozen else "Previous: -") in result
+
+
+def test_check_explains_waiting_and_drops_late_frame():
+    collector = ec.CoverageCollector()
+    cap, clock = FakeCap(), Clock()
+    stop = SimpleNamespace(is_set=lambda: False, wait=clock.sleep)
+    notes = []
+
+    def observe(raw, t, frame_id):
+        if cap.reads == 1:
+            return ec.Observation(t=t, frame_id=frame_id, face_count=0)
+        clock.t = 30.
+        return ec.Observation(t=t, frame_id=frame_id, face_count=2)
+
+    run.compare_fresh_views(cap, SimpleNamespace(observe=observe), collector, None, None,
+                            stop, lambda reason, n: notes.append((reason, n)), now=clock)
+    assert notes == [("no_face", 0)]
+    assert all(not f.any() for f in cap.issued)
+
+
+def test_expiry_during_analysis_cannot_feed_collector():
+    c, cap, clock = ec.CoverageCollector(), FakeCap(), Clock()
+    def observe(raw, t, frame_id):
+        clock.t = 5.
+        return ec.Observation(t=t, frame_id=frame_id, face_count=0)
+    outcome, _, feedback = session(cap, SimpleNamespace(observe=observe), c, clock=clock, deadline=5.)
+    assert outcome.reason == "deadline" and not feedback and c.state == ec.CANCELLED
+    assert not cap.issued[0].any()
 
 
 def test_discard_review_does_not_write(tmp_path):

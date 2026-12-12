@@ -354,8 +354,8 @@ class CoverageRing(QWidget):
 class CoverageEnrollmentWindow(QWidget):
     cancel_requested = pyqtSignal()
     save_requested = pyqtSignal()
-    check_signal = pyqtSignal(str)
-    review_signal = pyqtSignal(str)
+    check_signal = pyqtSignal(str, int)
+    review_signal = pyqtSignal(str, float)
     preview_signal = pyqtSignal(object)
     feedback_signal = pyqtSignal(object)
     result_signal = pyqtSignal(bool, str)
@@ -375,6 +375,9 @@ class CoverageEnrollmentWindow(QWidget):
         self._saving = False
         self._cancelling = False
         self._capture_closed = False
+        self._review_timer = QTimer(self, interval=250)
+        self._review_timer.timeout.connect(self._refresh_review)
+        self._review_deadline = None
         self.coverage_load_error = _COVERAGE_LOAD_ERROR
         self.last_feedback = None
 
@@ -495,36 +498,66 @@ class CoverageEnrollmentWindow(QWidget):
             self.hint.setText("")
 
     def _end_capture(self):
+        self._review_timer.stop()
         self._capture_closed = True
         self.last_feedback = None
         self.ring.set_preview(None)
         self._load_mark.set_busy(False)
         self._visuals.hide()
 
-    def _show_check(self, message):
-        if self.finished or self._cancelling:
+    def _show_check(self, reason, count=0):
+        if self.finished or self._cancelling or self._saving or self._review_deadline is not None:
             return
-        self.phase.setText("03   /   FRESH VIEW CHECK")
+        if not self._capture_closed:
+            self._end_capture()
+            self.phase.setText("03   /   FRESH VIEW CHECK")
+            self.set_loading(True)
+            self._visuals.show()
+            self.title.setText("Check your everyday view")
+            self.evidence.setText("These views are not added to your profile.")
+        guidance = {
+            "": "Look at the screen as you normally would.",
+            "center": "Face the camera straight on",
+            "camera_wait": "Waiting for the camera to reconnect",
+        }
+        self.hint.setText(guidance.get(reason, REASON_TEXT.get(reason, "Hold still for a moment")))
+        self.percent.setText(f"{count} of 5 clear views")
+
+    def _show_review(self, message, deadline=None):
+        if self.finished or self._cancelling or self._saving:
+            return
         self._end_capture()
         self.percent.clear()
-        self.title.setText("Check your everyday view")
-        self.hint.setText(message)
-        self.evidence.setText("These check frames are not added to your profile.")
-
-    def _show_review(self, message):
-        if self.finished or self._cancelling:
-            return
-        self._end_capture()
         self.phase.setText("04   /   PROFILE REVIEW")
         self.title.setText("Keep this scan?")
         self.hint.setText(message)
-        self.evidence.setText("Camera off. Nothing has been replaced.")
+        self._review_deadline = deadline
+        self._review_timer.start()
+        self._refresh_review()
         self.save_button.show()
         self.cancel_button.setText("Discard scan")
+
+    def _refresh_review(self):
+        if self._review_deadline is None:
+            self._review_timer.stop()
+            self.evidence.setText("Camera off. Nothing has been replaced.")
+            return
+        remaining = math.ceil(self._review_deadline - time.monotonic())
+        if remaining <= 0:
+            self._review_timer.stop()
+            self.save_button.setEnabled(False)
+            self.evidence.setText("Review expired. Nothing was replaced.")
+        else:
+            self.evidence.setText(f"Camera off. Discarding unsaved scan in {remaining}s.")
 
     def _approve(self):
         if self._cancelling or self.finished or self.save_button.isHidden():
             return
+        self._refresh_review()
+        if not self.save_button.isEnabled():
+            return
+        self._review_timer.stop()
+        self.evidence.clear()
         self.save_button.hide()
         self.cancel_button.setEnabled(False)
         self._saving = True
@@ -558,6 +591,8 @@ class CoverageEnrollmentWindow(QWidget):
             return
         self._cancelling = True
         self._end_capture()
+        self.save_button.hide()
+        self.evidence.clear()
         self.cancel_button.setEnabled(False)
         self.cancel_button.setText("Canceling...")
         self.cancel_button.setCursor(Qt.CursorShape.ArrowCursor)

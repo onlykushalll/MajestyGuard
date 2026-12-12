@@ -171,13 +171,19 @@ def run_session(
     frame_id = 0
     last_frame = None
     stale = 0
-    while True:
+
+    def interrupted():
         if should_stop():
             collector.cancel()
             return SessionOutcome("cancelled")
         if deadline is not None and now() >= deadline:
             collector.cancel()
             return SessionOutcome("deadline")
+        return None
+
+    while True:
+        if outcome := interrupted():
+            return outcome
         try:
             raw = read_bgr_frame(cap)
         except Exception:
@@ -193,6 +199,8 @@ def run_session(
         frame_id += 1
         obs = None
         try:
+            if outcome := interrupted():
+                return outcome
             fingerprint = zlib.crc32(memoryview(np.ascontiguousarray(raw)))
             if fingerprint == last_frame:
                 stale += 1
@@ -208,6 +216,8 @@ def run_session(
             if make_preview is not None:
                 emit_preview(make_preview(raw))
             obs = analyzer.observe(raw, now(), frame_id)
+            if outcome := interrupted():
+                return outcome
             fb = collector.feed(obs)
             fb.face_box = obs.face_box
             emit_feedback(fb)
@@ -232,9 +242,10 @@ class FinishResult:
     selected: int = 0
 
 
-def _await_review(approved, stop, *, now=time.monotonic):
+def _await_review(approved, stop, *, now=time.monotonic, deadline=None):
     """Bound how long unsaved biometric templates can wait for the user's decision."""
-    deadline = now() + REVIEW_SECONDS
+    if deadline is None:
+        deadline = now() + REVIEW_SECONDS
     while not stop.is_set() and now() < deadline:
         if approved.wait(.1):
             return not stop.is_set() and now() < deadline
@@ -248,26 +259,45 @@ def compare_fresh_views(cap, analyzer, collector, candidate, previous, stop, not
     next_read = start + 1.0
     scores = []
     seen = set()
-    while not stop.is_set() and now() - start < seconds and len(scores) < 5:
-        if stop.wait(max(0.05, next_read - now())):
+    last_notice = None
+
+    def report(reason):
+        nonlocal last_notice
+        notice = (reason, len(scores))
+        if notice != last_notice:
+            notify(*notice)
+            last_notice = notice
+
+    deadline = start + seconds
+    while not stop.is_set() and now() < deadline and len(scores) < 5:
+        if stop.wait(max(0.05, next_read - now())) or now() >= deadline:
             break
         next_read = now() + 0.45
         try:
-            ok, raw = cap.read()
+            raw = read_bgr_frame(cap)
         except Exception:
             break
-        if not ok or raw is None:
+        if raw is None:
+            report("camera_wait")
             continue
         obs = None
         try:
+            if stop.is_set() or now() >= deadline:
+                break
             fingerprint = zlib.crc32(memoryview(np.ascontiguousarray(raw)))
             if fingerprint in seen:
+                report("duplicate_frame")
                 continue
             obs = analyzer.observe(raw, now(), len(scores))
-            if collector._gate(obs):
+            if stop.is_set() or now() >= deadline:
+                break
+            reason = collector._gate(obs)
+            if reason:
+                report(reason)
                 continue
             norm = float(np.linalg.norm(obs.embedding))
             if not np.isfinite(norm) or norm < 1e-6:
+                report("no_embedding")
                 continue
             probe = obs.embedding / norm
             try:
@@ -276,7 +306,7 @@ def compare_fresh_views(cap, analyzer, collector, candidate, previous, stop, not
                 seen.add(fingerprint)
             finally:
                 probe.fill(0)
-            notify(f"Checking fresh views: {len(scores)} of 5")
+            report("")
         finally:
             if obs is not None:
                 release_observation(obs)
@@ -560,7 +590,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             elif outcome.reason == "complete":
                 def review(result):
                     nonlocal cap
-                    window.check_signal.emit("Look at the screen as you normally would.")
+                    window.check_signal.emit("", 0)
                     candidate = result.embeddings()
                     previous = None
                     try:
@@ -578,10 +608,11 @@ def main(argv: Optional[list[str]] = None) -> int:
                         cap = None
                     if stop.is_set():
                         return False
+                    review_deadline = time.monotonic() + REVIEW_SECONDS
                     window.review_signal.emit(f"{len(result.selected)} templates across "
-                                              f"{len(result.bucket_counts)} view groups.\n{report}\n"
-                                              f"Choose within {REVIEW_SECONDS} seconds or the scan is discarded.")
-                    return _await_review(save_approved, stop)
+                                              f"{len(result.bucket_counts)} view groups.\n{report}",
+                                              review_deadline)
+                    return _await_review(save_approved, stop, deadline=review_deadline)
 
                 res = finish(collector, dry_run=args.dry_run, gallery_path=args.gallery, meta_path=args.meta,
                              review=review)

@@ -120,6 +120,24 @@ def test_guided_view_shows_current_angle_evidence_and_actionable_hint(win):
     assert win.hint.text() == "Keep your chin level as you turn"
 
 
+def test_fresh_view_guidance_and_review_expiration(win, monkeypatch):
+    import coverage_enrollment_window as cew
+    monkeypatch.setattr(cew.time, "monotonic", lambda: 100.)
+    win.check_signal.emit("too_dark", 2)
+    assert "light" in win.hint.text() and "2 of 5" in win.percent.text()
+    assert not win.ring._timer.isActive() and win.ring._preview is None
+    win.review_signal.emit("Comparison", 103.)
+    assert "3s" in win.evidence.text() and win.save_button.isEnabled()
+    win.check_signal.emit("no_face", 3)
+    assert win.hint.text() == "Comparison"
+    monkeypatch.setattr(cew.time, "monotonic", lambda: 103.)
+    saves = []
+    win.save_requested.connect(lambda: saves.append(1))
+    win.save_button.click()
+    assert not saves and not win.save_button.isEnabled()
+    assert not win._review_timer.isActive()
+
+
 def test_save_is_explicit_and_cannot_race_a_second_click_or_escape(win):
     saved, cancelled = [], []
     win.save_requested.connect(lambda: saved.append(1))

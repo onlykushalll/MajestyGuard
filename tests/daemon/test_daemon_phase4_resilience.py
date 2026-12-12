@@ -5,9 +5,9 @@ from unittest.mock import MagicMock
 
 import pytest
 
-import main as daemon_main
+from daemon import main as daemon_main
 from companion_ipc import FaceState
-from main import MajestyGuardDaemon, State
+from daemon.main import MajestyGuardDaemon, State
 from session_monitor import SessionEvent
 
 

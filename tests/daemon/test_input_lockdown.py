@@ -12,8 +12,8 @@ UI = ROOT / "ui"
 sys.path.insert(0, str(UI))
 sys.path.insert(0, str(ROOT / "daemon"))
 
-import main as daemon_main
-from main import MajestyGuardDaemon, State
+from daemon import main as daemon_main
+from daemon.main import MajestyGuardDaemon, State
 
 
 @pytest.fixture(autouse=True)
@@ -338,7 +338,7 @@ def test_legacy_hook_aliases_exist():
 
 
 def test_verify_cooldown_escalates_and_caps():
-    from main import VERIFY_COOLDOWN_SCHEDULE_S, verify_cooldown_for
+    from daemon.main import VERIFY_COOLDOWN_SCHEDULE_S, verify_cooldown_for
 
     waits = [verify_cooldown_for(n) for n in range(1, 12)]
     assert waits[0] == 5.0

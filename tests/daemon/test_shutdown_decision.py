@@ -56,7 +56,8 @@ def test_committed_shutdown_cannot_start_probe_lock_or_ui():
     daemon._launch_ui()
     daemon._transition(State.HOSTILE_LOCK)
     daemon._begin_windows_lock_confirmation()
-    daemon._park_idle_state()
+    daemon._finish_idle_check_owner(confidence=.95, liveness=.98)
+    daemon._clear_soft_lock(confidence=.95, liveness=.98)
     assert daemon.state == State.SHUTTING_DOWN
     daemon._enter_soft_lock_locked.assert_not_called()
     daemon._launch_ui_locked.assert_not_called()

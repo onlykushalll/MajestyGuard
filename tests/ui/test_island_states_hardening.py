@@ -59,9 +59,49 @@ def test_manual_lock_shows_locking_then_locked_without_changing_the_lock_state(q
         assert w._state.name == "locked_passive" and w._state.label == "Locking..."
         assert w._manual_lock_timer.isActive()
         w.apply_state(manual)
+        w.apply_state(get_state("locked_passive", detail="Press Space to verify"))
+        assert w._state.label == "Locking..." and w._manual_lock_timer.isActive()
         w._finish_manual_lock_feedback()
         assert w._state.name == "locked_passive" and w._state.label == "Locked"
+        assert w._state.detail == "Press Space to verify"
         assert not w._manual_lock_timer.isActive()
+    finally:
+        w.close()
+
+
+@pytest.mark.parametrize("reduced", [True, False])
+def test_group_result_does_not_flash_stranger_or_stale_scan(qapp, reduced):
+    w = island.IslandWidget()
+    w._reduce_motion = reduced
+    try:
+        w.apply_state(get_state("verifying_lock"))
+        for seconds in (30, 10, 1):
+            state = get_state("verify_failed", detail=f"multiple_faces:{seconds}")
+            w.apply_state(state)
+            assert w._state.multiple_faces and w._state.retry_seconds == seconds
+            assert not w._anim_shake_active and not w._defer_timer.isActive()
+            image = QImage(state.width, state.height, QImage.Format.Format_ARGB32)
+            image.fill(0)
+            p = QPainter(image)
+            try:
+                w._paint_shield(p, image.rect(), state)
+            finally:
+                p.end()
+        w.apply_state(get_state("locked_passive", detail="multiple_faces"))
+        assert w._state.multiple_faces and not w._state.retry_seconds
+        w.apply_state(get_state("verifying_lock"))
+        assert not w._state.multiple_faces
+    finally:
+        w.close()
+
+
+def test_manual_lock_feedback_yields_to_windows(qapp):
+    w = island.IslandWidget()
+    try:
+        w.apply_state(get_state("locked_passive", detail="manual_lock"))
+        w.apply_state(get_state("locked_passive", detail="Waiting for Windows sign-in"))
+        w._finish_manual_lock_feedback()
+        assert w._state.windows_handoff_pending and not w._manual_lock_timer.isActive()
     finally:
         w.close()
 

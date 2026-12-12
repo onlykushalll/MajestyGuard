@@ -4,7 +4,7 @@ import io
 import numpy as np
 import pytest
 
-from main import MajestyGuardDaemon
+from daemon.main import MajestyGuardDaemon
 
 
 class FakeEngine:

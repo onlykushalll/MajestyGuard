@@ -5,10 +5,10 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-import main as daemon_main
+from daemon import main as daemon_main
 from companion_ipc import FaceState
 from face_engine import FaceEngine, _OwnerBoxKalman
-from main import MajestyGuardDaemon, State
+from daemon.main import MajestyGuardDaemon, State
 from presence import PresenceDetector
 
 
@@ -348,6 +348,20 @@ def test_face_engine_recognition_smoother_resets_on_failed_liveness():
     assert not engine._recognition_ewma_ready
 
 
+@pytest.mark.parametrize("mode", ["fast", "full"])
+def test_two_detections_never_select_or_score_an_owner(mode):
+    owner = FakeFace([180, 100, 460, 420], det_score=.99, embedding=[1., 0.])
+    engine = _engine_for_process_frame_tests(owner, liveness_score=.99)
+    engine._app.faces.append(FakeFace([10, 10, 54, 62], det_score=.93, embedding=[0., 1.]))
+    engine._select_processing_face = lambda *_: pytest.fail("group reached identity selection")
+    engine._consecutive_matches = 2
+    frame = np.full((480, 640, 3), 128, dtype=np.uint8)
+    result = engine.process_frame(frame, liveness_mode=mode)
+    assert result.raw_face_count == 2 and result.face_count == 0
+    assert not result.primary_user_present and result.recognition_score == 0
+    assert not engine._consecutive_matches and not frame.any()
+
+
 def test_process_frame_reports_identity_score_when_liveness_jitters_below_threshold():
     frame = np.full((480, 640, 3), 128, dtype=np.uint8)
     face = FakeFace([180, 100, 460, 420], det_score=0.95, embedding=[1.0, 0.0])
@@ -617,20 +631,18 @@ def test_active_recent_owner_dip_grace_suppresses_next_stranger_burst():
     assert daemon.ipc.states[-1] == ("scanning", {})
 
 
-def test_scanning_multiface_plausible_owner_score_delays_social_lock():
+def test_scanning_multiple_faces_require_a_new_solo_check():
     frame = np.zeros((480, 640, 3), dtype=np.uint8)
     low_score = _result(score=0.30, smooth=0.30, liveness=0.80, quality=0.85, height=0.36, center=0.12)
     ambiguous = _result(score=0.52, smooth=0.52, liveness=0.80, quality=0.88, height=0.60, center=0.30, presence=0.65)
     ambiguous.raw_face_count = 2
-    followup_low = _result(score=0.28, smooth=0.35, liveness=0.80, quality=0.86, height=0.42, center=0.20)
-    face_engine = FakeFaceEngine([low_score, ambiguous, followup_low])
+    face_engine = FakeFaceEngine([low_score, ambiguous])
     daemon = _daemon_for_tick_tests(State.SCANNING, face_engine)
 
     daemon._tick_scanning(frame, 1)
     daemon._tick_scanning(frame, 2)
-    daemon._tick_scanning(frame, 3)
-
-    assert daemon.state == State.SCANNING
+    assert daemon.state == State.SOFT_LOCK
+    assert daemon.ipc.states[-1] == ("locked_passive", {"detail": "multiple_faces"})
     assert daemon._stranger_frames == 0
     assert ("stranger", {}) not in daemon.ipc.states
 
@@ -820,16 +832,12 @@ def test_scanning_fast_owner_consensus_rejects_multiface_scene():
     FaceState.clear()
     frame = np.zeros((480, 640, 3), dtype=np.uint8)
     first = _result(score=0.74, smooth=0.73, liveness=0.78, quality=0.88, height=0.50, center=0.12, presence=0.74)
-    second = _result(score=0.75, smooth=0.74, liveness=0.78, quality=0.89, height=0.50, center=0.12, presence=0.75)
     first.raw_face_count = 2
-    second.raw_face_count = 2
-    face_engine = FakeFaceEngine([first, second])
+    face_engine = FakeFaceEngine([first])
     daemon = _daemon_for_tick_tests(State.SCANNING, face_engine)
 
     daemon._tick_scanning(frame, 1)
-    daemon._tick_scanning(frame, 2)
-
-    assert daemon.state == State.SCANNING
+    assert daemon.state == State.SOFT_LOCK
     authorized, reason = FaceState.is_authorized()
     assert not authorized
     assert reason == "face-not-recognized"

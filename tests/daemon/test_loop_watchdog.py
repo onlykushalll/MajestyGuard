@@ -67,7 +67,7 @@ def test_guard_is_thread_safe():
 
 # --- wiring in the daemon (needs the Windows-only daemon module; runs on the PC) ---------------
 def _daemon(state):
-    main = pytest.importorskip("main")
+    main = pytest.importorskip("daemon.main")
     d = main.MajestyGuardDaemon.__new__(main.MajestyGuardDaemon)
     d.state = main.State[state]
     d.ipc = type("Ipc", (), {"broadcast_state": lambda self, *a, **k: None})()

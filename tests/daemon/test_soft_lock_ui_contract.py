@@ -159,10 +159,21 @@ def test_shield_presents_the_state_and_its_keyboard_action(name, symbol, key):
     assert hint and "click" not in hint.lower()
 
 
+@pytest.mark.parametrize("reason", ["input_idle_60s", "idle_check_timeout", "owner_absent",
+                                   "unconfirmed_face", "loop_stalled_idle_87s"])
+def test_passive_island_does_not_print_internal_lock_reasons(reason):
+    from island import IslandWidget
+    from unittest.mock import Mock
+
+    surface = Mock()
+    IslandWidget._paint_shield(surface, None, None, get_state("locked_passive", detail=reason))
+    assert surface._paint_lock_line.call_args.args[-2:] == ("Verify to resume", "Space")
+
+
 @pytest.mark.parametrize(("name", "detail", "hint"), [
     ("stranger", "", "Face not recognized"),
     ("verify_failed", "", "Session stays locked"),
-    ("verify_failed", "Retry cooldown (9s)", "Retry cooldown active"),
+    ("verify_failed", "Retry cooldown (9s)", "Retry cooldown (9s)"),
 ])
 def test_refusal_does_not_claim_a_lock_or_offer_an_unavailable_retry(name, detail, hint):
     from island import IslandWidget

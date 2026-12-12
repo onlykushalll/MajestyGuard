@@ -155,7 +155,7 @@ class _PureOnnxBuffaloApp:
                 det_score = float(bboxes[i, 4])
                 kps = kpss[i] if kpss is not None and i < len(kpss) else None
                 emb = None
-                if self._rec_model is not None and kps is not None:
+                if len(bboxes) == 1 and self._rec_model is not None and kps is not None:
                     M = _umeyama_similarity_2d(kps, _ARCFACE_112_DST)
                     chip = cv2.warpAffine(img, M, (112, 112), borderValue=0.0)
                     try:
@@ -914,6 +914,8 @@ class FaceEngine:
         if self._is_virtual_camera():
             self._reset_adaptive_streak()
             self._break_match_streak()
+            if frame is not None:
+                self._zero_frame(frame)
             return FrameResult(
                 face_count=0, primary_user_present=False,
                 recognition_score=0.0, liveness_score=0.0,
@@ -959,7 +961,9 @@ class FaceEngine:
                             (detect_started - prep_started) * 1000, (select_started - detect_started) * 1000)
             raw_face_count = len(faces)
 
-            if raw_face_count == 0:
+            # Count before primary selection. A group must never contribute an
+            # owner match, temporal consensus or an adaptive template.
+            if raw_face_count != 1:
                 self._break_match_streak()
                 return FrameResult(
                     face_count=0, primary_user_present=False,
@@ -984,17 +988,6 @@ class FaceEngine:
                     camera_obstructed=False,
                     raw_face_count=raw_face_count,
                     inference_ms=(time.perf_counter() - t_start) * 1000,
-                )
-
-            if raw_face_count > 1:
-                logger.debug(
-                    "Selected face from %d raw detections via %s "
-                    "(candidate_owner_score=%.3f, sticky_iou=%.2f, kalman_iou=%.2f)",
-                    raw_face_count,
-                    selection_meta["reason"],
-                    selection_meta["candidate_owner_score"],
-                    selection_meta["sticky_iou"],
-                    selection_meta["predicted_iou"],
                 )
 
             face_count = 1

@@ -108,6 +108,33 @@ def test_lock_destination_only_requests_on_entry(monkeypatch, qapp, strict):
         overlay.hide()
 
 
+def test_group_countdown_never_requests_a_check_until_rearmed(qapp):
+    requests = []
+    overlay = soft_lock.SoftLockOverlay(on_verify_requested=requests.append)
+    overlay._state = get_state("verify_failed", detail="multiple_faces:5")
+    assert overlay._lock_message()[0] == "Multiple faces"
+    assert overlay._status_label() == "PRIVACY LOCK"
+    overlay._on_space_pressed()
+    assert not requests
+    overlay._state = get_state("locked_passive", detail="multiple_faces")
+    assert overlay._lock_message()[0] == "Multiple faces"
+    overlay._on_space_pressed()
+    assert requests == ["overlay_key"]
+
+
+def test_windows_handoff_holds_verification_until_daemon_returns(qapp):
+    requests = []
+    overlay = soft_lock.SoftLockOverlay(on_verify_requested=requests.append)
+    overlay._state = get_state("locked_passive", detail="Waiting for Windows sign-in")
+    overlay._on_space_pressed()
+    assert not requests
+    assert overlay._status_label() == "REQUEST SENT"
+    assert overlay._lock_message()[0] == "Requesting lock"
+    overlay._state = get_state("locked_passive", detail="Press Space to verify")
+    overlay._on_space_pressed()
+    assert requests == ["overlay_key"]
+
+
 def test_overlay_clears_glass_buffers_once_dissolved(monkeypatch, qapp):
     monkeypatch.setattr(soft_lock, "_uninstall_hooks", lambda: None)
     monkeypatch.setattr(soft_lock, "_set_taskbar_visible", lambda *_: None)

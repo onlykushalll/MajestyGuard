@@ -210,6 +210,7 @@ STRANGER_MAX_CENTER_OFFSET = _env_float("MG_STRANGER_MAX_CENTER_OFFSET", 0.42, 0
 STRANGER_MIN_FRAME_QUALITY = _env_float("MG_STRANGER_MIN_FRAME_QUALITY", 0.42, 0.0, 0.55)
 STRANGER_MAX_SMOOTHED_SCORE = _env_float("MG_STRANGER_MAX_SMOOTHED_SCORE", 0.58, 0.50, 1.0)
 SCANNING_OWNER_AMBIGUITY_GRACE_FRAMES = _env_int("MG_SCANNING_OWNER_AMBIGUITY_GRACE_FRAMES", 15, 0)
+SOLO_RECOVERY_FRAMES = 3
 SCANNING_OWNER_AMBIGUITY_MIN_SCORE = _env_float("MG_SCANNING_OWNER_AMBIGUITY_MIN_SCORE", 0.50, 0.50, 1.0)
 SCANNING_OWNER_AMBIGUITY_PRESENCE = _env_float("MG_SCANNING_OWNER_AMBIGUITY_PRESENCE", 0.65, 0.55, 1.0)
 ACTIVE_CONTINUITY_SMOOTH_THRESHOLD = _env_float("MG_ACTIVE_CONTINUITY_SMOOTH_THRESHOLD", 0.60, 0.55, 1.0)
@@ -387,7 +388,8 @@ class MajestyGuardDaemon:
         self._soft_lock_owner_candidate_frames = 0
         self._soft_lock_fast_pass_frames = 0
         self._verify_cooldown_until = 0.0
-        self._verify_failed_until = 0.0
+        self._multiple_faces_hold = False
+        self._solo_confirmed_frames = 0
         self._soft_lock_stranger_strikes = 0
         self._idle_check_mode = IDLE_CHECK_MODE
         self._persistent_idle_loop = PERSISTENT_IDLE_LOOP
@@ -999,6 +1001,9 @@ class MajestyGuardDaemon:
         self._loop_wake.set()
 
     def _queue_ui_command(self, command: str, detail: str) -> None:
+        if command == "windows_lock_used":
+            # Discard in-flight inference even before the main loop drains the request.
+            self._state_gate().note_urgent()
         if command == "emergency_lock":
             # Results computed before this request must not be applied over it.
             self._state_gate().note_urgent()
@@ -1116,15 +1121,18 @@ class MajestyGuardDaemon:
             return
         if event in (SessionEvent.SESSION_LOCK, SessionEvent.SESSION_LOGOFF):
             log.info("Session event %s -> SYSTEM_LOCKED", event.value)
+            pending = getattr(self, "_windows_lock_exit_pending", False)
+            self._windows_lock_exit_pending = False
             self._windows_lock_pending_until = 0.0
             self._transition(State.SYSTEM_LOCKED)
-            if event == SessionEvent.SESSION_LOCK and getattr(self, "_windows_lock_exit_pending", False):
+            if event == SessionEvent.SESSION_LOCK and pending:
                 # Windows lock was requested from the overlay and has now actually engaged.
-                self._windows_lock_exit_pending = False
                 self._complete_windows_lock_handoff()
             return
         if event in (SessionEvent.SESSION_UNLOCK, SessionEvent.SESSION_LOGON):
             log.info("Session event %s -> Unlocked, stopping main processes", event.value)
+            self._windows_lock_exit_pending = False
+            self._windows_lock_pending_until = 0.0
             try:
                 (_MG_STATE_DIR / "lock_state.txt").write_text("UNLOCKED\n", encoding="utf-8")
             except OSError as e:
@@ -1167,10 +1175,13 @@ class MajestyGuardDaemon:
                 log.warning("UI requested emergency lock from %s", detail or "unknown")
                 self._transition(State.HOSTILE_LOCK)
             return
-        if getattr(self, "state", None) is State.SHUTTING_DOWN:
-            return
         if command == "windows_lock_used":
-            self._begin_windows_lock_confirmation()
+            try:
+                self._begin_windows_lock_confirmation()
+            finally:
+                self._state_gate().clear_urgent()
+            return
+        if getattr(self, "state", None) is State.SHUTTING_DOWN:
             return
         if command != "verify_requested":
             log.warning("Ignoring unknown UI command: %s", command)
@@ -1178,16 +1189,15 @@ class MajestyGuardDaemon:
         if self.state not in (State.SOFT_LOCK, State.SOCIAL_LOCK):
             log.debug("Ignoring verify_requested while state=%s", self.state.name)
             return
+        if getattr(self, "_windows_lock_exit_pending", False):
+            return
         # Commands are drained before the idle/passive loop settles expired attempts.
         self._expire_soft_lock_verification_if_needed()
         if getattr(self, "_soft_lock_verify_until", 0.0) > 0.0:
             log.info("[CMD] verify_requested ignored — verification already active")
             return
-        cooldown_until = getattr(self, "_verify_cooldown_until", 0.0)
-        if cooldown_until and time.monotonic() < cooldown_until:
-            remaining = max(1.0, cooldown_until - time.monotonic())
-            log.info("[CMD] verify_requested ignored — cooldown active, %.1fs remaining", remaining)
-            self.ipc.broadcast_state("verify_failed", detail=f"Retry cooldown ({remaining:.0f}s)")
+        if self._broadcast_retry_wait():
+            log.info("[CMD] verify_requested ignored — cooldown active")
             return
         if getattr(self, "_camera_fault_active", False) and not self._camera_health_tracker().ready_to_retry():
             remaining = max(1, math.ceil(self._camera_health_tracker().seconds_until_retry()))
@@ -1209,6 +1219,11 @@ class MajestyGuardDaemon:
             self._begin_windows_lock_confirmation_locked()
 
     def _begin_windows_lock_confirmation_locked(self) -> None:
+        if self.state in (State.SOFT_LOCK, State.SOCIAL_LOCK) and getattr(self, "_soft_lock_verify_until", 0):
+            self._finish_verification_timing("windows_handoff")
+            self._soft_lock_verify_until = 0.0
+            self._soft_lock_verification_started_at = 0.0
+            self._soft_lock_fast_pass_frames = self._soft_lock_owner_candidate_frames = 0
         if self.state == State.SYSTEM_LOCKED or windows_session_locked() is True:
             self._complete_windows_lock_handoff()
             return
@@ -1287,7 +1302,8 @@ class MajestyGuardDaemon:
         if self.state in (State.SOFT_LOCK, State.SOCIAL_LOCK, State.HOSTILE_LOCK):
             self.ipc.broadcast_state(
                 self._lock_overlay_state_name(),
-                detail="Windows lock did not engage. Press Space to verify",
+                detail=("Windows lock did not engage. Press Tab twice to retry"
+                        if self.state is State.HOSTILE_LOCK else "Windows lock did not engage. Press Space to verify"),
             )
 
     def _complete_windows_lock_handoff(self) -> None:
@@ -1314,7 +1330,24 @@ class MajestyGuardDaemon:
             lock_state_file.write_text("UNLOCKED\n", encoding="utf-8")
         except OSError as e:
             log.warning("Failed to write lock_state.txt on scheduled exit: %s", e)
+        self._exit_epoch = self._state_gate().epoch
         self._exit_at = time.monotonic() + 0.5
+
+    def _claim_scheduled_exit(self) -> bool:
+        """Never let a delayed exit tear down a newer lock."""
+        deadline = getattr(self, "_exit_at", None)
+        if deadline is None or time.monotonic() < deadline:
+            return False
+        gate = self._state_gate()
+        with gate.lock:
+            if gate.epoch != self._exit_epoch:
+                del self._exit_at
+                return False
+            if gate.urgent_pending or (hasattr(self, "_session_events") and not self._session_events.empty()):
+                return False
+            gate.bump()
+            self.state = State.SHUTTING_DOWN
+            return True
 
     def _write_daemon_pid(self) -> None:
         """Write this daemon's PID to daemon.pid for monitor watchdog."""
@@ -1451,7 +1484,7 @@ class MajestyGuardDaemon:
             self._expire_windows_lock_confirmation()
             if self.state is State.SHUTTING_DOWN:
                 continue
-            if hasattr(self, "_exit_at") and time.monotonic() >= self._exit_at:
+            if self._claim_scheduled_exit():
                 log.info("[MainLoop] Scheduled exit time reached — tearing down")
                 self.teardown()
                 break
@@ -1615,18 +1648,32 @@ class MajestyGuardDaemon:
             return (gate.epoch == epoch and self.state in (State.IDLE, State.SCANNING)
                     and not self._stop.is_set())
 
+    def _broadcast_retry_wait(self) -> bool:
+        remaining = getattr(self, "_verify_cooldown_until", 0.0) - time.monotonic()
+        if remaining <= 0:
+            return False
+        seconds = math.ceil(remaining)
+        detail = (f"multiple_faces:{seconds}" if getattr(self, "_multiple_faces_hold", False)
+                  else f"Retry cooldown ({seconds}s)")
+        self.ipc.broadcast_state("verify_failed", detail=detail)
+        return True
+
     def _handle_passive_soft_lock(self) -> None:
-        now = time.monotonic()
         self._set_vcam_keepwarm(True)
-        if getattr(self, "_camera_fault_active", False):
+        if getattr(self, "_windows_lock_exit_pending", False):
+            self.ipc.broadcast_state(self._lock_overlay_state_name(), detail="Waiting for Windows sign-in")
+        elif self.state == State.HOSTILE_LOCK:
+            self.ipc.broadcast_state("hostile_lock", detail="Security hold")
+        elif getattr(self, "_camera_fault_active", False):
             self.ipc.broadcast_state(
                 "camera_fault",
                 detail=self._camera_health_tracker().diagnosis().overlay_text(manual_retry=True),
             )
-        elif now < getattr(self, "_verify_failed_until", 0.0):
-            self.ipc.broadcast_state("verify_failed")
-        else:
-            self.ipc.broadcast_state(self._lock_overlay_state_name(), detail="Press Space to verify")
+        elif not self._broadcast_retry_wait():
+            if getattr(self, "_multiple_faces_hold", False):
+                self.ipc.broadcast_state("locked_passive", detail="multiple_faces")
+            else:
+                self.ipc.broadcast_state(self._lock_overlay_state_name(), detail="Press Space to verify")
         if OVERLAY_WATCHDOG_ENABLED:
             self._ensure_overlay_alive_if_needed()
         # Passive lock must be camera-cold: only a deliberate UI request can
@@ -1780,6 +1827,7 @@ class MajestyGuardDaemon:
             self._tick(frame, frame_no)
             self._tick_error_streak = 0
         except Exception as exc:
+            self._break_owner_consensus()
             streak = getattr(self, "_tick_error_streak", 0) + 1
             self._tick_error_streak = streak
             log.error("Frame processing failed (%d/%d): %s", streak, TICK_ERRORS_BEFORE_CRASH, exc, exc_info=True)
@@ -1834,7 +1882,15 @@ class MajestyGuardDaemon:
         self._enter_soft_lock(f"input_idle_{idle_seconds:.0f}s")
         return True
 
+    def _break_owner_consensus(self) -> None:
+        """A gap cannot bridge two runs of supposedly consecutive evidence."""
+        self._scanning_owner_candidate_frames = 0
+        self._soft_lock_owner_candidate_frames = 0
+        self._soft_lock_fast_pass_frames = 0
+        self._solo_confirmed_frames = 0
+
     def _handle_camera_read_failure(self) -> None:
+        self._break_owner_consensus()
         self._camera_read_failures += 1
         log.warning(
             "Camera read failed (%d/%d)",
@@ -1876,41 +1932,40 @@ class MajestyGuardDaemon:
 
     def _finish_idle_check_owner(self, *, confidence: float, liveness: float) -> None:
         """Return a successful idle probe to the lightweight monitor or persistent idle park."""
-        self._end_attempt("accepted", "owner_verified")
-        FaceState.set_recognized(liveness_score=liveness)
-        self._absent_frames = 0
-        self._stranger_frames = 0
-        self._scanning_owner_ambiguity_grace_frames = 0
-        self._scanning_owner_candidate_frames = 0
-        self._transition(State.ACTIVE)
-        self._publish_lock_marker("UNLOCKED")
-        self.ipc.broadcast_state("active", confidence=confidence, liveness=liveness)
-        if getattr(self, "_persistent_idle_loop", False):
-            self._idle_check_deadline = 0.0
-            self._write_idle_check_result("OWNER_VERIFIED")
-            self._release_camera()
-            self._defer_input_idle_soft_lock()
-            self._soft_lock_release_grace_until = time.monotonic() + self._current_idle_timeout()
-            self._park_idle_state()
-            log.info("Idle owner probe passed; camera released and parked for next idle cycle")
-            return
-        if not getattr(self, "_idle_check_mode", False):
-            return
-        self._idle_check_deadline = 0.0
-        self._write_idle_check_result("OWNER_VERIFIED")
-        self._release_camera()
-        self._exit_at = time.monotonic() + IDLE_CHECK_SUCCESS_EXIT_SECONDS
-        log.info("Idle owner probe passed; returning to lightweight monitor")
+        self._commit_verified_owner(confidence, liveness, from_overlay=False)
+
+    def _deny_shared_frame(self, result) -> bool:
+        """A second detection ends the whole attempt, not just this frame."""
+        if getattr(result, "raw_face_count", 0) <= 1 and result.face_count <= 1:
+            return False
+        gate = self._state_gate()
+        with gate.lock:
+            if self._discard_stale_result() or getattr(self, "_windows_lock_exit_pending", False):
+                return True
+            self._break_owner_consensus()
+            if self.state in (State.SCANNING, State.ACTIVE):
+                self._end_attempt("ambiguous", "multiple_faces")
+                self._enter_soft_lock("multiple_faces")
+            elif self.state in (State.SOFT_LOCK, State.SOCIAL_LOCK):
+                gate.bump()
+                self._multiple_faces_hold = True
+                FaceState.clear()
+                self._finish_verification_timing("multiple_faces")
+                self._soft_lock_verify_until = self._soft_lock_verification_started_at = 0.0
+                self._stranger_frames = 0
+                self._on_verify_inconclusive()
+        return True
 
     def _tick_scanning(self, frame: np.ndarray, frame_no: int) -> None:
         result = self._require_face_engine().process_frame(frame)
-        if self._discard_stale_result():
+        if self._discard_stale_result() or self._deny_shared_frame(result):
             return
         self._note_attempt_frame(result)
         self._broadcast_detection_result(result)
         self._log_frame_result("Scanning", frame_no, result)
 
-        if result.face_count == 0:
+        if result.face_count != 1 or getattr(result, "raw_face_count", 0) != 1:
+            self._break_owner_consensus()
             self._absent_frames += 1
             if self._absent_frames < NO_FACE_LIVENESS_RESET_FRAMES:
                 log.debug(
@@ -2030,12 +2085,12 @@ class MajestyGuardDaemon:
 
     def _tick_active(self, frame: np.ndarray, frame_no: int) -> None:
         result = self._require_face_engine().process_frame(frame)
-        if self._discard_stale_result():
+        if self._discard_stale_result() or self._deny_shared_frame(result):
             return
         self._broadcast_detection_result(result)
         self._log_frame_result("Active", frame_no, result)
 
-        if result.face_count == 0:
+        if result.face_count != 1 or getattr(result, "raw_face_count", 0) != 1:
             self._absent_frames += 1
             self._active_reacquire_grace_frames = max(
                 self._active_reacquire_grace_frames,
@@ -2198,15 +2253,14 @@ class MajestyGuardDaemon:
             return
         self._note_attempt_frame(result)
         self._mark_verification_phase("first_result")
-        if self._expire_soft_lock_verification_if_needed():
+        if self._expire_soft_lock_verification_if_needed() or self._deny_shared_frame(result):
             return
         self._broadcast_detection_result(result)
         self._log_frame_result("SoftLock", frame_no, result)
 
-        if result.face_count == 0:
+        if result.face_count != 1 or getattr(result, "raw_face_count", 0) != 1:
             self._absent_frames += 1
-            self._soft_lock_fast_pass_frames = 0
-            self._soft_lock_owner_candidate_frames = 0
+            self._break_owner_consensus()
             self.ipc.broadcast_state("verifying_lock", detail="Look at camera")
             return
 
@@ -2217,16 +2271,28 @@ class MajestyGuardDaemon:
             if liveness_mode == "fast" else LIVENESS_THRESHOLD
         )
         liveness_ok = result.liveness_score >= liveness_threshold
+        solo_required = getattr(self, "_multiple_faces_hold", False)
+        matched = score >= RECOGNITION_THRESHOLD and liveness_ok and not getattr(result, "replay_suspected", False)
+        if solo_required:
+            # One missed bystander detection must not immediately undo the hold.
+            self._solo_confirmed_frames = self._solo_confirmed_frames + 1 if matched else 0
 
         self.ipc.broadcast_state(
             "verifying_lock",
             confidence=self._presence_confidence(result),
             liveness=result.liveness_score,
-            detail="Face verification",
+            detail="Checking one face" if solo_required else "Face verification",
         )
 
-        if liveness_mode == "fast":
-            if score >= RECOGNITION_THRESHOLD and liveness_ok and not getattr(result, "replay_suspected", False):
+        if solo_required:
+            if matched:
+                self._stranger_frames = 0
+                if self._solo_confirmed_frames >= SOLO_RECOVERY_FRAMES:
+                    self._clear_soft_lock(confidence=self._presence_confidence(result),
+                                          liveness=result.liveness_score)
+                return
+        elif liveness_mode == "fast":
+            if matched:
                 self._soft_lock_owner_candidate_frames = 0
                 self._soft_lock_fast_pass_frames += 1
                 if self._soft_lock_fast_pass_frames >= BURST_FAST_CONFIRM_FRAMES:
@@ -2236,15 +2302,14 @@ class MajestyGuardDaemon:
                     )
                 return
             self._soft_lock_fast_pass_frames = 0
-        else:
-            if score >= RECOGNITION_THRESHOLD and liveness_ok and not getattr(result, "replay_suspected", False):
-                self._clear_soft_lock(
-                    confidence=self._presence_confidence(result),
-                    liveness=result.liveness_score,
-                )
-                return
+        elif matched:
+            self._clear_soft_lock(
+                confidence=self._presence_confidence(result),
+                liveness=result.liveness_score,
+            )
+            return
 
-        if self._is_soft_lock_fast_owner_candidate(result, liveness_ok):
+        if not solo_required and self._is_soft_lock_fast_owner_candidate(result, liveness_ok):
             self._soft_lock_owner_candidate_frames += 1
             log.info(
                 "SoftLock: fast owner candidate (score=%.3f, presence=%.3f, "
@@ -2276,6 +2341,8 @@ class MajestyGuardDaemon:
         self._stranger_frames = 0
 
     def _soft_lock_liveness_mode(self) -> str:
+        if getattr(self, "_multiple_faces_hold", False):
+            return "full"
         started_at = getattr(self, "_soft_lock_verification_started_at", 0.0)
         if started_at <= 0.0:
             return "full"
@@ -2321,9 +2388,8 @@ class MajestyGuardDaemon:
         self._verify_fail_streak = getattr(self, "_verify_fail_streak", 0) + 1
         cooldown = verify_cooldown_for(self._verify_fail_streak)
         audit_log.record("verify_failed", streak=self._verify_fail_streak, cooldown_s=cooldown)
-        self._verify_failed_until = now + 2.0
         self._verify_cooldown_until = now + cooldown
-        self.ipc.broadcast_state("verify_failed")
+        self._broadcast_retry_wait()
         log.info(
             "[Verify] Inconclusive (streak %d) — cooldown until +%.1fs",
             self._verify_fail_streak,
@@ -2332,16 +2398,14 @@ class MajestyGuardDaemon:
 
     def _start_soft_lock_verification(self, detail: str) -> None:
         now = time.monotonic()
+        self._break_owner_consensus()
         self._start_attempt("soft_lock_verify")
         self._soft_lock_verify_until = now + SOFT_LOCK_VERIFY_WINDOW_SECONDS
         self._soft_lock_verification_started_at = now
         self._verification_phase_ms = {}
         audit_log.record("verify_requested", by=detail)
-        self._soft_lock_owner_candidate_frames = 0
-        self._soft_lock_fast_pass_frames = 0
         self._absent_frames = 0
         self._stranger_frames = 0
-        self._verify_failed_until = 0.0
         if self.face_eng is not None:
             self.face_eng.reset_liveness()
         self.ipc.broadcast_state("verifying_lock", detail="Face verification")
@@ -2393,6 +2457,7 @@ class MajestyGuardDaemon:
 
     def _enter_soft_lock_locked(self, reason: str) -> None:
         old = self.state
+        self._multiple_faces_hold = reason == "multiple_faces"
         self._end_attempt("ambiguous", "lock_transition")
         self._publish_lock_marker()
         self.state = State.SOFT_LOCK
@@ -2429,46 +2494,61 @@ class MajestyGuardDaemon:
             except OSError:
                 pass
 
-    def _park_idle_state(self) -> None:
-        gate = self._state_gate()
-        with gate.lock:
-            if self.state == State.SHUTTING_DOWN:
-                return
-            gate.bump()
-            self.state = State.IDLE
-
     def _clear_soft_lock(self, *, confidence: float, liveness: float) -> None:
-        self._finish_verification_timing("owner_verified")
-        self._soft_lock_verify_until = 0.0
-        self._soft_lock_verification_started_at = 0.0
-        self._soft_lock_owner_candidate_frames = 0
-        self._soft_lock_fast_pass_frames = 0
-        self._soft_lock_stranger_strikes = 0
-        self._verify_fail_streak = 0
-        self._verify_cooldown_until = 0.0
-        audit_log.record("unlock_face")
-        FaceState.set_recognized(liveness_score=liveness)
-        self._transition(State.ACTIVE)
-        self.ipc.broadcast_state("active", confidence=confidence, liveness=liveness)
+        self._commit_verified_owner(confidence, liveness, from_overlay=True)
 
-        try:
-            (_MG_STATE_DIR / "lock_state.txt").write_text("UNLOCKED\n", encoding="utf-8")
-        except OSError as e:
-            log.warning("Failed to write lock_state.txt: %s", e)
-
-        if getattr(self, "_persistent_idle_loop", False):
+    def _commit_verified_owner(self, confidence: float, liveness: float, *, from_overlay: bool) -> None:
+        gate = self._state_gate()
+        persistent = getattr(self, "_persistent_idle_loop", False)
+        idle_check = getattr(self, "_idle_check_mode", False)
+        with gate.lock:
+            # Logging and IPC after inference can yield to newer lock decisions.
+            if self._discard_stale_result() or gate.urgent_pending or getattr(self, "_windows_lock_exit_pending", False):
+                return
+            if from_overlay:
+                if self.state not in (State.SOFT_LOCK, State.SOCIAL_LOCK) or self._expire_soft_lock_verification_if_needed():
+                    return
+                self._finish_verification_timing("owner_verified")
+                self._multiple_faces_hold = False
+                self._soft_lock_stranger_strikes = 0
+                self._verify_fail_streak = 0
+                self._verify_cooldown_until = 0.0
+                audit_log.record("unlock_face")
+            else:
+                if self.state not in (State.IDLE, State.SCANNING):
+                    return
+                if idle_check and self._expire_idle_check_if_needed():
+                    return
+                self._end_attempt("accepted", "owner_verified")
+                self._scanning_owner_ambiguity_grace_frames = 0
+                self._scanning_owner_candidate_frames = 0
+            FaceState.set_recognized(liveness_score=liveness)
+            self._transition(State.ACTIVE)
+            self._publish_lock_marker("UNLOCKED")
+            self.ipc.broadcast_state("active", confidence=confidence, liveness=liveness)
+            if not (idle_check or persistent):
+                return
             self._idle_check_deadline = 0.0
-            self._release_camera()
-            self._defer_input_idle_soft_lock()
-            self._park_idle_state()
-            log.info("[ClearSoftLock] Lock lifted — camera parked for next idle cycle")
-            return
+            epoch = gate.epoch
 
-        if getattr(self, "_idle_check_mode", False):
-            log.info("[ClearSoftLock] Lock lifted — scheduling teardown in 3s")
-            self._release_camera()
-            self._write_idle_check_result("OWNER_VERIFIED")
-            self._exit_at = time.monotonic() + 3.0
+        # Driver release can block. Never hold the state gate across it or
+        # let completion park a newer lock / schedule a stale one-shot exit.
+        self._release_camera()
+        with gate.lock:
+            if self.state != State.ACTIVE or gate.is_stale(epoch):
+                return
+            if not from_overlay or not persistent:
+                self._write_idle_check_result("OWNER_VERIFIED")
+            if persistent:
+                self._defer_input_idle_soft_lock()
+                if not from_overlay:
+                    self._soft_lock_release_grace_until = time.monotonic() + self._current_idle_timeout()
+                gate.bump()
+                self.state = State.IDLE
+                log.info("Owner verified; camera parked for next idle cycle")
+            else:
+                self._exit_epoch = epoch
+                self._exit_at = time.monotonic() + (3.0 if from_overlay else IDLE_CHECK_SUCCESS_EXIT_SECONDS)
 
     @staticmethod
     def _write_idle_check_result(result: str) -> None:
@@ -2710,6 +2790,7 @@ class MajestyGuardDaemon:
         if old == State.SHUTTING_DOWN:
             return
         if new_state in (State.SYSTEM_LOCKED, State.HOSTILE_LOCK):
+            self._multiple_faces_hold = False
             self._end_attempt("ambiguous", "lock_transition")
         if new_state in (State.SOCIAL_LOCK, State.HOSTILE_LOCK):
             self._publish_lock_marker()

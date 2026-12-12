@@ -2,9 +2,9 @@ import threading
 from types import SimpleNamespace
 import pytest
 
-import main as daemon_main
+from daemon import main as daemon_main
 from companion_ipc import FaceState
-from main import MajestyGuardDaemon, State
+from daemon.main import MajestyGuardDaemon, State
 from session_monitor import SessionEvent
 from state_gate import TransitionGate
 
@@ -389,7 +389,7 @@ def test_soft_lock_verification_timeout_returns_to_passive_state(monkeypatch):
     now["value"] = 106.0
 
     assert daemon._is_soft_lock_passive() is True
-    assert daemon.ipc.states[-1] == ("verify_failed", {})
+    assert daemon.ipc.states[-1] == ("verify_failed", {"detail": "Retry cooldown (5s)"})
 
 
 def test_space_after_deadline_cannot_restart_verification_before_cooldown(monkeypatch):
@@ -422,6 +422,116 @@ def test_space_crossing_deadline_during_dispatch_cannot_replace_pending_attempt(
     assert daemon._soft_lock_verify_until == 0.0
     assert daemon._verify_fail_streak == 1
     assert daemon.face_eng.reset_liveness_calls == 1
+
+
+@pytest.mark.parametrize("streak", [1, 2, 5])
+def test_retry_prompt_follows_actual_deadline(monkeypatch, streak):
+    now = [100.]
+    monkeypatch.setattr(daemon_main.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(daemon_main, "OVERLAY_WATCHDOG_ENABLED", False)
+    monkeypatch.setattr(daemon_main, "PASSIVE_LOOP_SLEEP_S", 0)
+    daemon = _bare_daemon(State.SOFT_LOCK)
+    daemon._loop_wake = threading.Event()
+    daemon._verify_fail_streak = streak - 1
+    daemon._on_verify_inconclusive()
+    until = daemon._verify_cooldown_until
+    for left, displayed in ((2.2, 3), (.3, 1)):
+        now[0] = until - left
+        daemon._handle_passive_soft_lock()
+        expected = ("verify_failed", {"detail": f"Retry cooldown ({displayed}s)"})
+        assert daemon.ipc.states[-1] == expected
+        daemon._handle_ui_command("verify_requested", "space")
+        assert daemon.ipc.states[-1] == expected
+        assert daemon.face_eng.reset_liveness_calls == 0
+    now[0] = until
+    daemon._handle_passive_soft_lock()
+    assert daemon.ipc.states[-1][0] == "locked_passive"
+    daemon._handle_ui_command("verify_requested", "space")
+    assert daemon.face_eng.reset_liveness_calls == 1
+
+
+def test_windows_handoff_supersedes_an_owner_result_and_parks_camera(monkeypatch, tmp_path):
+    import queue
+    now = [100.]
+    monkeypatch.setattr(daemon_main.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(daemon_main, "_MG_STATE_DIR", tmp_path)
+    monkeypatch.setattr(daemon_main, "windows_session_locked", lambda: False)
+    daemon = _bare_daemon(State.SOFT_LOCK)
+    daemon._ui_commands = queue.Queue()
+    daemon._loop_wake = threading.Event()
+    daemon._start_soft_lock_verification("space")
+    now[0] = daemon._soft_lock_verify_until - .5
+
+    def frame(_frame, *, liveness_mode):
+        daemon._queue_ui_command("windows_lock_used", "overlay")
+        return _result(score=.99, liveness=.99, height=.55, quality=.98)
+
+    monkeypatch.setattr(daemon.face_eng, "process_frame", frame)
+    daemon._tick_guarded(object(), 1)
+    assert daemon.state == State.SOFT_LOCK
+    daemon._drain_ui_commands()
+    assert not daemon._state_gate().urgent_pending
+    assert daemon._is_soft_lock_passive()
+    monkeypatch.setattr(daemon_main, "OVERLAY_WATCHDOG_ENABLED", False)
+    monkeypatch.setattr(daemon_main, "PASSIVE_LOOP_SLEEP_S", 0)
+    cap = daemon._cap = FakeCap()
+    daemon._handle_passive_soft_lock()
+    assert cap.released and daemon._cap is None
+    assert daemon.ipc.states[-1] == ("locked_passive", {"detail": "Waiting for Windows sign-in"})
+    daemon._handle_ui_command("verify_requested", "space")
+    assert daemon.face_eng.reset_liveness_calls == 1
+    assert "active" not in [state for state, _ in daemon.ipc.states]
+    now[0] += daemon_main.WINDOWS_LOCK_CONFIRM_S + .1
+    daemon._expire_windows_lock_confirmation()
+    daemon._handle_ui_command("verify_requested", "space")
+    assert daemon.face_eng.reset_liveness_calls == 2
+
+
+@pytest.mark.parametrize("relock", [True, False])
+def test_one_shot_exit_only_commits_for_current_owner_decision(monkeypatch, tmp_path, relock):
+    monkeypatch.setattr(daemon_main, "_MG_STATE_DIR", tmp_path)
+    monkeypatch.setattr(daemon_main.time, "monotonic", lambda: 100.)
+    daemon = _bare_daemon(State.SOFT_LOCK)
+    daemon._idle_check_mode = True
+    daemon._persistent_idle_loop = False
+    daemon._clear_soft_lock(confidence=.97, liveness=.96)
+    assert not daemon._claim_scheduled_exit()
+    if relock:
+        daemon._enter_soft_lock("manual_lock")
+    monkeypatch.setattr(daemon_main.time, "monotonic", lambda: 104.)
+    assert daemon._claim_scheduled_exit() is not relock
+    assert daemon.state == (State.SOFT_LOCK if relock else State.SHUTTING_DOWN)
+
+
+def test_hostile_lock_does_not_offer_unavailable_camera_retry(monkeypatch):
+    daemon = _bare_daemon(State.HOSTILE_LOCK)
+    daemon._camera_fault_active = True
+    daemon._loop_wake = threading.Event()
+    monkeypatch.setattr(daemon_main, "OVERLAY_WATCHDOG_ENABLED", False)
+    monkeypatch.setattr(daemon_main, "PASSIVE_LOOP_SLEEP_S", 0)
+    daemon._handle_passive_soft_lock()
+    assert daemon.ipc.states[-1][0] == "hostile_lock"
+
+
+def test_slow_release_after_unlock_cannot_park_over_a_new_lock(monkeypatch, tmp_path):
+    monkeypatch.setattr(daemon_main, "_MG_STATE_DIR", tmp_path)
+    daemon = _bare_daemon(State.SOFT_LOCK)
+    daemon._persistent_idle_loop = True
+    monkeypatch.setattr(daemon, "_release_camera", lambda: daemon._enter_soft_lock("new_lock"))
+    daemon._clear_soft_lock(confidence=.97, liveness=.96)
+    assert daemon.state == State.SOFT_LOCK
+    assert (tmp_path / "lock_state.txt").read_text().strip() == "LOCKED"
+
+
+def test_idle_owner_result_after_probe_deadline_cannot_unlock(monkeypatch, tmp_path):
+    monkeypatch.setattr(daemon_main, "_MG_STATE_DIR", tmp_path)
+    monkeypatch.setattr(daemon_main.time, "monotonic", lambda: 101.)
+    daemon = _bare_daemon(State.SCANNING)
+    daemon._idle_check_mode = daemon._persistent_idle_loop = True
+    daemon._idle_check_deadline = 100.
+    daemon._finish_idle_check_owner(confidence=.97, liveness=.96)
+    assert daemon.state == State.SOFT_LOCK
+    assert "active" not in [state for state, _ in daemon.ipc.states]
 
 
 def test_owner_result_after_deadline_cannot_unlock(monkeypatch, tmp_path):
@@ -637,6 +747,90 @@ def test_soft_lock_quick_owner_consensus_clears_overlay_with_strong_track(monkey
     assert daemon.state == State.ACTIVE
     assert daemon.ipc.states[-1][0] == "active"
     FaceState.clear()
+
+
+@pytest.mark.parametrize("mode", ["fast", "full"])
+@pytest.mark.parametrize("initial", [State.SOFT_LOCK, State.SOCIAL_LOCK])
+def test_group_ends_attempt_even_with_perfect_owner_match(monkeypatch, mode, initial):
+    now = [100.]
+    monkeypatch.setattr(daemon_main.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(daemon_main, "OVERLAY_WATCHDOG_ENABLED", False)
+    monkeypatch.setattr(daemon_main, "PASSIVE_LOOP_SLEEP_S", 0)
+    group = _result(score=.99, liveness=.99, raw_faces=2)
+    solo = _result(score=.99, liveness=.99)
+    replay = _result(score=.99, liveness=.99)
+    replay.replay_suspected = True
+    engine = FakeFaceEngine([group, solo, solo, replay, solo, solo, solo])
+    d = _bare_daemon(initial, engine)
+    d._loop_wake = threading.Event()
+    monkeypatch.setattr(d, "_soft_lock_liveness_mode", lambda: mode)
+    d._start_soft_lock_verification("space")
+    d._soft_lock_fast_pass_frames = daemon_main.BURST_FAST_CONFIRM_FRAMES - 1
+    d._tick_soft_lock(object(), 1)
+    assert d.state is initial and d._soft_lock_verify_until == 0
+    assert not d._soft_lock_fast_pass_frames and not d._soft_lock_owner_candidate_frames
+    assert not FaceState.is_authorized()[0]
+    assert not getattr(d, "_soft_lock_stranger_strikes", 0)
+    d._handle_passive_soft_lock()
+    assert d.ipc.states[-1] == ("verify_failed", {"detail": "multiple_faces:5"})
+    d._handle_ui_command("verify_requested", "space")
+    assert not d._is_soft_lock_verifying()
+    now[0] += 5
+    d._handle_passive_soft_lock()
+    assert d.ipc.states[-1] == ("locked_passive", {"detail": "multiple_faces"})
+    d._handle_ui_command("verify_requested", "space")
+    monkeypatch.delattr(d, "_soft_lock_liveness_mode")
+    for frame_no in range(2, 7):
+        d._tick_soft_lock(object(), frame_no)
+        assert d.state is initial
+        assert engine.liveness_modes[-1] == "full"
+    d._tick_soft_lock(object(), 7)
+    assert d.state == State.ACTIVE
+    assert not d._multiple_faces_hold
+    FaceState.clear()
+
+
+@pytest.mark.parametrize("gap", ["read", "analysis", "absent"])
+def test_recovery_cannot_count_matches_across_camera_gaps(gap, monkeypatch):
+    solo = _result(score=.99, liveness=.99)
+    engine = FakeFaceEngine([solo, _result(face_count=0, raw_faces=0), solo])
+    d = _bare_daemon(State.SOFT_LOCK, engine)
+    d._loop_wake = threading.Event()
+    d._loop_wake.set()
+    d._multiple_faces_hold = True
+    d._start_soft_lock_verification("space")
+    d._tick_guarded(object(), 1)
+    assert d._solo_confirmed_frames == 1
+    if gap == "read":
+        d._handle_camera_read_failure()
+    elif gap == "analysis":
+        def fail(*args, **kwargs):
+            raise ValueError("camera frame")
+        monkeypatch.setattr(engine, "process_frame", fail)
+        d._tick_guarded(object(), 2)
+    else:
+        d._tick_guarded(object(), 2)
+    assert d._solo_confirmed_frames == 0 and d.state == State.SOFT_LOCK
+
+
+def test_missing_detector_count_is_not_an_owner_match():
+    result = _result(score=.99, liveness=.99, face_count=1, raw_faces=0)
+    d = _bare_daemon(State.SOFT_LOCK, FakeFaceEngine([result]))
+    d._soft_lock_verify_until = float("inf")
+    d._tick_soft_lock(object(), 1)
+    assert d.state is State.SOFT_LOCK
+
+
+@pytest.mark.parametrize("state", [State.ACTIVE, State.SCANNING])
+@pytest.mark.parametrize("selected,raw", [(1, 2), (0, 3), (2, 1)])
+def test_group_never_confirms_presence_or_idle_owner(state, selected, raw):
+    group = _result(score=.99, liveness=.99, raw_faces=raw)
+    group.face_count = selected
+    d = _bare_daemon(state, FakeFaceEngine([group]))
+    d._tick(object(), 1)
+    assert d.state == State.SOFT_LOCK
+    assert d.ipc.states[-1] == ("locked_passive", {"detail": "multiple_faces"})
+    assert not FaceState.is_authorized()[0]
 
 
 def test_soft_lock_fast_owner_consensus_keeps_security_gates(monkeypatch):

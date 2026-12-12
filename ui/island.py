@@ -253,13 +253,20 @@ class IslandWidget(QWidget):
         self._manual_lock_timer.timeout.connect(self._finish_manual_lock_feedback)
 
     def _finish_manual_lock_feedback(self) -> None:
-        if self._manual_lock_target is not None:
-            self.apply_state(self._manual_lock_target)
+        target, self._manual_lock_target = self._manual_lock_target, None
+        if target is not None:
+            self.apply_state(target)
 
     def apply_state(self, state: IslandState) -> None:
         manual_lock = state.name == "locked_passive" and state.detail == "manual_lock"
-        if manual_lock and self._manual_lock_target is not None:
-            return
+        if self._manual_lock_target is not None and state.name == "locked_passive":
+            if manual_lock:
+                return
+            if state.detail in ("", "Press Space to verify"):
+                # Passive heartbeats can arrive immediately after the shortcut.
+                # Keep the lock live; only the island's title is temporary.
+                self._manual_lock_target = state
+                return
         self._manual_lock_timer.stop()
         self._manual_lock_target = None
         if manual_lock:
@@ -336,7 +343,7 @@ class IslandWidget(QWidget):
             state = get_state("stranger")
 
         # Enforce minimum verification scan time (650ms) before transitioning out of verifying_lock
-        immediate = state.name in _IMMEDIATE_STATES
+        immediate = state.name in _IMMEDIATE_STATES or state.multiple_faces or state.windows_handoff_pending
         if self._state.name == "verifying_lock" and not immediate and not self._reduce_motion:
             elapsed = time.monotonic() - getattr(self, "_verify_start_time", 0.0)
             min_duration = 0.65
@@ -789,7 +796,8 @@ class IslandWidget(QWidget):
         super().leaveEvent(event)
 
     def mousePressEvent(self, event) -> None:  # type: ignore[override]
-        if event.button() == Qt.MouseButton.LeftButton and self._state.name in _VERIFY_REQUEST_STATES:
+        if (event.button() == Qt.MouseButton.LeftButton and self._state.name in _VERIFY_REQUEST_STATES
+                and not self._state.windows_handoff_pending):
             if self._on_verify_requested is not None:
                 self._on_verify_requested("island_click")
         event.accept()
@@ -1545,18 +1553,27 @@ class IslandWidget(QWidget):
             title, hint = "No match", "Face not recognized"
         else:
             title = "Not verified"
-            hint = "Retry cooldown active" if state.detail.startswith("Retry cooldown") else "Session stays locked"
+            hint = state.detail if state.detail.startswith("Retry cooldown") else "Session stays locked"
         self._paint_lock_line(painter, rect, state, "reject", title, hint, "")
 
     def _paint_shield(self, painter: QPainter, rect: QRect, state: IslandState) -> None:
         if state.width <= 0:
+            return
+        if state.windows_handoff_pending:
+            self._paint_lock_line(painter, rect, state, "shield", "Requesting lock", state.detail, "")
+            return
+        if state.multiple_faces:
+            key = "Space" if state.name == "locked_passive" else ""
+            hint = "Only you should be in view" if state.retry_seconds else state.detail
+            self._paint_lock_line(painter, rect, state, "pair", state.label, hint, key)
             return
         symbol, hint, key = {
             "social_lock": ("shield", "Owner verification required", "Space"),
             "hostile_lock": ("hold", "Press twice for Windows sign-in", "Tab"),
             "camera_fault": ("camera", "Retry camera check", "Space"),
         }.get(state.name, ("latch", "Verify to resume", "Space"))
-        display_hint = state.detail if state.detail else hint
+        # Passive entry carries a machine-readable reason, not display text.
+        display_hint = hint if state.name == "locked_passive" else state.detail or hint
         self._paint_lock_line(painter, rect, state, symbol, state.label, display_hint, key)
 
     def _paint_lock_line(self, p, rect, state, symbol, title, hint, key):
@@ -1600,6 +1617,15 @@ class IslandWidget(QWidget):
             p.drawLine(QPointF(-4, -3 - 3*settle), QPointF(-4, -3))
             p.drawRoundedRect(QRectF(-6.5, -3.5, 13, 10.5), 2.5, 2.5)
             p.drawLine(QPointF(0, .5), QPointF(0, 3))
+        elif symbol == "pair":
+            # The second silhouette separates as the pill opens. No independent
+            # loop: the mark comes to rest and stays still through the countdown.
+            for side in (-1, 1):
+                x = side * (4.65 - 1.5 * settle)
+                p.drawEllipse(QPointF(x, -3.5), 2.65, 2.65)
+                shoulder = QPainterPath(QPointF(x - 3.6, 5.6))
+                shoulder.cubicTo(x - 3.6, .1, x + 3.6, .1, x + 3.6, 5.6)
+                p.drawPath(shoulder)
         elif symbol in ("shield", "hold"):
             shield = QPainterPath(QPointF(0, -8))
             shield.lineTo(7, -5)
@@ -1625,7 +1651,16 @@ class IslandWidget(QWidget):
         align = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
         tx = int(cx + 24)
         right = rect.right() - 16
-        if key:
+        if state.retry_seconds:
+            cap = QRectF(right - 42, cy - 12, 42, 24)
+            p.setBrush(QColor(255, 185, 85, 22))
+            p.setPen(QPen(QColor(255, 185, 85, 90), 1))
+            p.drawRoundedRect(cap, 12, 12)
+            p.setFont(_font_px(10, QFont.Weight.DemiBold))
+            p.setPen(accent)
+            p.drawText(cap.toRect(), Qt.AlignmentFlag.AlignCenter, f"{state.retry_seconds}s")
+            right = int(cap.left()) - 8
+        elif key:
             p.setFont(_font_px(9, QFont.Weight.DemiBold))
             kw = p.fontMetrics().horizontalAdvance(key) + 16
             cap = QRectF(right - kw, cy - 12, kw, 24)

@@ -109,6 +109,39 @@ def test_capture_clears_previous_lens_source(qapp, monkeypatch):
     assert o._lens_src is None and not o._lens_cache
 
 
+def test_backdrop_worker_can_finish_after_widget_deletion(qapp, monkeypatch, caplog):
+    import threading
+    from PyQt6 import sip
+
+    jobs = []
+    monkeypatch.setattr(threading.Thread, "start", lambda worker: jobs.append(worker.run))
+    monkeypatch.setattr(soft_lock, "_glass", None)
+    widget = soft_lock.SoftLockOverlay()
+    widget._state = get_state("soft_locked")
+    widget._capture_background()
+    sip.delete(widget)
+    jobs.pop()()
+    assert "Asynchronous background render failed" not in caplog.text
+
+
+def test_only_latest_display_render_reaches_overlay(qapp, monkeypatch):
+    import threading
+
+    jobs, painted = [], []
+    monkeypatch.setattr(threading.Thread, "start", lambda worker: jobs.append(worker.run))
+    monkeypatch.setattr(soft_lock, "_glass", None)
+    monkeypatch.setattr(soft_lock.SoftLockOverlay, "_on_background_ready",
+                        lambda self, *_: painted.append("frame"))
+    widget = soft_lock.SoftLockOverlay()
+    widget._state = get_state("soft_locked")
+    widget._capture_background()
+    widget._capture_background()
+    jobs.pop()()
+    assert painted == ["frame"]
+    jobs.pop()()
+    assert painted == ["frame"]
+
+
 def test_lens_image_cached_and_disable_switch(overlay, monkeypatch):
     from PyQt6.QtCore import QRectF
 

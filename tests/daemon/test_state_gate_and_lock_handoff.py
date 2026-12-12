@@ -86,7 +86,7 @@ class Clock:
 
 @pytest.fixture
 def env(tmp_path, monkeypatch):
-    main = pytest.importorskip("main")
+    main = pytest.importorskip("daemon.main")
     clock = Clock()
     monkeypatch.setattr(main.time, "monotonic", clock)
     monkeypatch.setattr(main, "_MG_STATE_DIR", tmp_path)
@@ -162,6 +162,15 @@ def test_a_lock_that_never_engages_leaves_the_soft_lock_in_charge(env, monkeypat
     assert not hasattr(d, "_exit_at")
     assert "windows_lock_not_observed" in recorded
     assert not d._windows_lock_exit_pending
+
+
+def test_logoff_while_awaiting_handoff_does_not_strand_next_session(env, monkeypatch):
+    main, d, clock, tmp, recorded = env
+    monkeypatch.setattr(main, "windows_session_locked", lambda: False)
+    d._handle_ui_command("windows_lock_used", "overlay")
+    d._handle_session_event(SessionEvent.SESSION_LOGOFF)
+    assert not d._windows_lock_exit_pending
+    assert not d._windows_lock_pending_until
 
 
 def test_a_missed_lock_event_is_recovered_from_the_input_desktop(env, monkeypatch):

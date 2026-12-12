@@ -5,9 +5,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import main as daemon_main
+from daemon import main as daemon_main
 from companion_ipc import FaceState
-from main import MajestyGuardDaemon, State
+from daemon.main import MajestyGuardDaemon, State
 
 
 class FakeIpc:

@@ -32,6 +32,13 @@ class IslandState:
     quality: Optional[float] = None
     face_position: Optional[float] = None
     detail: str = ""
+    multiple_faces: bool = False
+    retry_seconds: int = 0
+
+    @property
+    def windows_handoff_pending(self) -> bool:
+        # A display hint only. The daemon still authorizes every request.
+        return self.detail == "Waiting for Windows sign-in"
 
 
 STATES: dict[str, IslandState] = {
@@ -268,6 +275,24 @@ def get_state(
     state.quality = _clamp_optional(quality)
     state.face_position = _clamp_optional(face_position)
     state.detail = detail or ""
+
+    # Keep the existing locked states on the wire, including for older overlays.
+    if ((name == "locked_passive" and detail == "multiple_faces")
+            or (name == "verify_failed" and isinstance(detail, str) and detail.startswith("multiple_faces:"))):
+        state.multiple_faces = True
+        state.label = "Multiple faces"
+        state.mode = "shield"
+        state.bg_color = "#080603"
+        state.border_color = "#553919"
+        state.accent_color = "#FFC16C"
+        state.label_color = "#FFE3B0"
+        state.detail = "Only you should be in view"
+        if name == "verify_failed":
+            seconds = detail.partition(":")[2]
+            if 1 <= len(seconds) <= 3 and seconds.isdecimal():
+                state.retry_seconds = int(seconds)
+            state.detail = f"Try again in {state.retry_seconds}s" if state.retry_seconds else "Please wait to retry"
+        return state
 
     if name in _STATIC_LABEL_OVERRIDES:
         state.label = _STATIC_LABEL_OVERRIDES[name]

@@ -19,7 +19,7 @@ from pathlib import Path
 
 from app.config import load_settings
 
-from PyQt6.QtCore import QAbstractAnimation, QEasingCurve, QEvent, QPointF, QPropertyAnimation, QRect, QRectF, Qt, QTimer, pyqtProperty, pyqtSignal
+from PyQt6.QtCore import QAbstractAnimation, QEasingCurve, QEvent, QObject, QPointF, QPropertyAnimation, QRect, QRectF, Qt, QTimer, pyqtProperty, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import (
     QBrush,
     QColor,
@@ -749,17 +749,21 @@ def _atexit_release_all():
 atexit.register(_atexit_release_all)
 
 
+class _BackdropResults(QObject):
+    """Worker-owned delivery survives widget teardown; Qt disconnects the receiver."""
+    ready = pyqtSignal(QImage, object, int, int)
+
+
 class SoftLockOverlay(QWidget):
     """Fullscreen, topmost, frameless glass shield for desktop soft-lock."""
-    background_ready = pyqtSignal(QImage, int)
-    lens_source_ready = pyqtSignal(object, int)
     hook_space_pressed = pyqtSignal()
     hook_tab_pressed = pyqtSignal()
 
     def __init__(self, on_verify_requested=None, on_windows_lock_used=None, *, signin_on_overlay=False):
         super().__init__()
-        self.background_ready.connect(self._on_background_ready)
-        self.lens_source_ready.connect(self._on_lens_source_ready)
+        self._backdrops = _BackdropResults()
+        self._backdrops.ready.connect(self._apply_backdrop)
+        self._render_id = 0
         self._lens_src = None          # BGR uint8, half-res, logical px * 0.5
         self._lens_cache: dict = {}
         self._tick_count = 0
@@ -956,6 +960,8 @@ class SoftLockOverlay(QWidget):
             self._widget_keys.clear()
             self._windows_lock_requested = False
             self._windows_lock_retry_at = 0.0
+        elif state.name == "verifying_lock" and time.monotonic() >= self._windows_lock_retry_at:
+            self._windows_lock_requested = False
         if state.name != self._state.name:
             self._tab_gate.reset()
             self._state_changed_at = time.monotonic()
@@ -1047,6 +1053,9 @@ class SoftLockOverlay(QWidget):
         return img
 
     def _capture_background(self) -> None:
+        self._render_id += 1
+        render_id = self._render_id
+        results = self._backdrops
         capture_generation = self._lock_generation
         self._lens_src = None          # never refract a previous lock's desktop
         self._lens_cache.clear()
@@ -1063,7 +1072,7 @@ class SoftLockOverlay(QWidget):
 
         def _worker():
             try:
-                shot_image = self._ambient_image(rect.width(), rect.height())
+                shot_image = SoftLockOverlay._ambient_image(rect.width(), rect.height())
                 lens_src = None
                 if _glass is not None and _glass.glass_enabled():
                     try:
@@ -1107,15 +1116,21 @@ class SoftLockOverlay(QWidget):
                     painter.fillRect(r, QBrush(noise_image))
                     painter.restore()
                 painter.end()
-                if lens_src is not None:
-                    self.lens_source_ready.emit(lens_src, capture_generation)
-                self.background_ready.emit(cache, capture_generation)
+                results.ready.emit(cache, lens_src, capture_generation, render_id)
             except Exception as e:
                 import logging
                 logging.getLogger("MajestyGuard.UI").error("Asynchronous background render failed: %s", e)
 
         import threading
         threading.Thread(target=_worker, name="mg-bg-blur", daemon=True).start()
+
+    @pyqtSlot(QImage, object, int, int)
+    def _apply_backdrop(self, image, src, capture_generation, render_id):
+        if render_id != self._render_id:
+            return
+        self._on_background_ready(image, capture_generation)
+        if src is not None:
+            self._on_lens_source_ready(src, capture_generation)
 
     def _on_background_ready(self, image: QImage, capture_generation: int) -> None:
         # Rendering happens off-thread. Never let a delayed lock backdrop
@@ -1374,7 +1389,7 @@ class SoftLockOverlay(QWidget):
         return cached[1]
 
     def _accent(self, alpha: int = 255) -> QColor:
-        r, g, b = _tok.accent_for(self._state.name)
+        r, g, b = _tok.accent_for("social_lock" if self._state.multiple_faces else self._state.name)
         return QColor(r, g, b, alpha)
 
     def _ink(self, alpha: int = 255, soft: int = 0) -> QColor:
@@ -1401,10 +1416,14 @@ class SoftLockOverlay(QWidget):
     def _lock_message(self):
         name = self._state.name
         if not self._tab_gate.armed:
+            if self._state.windows_handoff_pending:
+                return "Requesting lock", self._state.detail
             if self._windows_lock_requested:
                 if time.monotonic() < self._windows_lock_retry_at:
                     return "Requesting lock", "Waiting for Windows sign-in."
                 return "Lock not confirmed", "Privacy overlay only. Press TAB twice to retry."
+            if self._state.multiple_faces:
+                return "Multiple faces", "Only you should be in view for the next check."
             if (_overlay_locked and name in {"locked_passive", "soft_locked", "social_lock"}
                     and (_gesture_guard is None or _gesture_guard.unconfirmed)):
                 return "Privacy overlay", "Gestures may expose apps. TAB twice locks Windows."
@@ -1438,7 +1457,7 @@ class SoftLockOverlay(QWidget):
         radius = 38.0 * s
         tint = (255, 255, 255)
         if name not in {"locked_passive", "soft_locked"}:
-            ar, ag, ab = _tok.accent_for(name)
+            ar, ag, ab = _tok.accent_for("social_lock" if self._state.multiple_faces else name)
             tint = (255 - int((255 - ar) * 0.22), 255 - int((255 - ag) * 0.22), 255 - int((255 - ab) * 0.22))
         if not self._draw_lens(painter, card, radius, tint=tint, tint_alpha=0.40, saturation=1.10, bulge=0.06):
             path = QPainterPath()
@@ -1475,6 +1494,10 @@ class SoftLockOverlay(QWidget):
 
         # Glass key blocks: the only actions on this screen (the mouse is pinned).
         space, tab = _layout.key_models(name, self._state.detail or "", self._tab_gate.armed)
+        if self._state.windows_handoff_pending:
+            space = _layout.KeyModel("SPACE", "Please wait", "Windows sign-in requested", "dim")
+        elif self._state.multiple_faces and name == "verify_failed":
+            space = _layout.KeyModel("SPACE", self._state.detail, "Camera paused", "dim")
         self._paint_key(painter, QRectF(*lay.space_key), space, s)
         self._paint_key(painter, QRectF(*lay.tab_key), tab, s)
         painter.restore()
@@ -1553,14 +1576,15 @@ class SoftLockOverlay(QWidget):
         painter.drawRoundedRect(cap, 10.0 * s, 10.0 * s)
         self._draw_text(painter, cap, model.key, cap_font, self._ink(int(225 * k), 1))
 
+        # A disabled shortcut should fade, but the retry time must remain readable.
         pad_r = radius * 0.62 + (26.0 * s if mode == "busy" else 0.0)
         tx = cap.right() + 14.0 * s
         tw = max(10.0, rect.right() - pad_r - tx)
         self._draw_text(painter, QRectF(tx, rect.top() + rect.height() * 0.15, tw, rect.height() * 0.38), model.label,
-                        _font(11.5 * s, QFont.Weight.DemiBold), self._ink(int(240 * k * fade)),
+                        _font(11.5 * s, QFont.Weight.DemiBold), self._ink(int(240 * fade)),
                         Qt.AlignmentFlag.AlignLeft)
         self._draw_text(painter, QRectF(tx, rect.top() + rect.height() * 0.52, tw, rect.height() * 0.30), model.sub,
-                        _font(9.5 * s, QFont.Weight.Normal), self._ink(int(208 * k * fade), 1),
+                        _font(9.5 * s, QFont.Weight.Normal), self._ink(int(208 * fade), 1),
                         Qt.AlignmentFlag.AlignLeft)
 
         if mode == "busy":
@@ -1631,15 +1655,21 @@ class SoftLockOverlay(QWidget):
         painter.restore()
 
     def _status_label(self) -> str:
+        if self._state.windows_handoff_pending:
+            return "REQUEST SENT"
         if self._windows_lock_requested:
             return "REQUEST SENT" if time.monotonic() < self._windows_lock_retry_at else "OVERLAY ONLY"
         if (_overlay_locked and self._state.name in {"locked_passive", "soft_locked", "social_lock"}
                 and (_gesture_guard is None or _gesture_guard.unconfirmed)):
             return "OVERLAY ONLY"
+        if self._state.multiple_faces:
+            return "PRIVACY LOCK"
         return _layout.status_label(self._state.name)
 
 
     def _request_verification(self, source: str) -> None:
+        if self._state.windows_handoff_pending or time.monotonic() < self._windows_lock_retry_at:
+            return
         self._mark_key("SPACE")
         if self._state.name not in {"locked_passive", "soft_locked", "social_lock", "camera_fault"}:
             return

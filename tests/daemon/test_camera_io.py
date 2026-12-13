@@ -13,6 +13,13 @@ def test_invalid_frame_never_reaches_recognition(value):
     assert read_bgr_frame(SimpleNamespace(read=lambda: (True, value))) is None
 
 
+def test_camera_read_requires_writable_pixels_for_cleanup():
+    frame = np.zeros((2, 2, 3), np.uint8)
+    frame.setflags(write=False)
+    assert read_bgr_frame(SimpleNamespace(read=lambda: (True, frame))) is None
+    assert read_bgr_frame(SimpleNamespace(read=lambda: None)) is None
+
+
 def test_frame_is_not_copied():
     frame = np.zeros((2, 2, 3), np.uint8)
     assert read_bgr_frame(SimpleNamespace(read=lambda: (True, frame))) is frame

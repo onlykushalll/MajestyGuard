@@ -21,7 +21,6 @@ from PyQt6.QtWidgets import (
     QBoxLayout,
     QComboBox,
     QDialog,
-    QDialogButtonBox,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -51,6 +50,7 @@ from app.cc_widgets import (
 from app.config import load_settings
 from app.diagnostics import ResourceSampler, TimingSnapshot, format_ms, read_timing_snapshot
 from app.motion_preview import MotionPreview
+from app.pin_cloud import PinCloud
 from app.recovery_practice import RecoveryPractice
 from app.quick_controls import QuickControls
 from app.runtime import RuntimeStatus
@@ -210,7 +210,7 @@ class ControlCenter(QMainWindow):
         self._access_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._access_timer.timeout.connect(self._expire_app_access)
         self._app_auth_pending = False
-        self._pin_dialog: QDialog | None = None
+        self._pin_dialog: PinCloud | None = None
         theme = self._appearance.value("theme", "daylight")
         self.setProperty("ccReduceMotion", self._appearance.value("reduceMotion", False, type=bool))
         self.setProperty("ccTheme", theme if isinstance(theme, str) and theme in THEMES else "daylight")
@@ -323,6 +323,9 @@ class ControlCenter(QMainWindow):
             self._relock_control_center()
 
     def eventFilter(self, obj, event):
+        if (self._pin_dialog is not None and event.type() == QEvent.Type.Shortcut
+                and isinstance(obj, QShortcut) and obj.parent() is self):
+            return True
         if (self._app_access_granted and isinstance(obj, QWidget) and obj.window() is self
                 and event.type() in (QEvent.Type.KeyPress, QEvent.Type.MouseButtonPress, QEvent.Type.Wheel,
                                      QEvent.Type.TouchBegin)):
@@ -392,43 +395,34 @@ class ControlCenter(QMainWindow):
         self.refresh()
 
     def _ask_pin(self, title, message):
-        dialog = QDialog(self)
-        dialog.setObjectName("pinDialog")
-        dialog.setWindowTitle(title)
-        dialog.setWindowFlag(Qt.WindowType.WindowContextHelpButtonHint, False)
-        dialog.setFixedWidth(310)
-        box = QVBoxLayout(dialog)
-        box.setContentsMargins(16, 14, 16, 14)
-        box.setSpacing(10)
-        box.addWidget(_label(message, "detail", dialog, True))
-        field = QLineEdit(dialog)
-        field.setAccessibleName("MajestyGuard PIN")
-        field.setPlaceholderText("PIN")
-        field.setEchoMode(QLineEdit.EchoMode.Password)
-        field.setMaxLength(12)
-        field.setInputMethodHints(Qt.InputMethodHint.ImhDigitsOnly | Qt.InputMethodHint.ImhSensitiveData)
-        box.addWidget(field)
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel, dialog)
-        confirm = buttons.button(QDialogButtonBox.StandardButton.Ok)
-        confirm.setText("Pause" if title == "Pause protection" else "Confirm")
-        confirm.setObjectName("primary")
-        confirm.setDefault(True)
-        buttons.accepted.connect(dialog.accept)
-        buttons.rejected.connect(dialog.reject)
-        box.addWidget(buttons)
-        self._pin_dialog = dialog
-        expiry = QTimer(dialog)
-        expiry.setSingleShot(True)
-        expiry.timeout.connect(dialog.reject)
-        expiry.start(IDLE_SECONDS * 1000)
-        field.setFocus()
+        if self._pin_dialog is not None or self._refuse_if_protection_locked():
+            return "", False
+        sender = self.sender()
+        opened_quick = not self._quick.isVisible() and (
+            not self.isVisible() or self.isMinimized() or isinstance(sender, QAction)
+        )
+        if opened_quick:
+            rect = self._tray.geometry()
+            self._present_quick(rect if rect.isValid() else QRect(QCursor.pos(), QSize(1, 1)))
+            if not self._quick.isVisible():
+                return "", False
+        if self._quick.isVisible():
+            host, anchor = self._quick, self._quick.primary
+        else:
+            host = self
+            anchor = sender if isinstance(sender, QWidget) and sender.window() is self else None
+            if anchor is None or not anchor.isVisible():
+                anchor = self._app_lock_shortcut
+        editor = PinCloud(host, anchor, title, message)
+        self._pin_dialog = editor
         try:
-            accepted = dialog.exec() == QDialog.DialogCode.Accepted
-            return (field.text() if accepted else "", accepted)
+            return editor.ask()
         finally:
-            field.clear()
             self._pin_dialog = None
-            dialog.deleteLater()
+            if opened_quick:
+                self._quick.hide()
+            elif anchor.isVisible() and anchor.isEnabled():
+                anchor.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def _confirm_pin_action(self, action, *, from_tray=False):
         deadline = monotonic() + IDLE_SECONDS
@@ -1824,7 +1818,7 @@ class ControlCenter(QMainWindow):
         self._enrolled = enrolled
         artwork = ("starting" if status is RuntimeStatus.STARTING or startup == "loading" else
                    "running" if status is RuntimeStatus.RUNNING and startup in (None, "ready") else None)
-        self._aperture.set_protection_art(artwork if enrolled and not enrolling else None)
+        self._set_protection_art(artwork if enrolled and not enrolling else None)
         # Keep supervision and command guards alive in the tray. The hidden window
         # need not scan log tails, rebuild timelines or poll process memory.
         if self.sender() is not self._refresh_timer or self.isVisible() or self._quick.isVisible():
@@ -2081,6 +2075,10 @@ class ControlCenter(QMainWindow):
         dialog.finished.connect(closed)
         dialog.open()
 
+    def _set_protection_art(self, mode):
+        self._aperture.set_protection_art(mode)
+        self._quick.aperture.set_protection_art(mode)
+
     def _run_lifecycle(self, label, work, done, *, protection_start=False):
         if not self._async_actions:
             done(work())
@@ -2092,9 +2090,9 @@ class ControlCenter(QMainWindow):
         self._detail_label.setText(label)
         if protection_start:
             self._status_label.setText("Starting protection")
-            self._aperture.set_protection_art("starting")
+            self._set_protection_art("starting")
         else:
-            self._aperture.set_protection_art(None)
+            self._set_protection_art(None)
         self._diagnostic_note.setText(label)
         self._diagnostic_note.show()
         self._quick.note.setText(label)

@@ -28,6 +28,7 @@ from typing import Any, Callable, Optional
 import numpy as np
 
 from camera_io import configure_capture, read_bgr_frame, release_capture
+from face_quality import visible_face_box
 
 sys.path.insert(0, os.path.dirname(__file__))
 from enrollment_commit import commit_result  # noqa: E402
@@ -93,7 +94,10 @@ class Analyzer:
                 return Observation(t=t, frame_id=frame_id, face_count=len(faces))
             face = faces[0]
             h, w = frame.shape[:2]
-            x1, y1, x2, y2 = [float(v) for v in face.bbox]
+            box = visible_face_box(frame, face)
+            if box is None:
+                return Observation(t=t, frame_id=frame_id, face_count=1, framing="center")
+            x1, y1, x2, y2 = box
             quality = self.measure_quality(frame, face)
             height_frac = float(quality.height_frac)
             framing = framing_problem(

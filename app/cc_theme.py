@@ -40,7 +40,7 @@ def reduced_motion(widget):
 def stylesheet(p):
     font = "'Segoe UI Variable', 'Segoe UI', sans-serif"
     return f"""
-    QMainWindow, QDialog#aboutDialog, QDialog#pinDialog, QScrollArea#pageScroll, QWidget#pageContent {{ background:{p.bg}; }}
+    QMainWindow, QDialog#aboutDialog, QScrollArea#pageScroll, QWidget#pageContent {{ background:{p.bg}; }}
     QFrame#quickControls {{ background:{p.panel}; border:1px solid {p.line}; }}
     QWidget {{ font-family:{font}; }}
     QWidget#tabUnderline {{ background:{p.accent}; border-radius:1px; }}
@@ -114,7 +114,8 @@ def stylesheet(p):
     QPushButton#infoButton:hover, QPushButton#infoButton:focus {{ color:{p.accent}; }}
     QPushButton#secondary[current="true"], QPushButton#themeOption:checked {{ color:{p.accent}; background:{p.selected}; border:1px solid {p.accent}; }}
     QPushButton:focus, QPushButton#link:focus, QSpinBox:focus, QComboBox:focus {{ border:1px solid {p.accent}; }}
-    QPushButton#primary:focus {{ border:1px solid {p.text}; }}
+    QPushButton:focus {{ outline:none; }}
+    QPushButton#primary:focus {{ border:2px solid {p.ink}; outline:none; }}
     QPushButton:disabled, QPushButton#primary:disabled, QSpinBox:disabled {{ color:{p.muted}; background:{p.panel}; border:1px solid {p.line}; }}
     QSpinBox::up-button, QSpinBox::down-button {{ width:0px; border:none; }}
     QComboBox::drop-down {{ width:26px; border:0; }}

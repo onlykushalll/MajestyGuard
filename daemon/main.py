@@ -1531,21 +1531,22 @@ class MajestyGuardDaemon:
                 self._handle_camera_read_failure()
                 self._loop_wake.wait(0.5)
                 continue
-            self._mark_verification_phase("first_frame")
-            self._camera_read_failures = 0
-            if self._observe_frame_health(frame):
+            try:
+                self._mark_verification_phase("first_frame")
+                self._camera_read_failures = 0
+                reopen = self._observe_frame_health(frame)
+                if not reopen:
+                    frame_no += 1
+                    if self.state != State.IDLE or not self._should_skip_idle_frame(frame):
+                        self._tick_guarded(frame, frame_no)
+            finally:
+                # The prefilter and fault paths never reach FaceEngine's wipe.
+                # The parked loop may wait indefinitely before the next read.
+                frame.fill(0)
+                del frame
+            if reopen:
                 self._loop_wake.wait(0.5)
                 continue
-
-            frame_no += 1
-
-            if self.state == State.IDLE and self._should_skip_idle_frame(frame):
-                if self._stop_after_frame_limit(frame_no):
-                    break
-                self._pace(loop_start)
-                continue
-
-            self._tick_guarded(frame, frame_no)
             if self._stop_after_frame_limit(frame_no) or self._stop_after_time_limit(run_started_at):
                 break
             self._pace(loop_start)
@@ -1572,6 +1573,15 @@ class MajestyGuardDaemon:
         if sleep_for > 0:
             time.sleep(sleep_for)
 
+    def _parked_idle_seconds(self) -> float:
+        # Windows may still report input idle from before a hands-free unlock.
+        # Measure from the later of last input and last verified presence.
+        elapsed = get_idle_seconds()
+        verified_at = getattr(self, "_idle_reset_at", None)
+        if verified_at is not None:
+            elapsed = min(elapsed, max(0.0, time.monotonic() - verified_at))
+        return elapsed
+
     def _handle_persistent_idle_park(self) -> bool:
         """When MG_PERSISTENT_IDLE_LOOP=1 and state is IDLE with no active probe,
         keep the camera released and Dynamic Island hidden until input idle hits threshold."""
@@ -1581,16 +1591,7 @@ class MajestyGuardDaemon:
             return False
 
         self._release_camera()
-        idle_seconds = get_idle_seconds()
-        if not getattr(self, "_input_idle_soft_lock_armed", True):
-            if idle_seconds <= SOFT_LOCK_IDLE_REARM_SECONDS:
-                self._input_idle_soft_lock_armed = True
-            elif time.monotonic() < getattr(self, "_soft_lock_release_grace_until", 0.0):
-                self._loop_wake.wait(0.2)
-                return True
-            else:
-                self._input_idle_soft_lock_armed = True
-
+        idle_seconds = self._parked_idle_seconds()
         target_idle = self._current_idle_timeout()
         if idle_seconds < target_idle:
             self._loop_wake.wait(0.2)
@@ -1599,11 +1600,12 @@ class MajestyGuardDaemon:
         # sample, but must never dismiss an already started verification.
         if self._loop_wake.wait(0.2) or self._stop.is_set():
             return True
-        idle_seconds = get_idle_seconds()
+        idle_seconds = self._parked_idle_seconds()
         target_idle = self._current_idle_timeout()
         if idle_seconds < target_idle or self._loop_wake.is_set():
             return True
 
+        self._input_idle_soft_lock_armed = True
         log.info("System idle threshold reached (%.1fs >= %.1fs) — starting owner probe", idle_seconds, target_idle)
         self._start_idle_probe()
         return True
@@ -2563,8 +2565,6 @@ class MajestyGuardDaemon:
                 self._write_idle_check_result("OWNER_VERIFIED")
             if persistent:
                 self._defer_input_idle_soft_lock()
-                if not from_overlay:
-                    self._soft_lock_release_grace_until = time.monotonic() + self._current_idle_timeout()
                 gate.bump()
                 self.state = State.IDLE
                 log.info("Owner verified; camera parked for next idle cycle")
@@ -2584,7 +2584,8 @@ class MajestyGuardDaemon:
 
     def _defer_input_idle_soft_lock(self) -> None:
         self._input_idle_soft_lock_armed = False
-        self._soft_lock_release_grace_until = time.monotonic() + SOFT_LOCK_RELEASE_GRACE_SECONDS
+        self._idle_reset_at = time.monotonic()
+        self._soft_lock_release_grace_until = self._idle_reset_at + SOFT_LOCK_RELEASE_GRACE_SECONDS
 
     def _soft_lock_stranger(self) -> None:
         was_locked = self.state in (State.SOFT_LOCK, State.SOCIAL_LOCK)

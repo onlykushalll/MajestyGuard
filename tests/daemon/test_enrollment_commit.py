@@ -127,9 +127,17 @@ def test_existing_files_are_backed_up_protected(paths):
     assert decode_gallery(paths[0]).shape[0] == 52
 
 
-def test_metadata_write_failure_rolls_back_both_files(paths):
+def test_metadata_write_failure_never_replaces_either_file(paths, monkeypatch):
     paths[0].write_bytes(PREFIX + b"old-gallery")
     paths[1].write_bytes(PREFIX + b"old-meta")
+    replacements = []
+    real_replace = ecm.os.replace
+
+    def track_replace(src, dst):
+        replacements.append(dst)
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(ecm.os, "replace", track_replace)
 
     def flaky(data, description):
         if description == ecm.META_DESCRIPTION:
@@ -140,6 +148,7 @@ def test_metadata_write_failure_rolls_back_both_files(paths):
                             protect=flaky, is_protected=fake_is_protected)
     assert not out.ok and out.rolled_back and not out.rollback_errors
     assert "meta boom" in out.error
+    assert not replacements
     assert paths[0].read_bytes() == PREFIX + b"old-gallery"
     assert paths[1].read_bytes() == PREFIX + b"old-meta"
     assert not list(paths[0].parent.glob("*.tmp"))
@@ -178,18 +187,22 @@ def test_incomplete_rollback_is_reported(paths, monkeypatch):
     paths[0].write_bytes(PREFIX + b"old-gallery")
     paths[1].write_bytes(PREFIX + b"old-meta")
 
-    def flaky(data, description):
-        if description == ecm.META_DESCRIPTION:
-            raise RuntimeError("boom")
-        return PREFIX + data
+    real_replace = ecm.os.replace
+
+    def fail_second_publish(src, dst):
+        if Path(dst) == paths[1]:
+            raise OSError("metadata busy")
+        return real_replace(src, dst)
 
     def broken_copy2(*a, **k):
         raise OSError("copy blocked")
 
     monkeypatch.setattr(ecm.shutil, "copy2", broken_copy2)
+    monkeypatch.setattr(ecm.os, "replace", fail_second_publish)
     out = ecm.commit_result(make_result(), gallery_path=paths[0], meta_path=paths[1],
-                            protect=flaky, is_protected=fake_is_protected)
+                            protect=fake_protect, is_protected=fake_is_protected)
     assert not out.ok and not out.rolled_back and out.rollback_errors
+    assert paths[1].read_bytes() == PREFIX + b"old-meta"
 
 
 def test_encryption_failure_refuses_plaintext_and_keeps_old_gallery(paths):

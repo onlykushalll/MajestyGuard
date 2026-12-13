@@ -320,7 +320,57 @@ def test_pin_prompt_is_compact_and_does_not_keep_the_pin(qapp, tmp_path):
     assert view._ask_pin("Pause protection", "Enter your MajestyGuard PIN") == ("780419", True)
     width, mode, limit, dialog = seen[0]
     assert (width, mode, limit) == (310, QLineEdit.EchoMode.Password, 12)
+    assert not dialog.isWindow() and dialog.window() is view._quick
     assert not dialog.findChild(QLineEdit).text() and view._pin_dialog is None
+
+
+@pytest.mark.parametrize("cancel", ["escape", "outside", "expire", "lock", "hide"])
+def test_inline_pin_cancellation_keeps_protection_running(qapp, tmp_path, monkeypatch, cancel):
+    from PyQt6.QtCore import QPoint, QTimer
+
+    monkeypatch.setenv("MG_UI_REDUCE_MOTION", "1")
+    sup = FakeSupervisor(RuntimeStatus.RUNNING)
+    view = ControlCenter(sup, tmp_path / "settings.json")
+    assert view._pin.set_pin("780419")
+    view.show()
+    qapp.processEvents()
+    seen = []
+
+    def dismiss():
+        editor = view._pin_dialog
+        QTest.keyClicks(editor.field, "780419")
+        seen.append((editor, editor.field.text(), editor._phase, editor.anchor))
+        if cancel == "escape":
+            QTest.keyClick(editor.field, Qt.Key.Key_Escape)
+        elif cancel == "outside":
+            QTest.mouseClick(editor.sheet, Qt.MouseButton.LeftButton, pos=QPoint(4, 4))
+        elif cancel == "expire":
+            editor.expiry.timeout.emit()
+        elif cancel == "lock":
+            view._relock_control_center()
+        else:
+            view.hide()
+
+    QTimer.singleShot(0, dismiss)
+    view._primary_button.click()
+    editor, typed, phase, anchor = seen[0]
+    assert (typed, phase, anchor) == ("780419", 1., view._primary_button)
+    assert editor.window() is view and not editor.field.text()
+    assert view._pin_dialog is None and sup.stop_calls == 0
+
+
+def test_tray_plays_running_art_only_while_visible(qapp, tmp_path, monkeypatch):
+    from PyQt6.QtGui import QMovie
+
+    monkeypatch.delenv("MG_UI_REDUCE_MOTION", raising=False)
+    view = ControlCenter(FakeSupervisor(RuntimeStatus.RUNNING), tmp_path / "settings.json")
+    view._quick.setProperty("ccReduceMotion", False)
+    view._quick.show()
+    art = view._quick.aperture
+    assert art._movie.state() == QMovie.MovieState.Running
+    assert not art._intro
+    view._quick.hide()
+    assert art._movie.state() == QMovie.MovieState.NotRunning
 
 
 def test_async_pause_keeps_the_open_control_center_unlocked(qapp, tmp_path, monkeypatch):

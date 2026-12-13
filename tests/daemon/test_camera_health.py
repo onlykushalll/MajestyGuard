@@ -36,6 +36,15 @@ def test_new_health_is_healthy_and_ready():
     assert health.diagnosis().headline == "Camera OK"
 
 
+def test_long_camera_outage_stays_bounded_and_recovers():
+    health, _ = _health()
+    for _ in range(2048):
+        health.record_open_failure()
+    assert health.seconds_until_retry() == 30
+    health.record_open_success()
+    assert health.ready_to_retry() and health.status is CameraStatus.HEALTHY
+
+
 def test_open_failures_back_off_exponentially_and_cap():
     health, clock = _health(base_delay_s=1.0, max_delay_s=8.0)
     delays = []

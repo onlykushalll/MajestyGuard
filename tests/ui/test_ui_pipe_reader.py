@@ -67,6 +67,29 @@ def test_non_object_and_bad_values_do_not_raise_or_emit():
     assert [s.name for s in sig.states] == ["active"]
 
 
+def test_unusable_updates_do_not_advance_the_stream_or_invent_idle():
+    r, sig = _reader()
+    r.feed(_line(state="scanning", seq=7, generation=2))
+    r.feed(_line(state="scanning", confidence="not available", seq=99, generation=3))
+    r.feed(_line(state="locked_passive", seq=8, generation=2))
+    r.feed(_line(seq=9))
+    r.feed(_line(state="unrecognized_update", seq=9))
+    r.feed(_line(state="scanning", detail=["not a label"], seq=9))
+    r.feed(_line(state="verifying_lock", seq=9, generation=2))
+    assert [s.name for s in sig.states] == ["scanning", "locked_passive", "verifying_lock"]
+
+
+def test_overlong_line_discards_its_tail_and_reconnect_starts_clean():
+    r, sig = _reader()
+    r.feed(b" " * 66000)
+    r.feed(_line(state="scanning") + _line(state="locked_passive"))
+    r.feed(b" " * 66000 + _line(state="scanning"))
+    r.feed(b" " * 66000)
+    r.reset_stream()
+    r.feed(_line(state="verifying_lock"))
+    assert [s.name for s in sig.states] == ["locked_passive", "verifying_lock"]
+
+
 def test_thread_stop_name_is_not_shadowed():
     r, _ = _reader()
     # Thread internals own the name ``_stop``; an instance attribute would shadow it.

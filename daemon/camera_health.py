@@ -16,6 +16,7 @@ Center and diagnostics show the same picture without touching the camera.
 from __future__ import annotations
 
 import json
+import math
 import os
 import sys
 import time
@@ -358,8 +359,10 @@ class CameraHealth:
 
     # ----------------------------------------------------------- internals
     def _schedule_retry(self) -> None:
-        failures = max(1, self.consecutive_open_failures)
-        delay = min(self._max_delay_s, self._base_delay_s * (2 ** (failures - 1)))
+        exponent = max(0, self.consecutive_open_failures - 1)
+        # Stop exponentiating once the retry interval has saturated.
+        delay = (self._max_delay_s if exponent >= math.log2(self._max_delay_s / self._base_delay_s)
+                 else self._base_delay_s * (2 ** exponent))
         self._next_retry_at = self._clock() + delay
 
     def _privacy_blocked(self) -> bool:

@@ -19,10 +19,10 @@ def configure_capture(cap, *, fps):
 def read_bgr_frame(cap):
     try:
         ok, frame = cap.read()
-    except (cv2.error, OSError):
+    except (cv2.error, OSError, TypeError, ValueError):
         return None
     if (not ok or not isinstance(frame, np.ndarray) or frame.dtype != np.uint8
-            or frame.ndim != 3 or frame.shape[2] != 3 or frame.size == 0):
+            or frame.ndim != 3 or frame.shape[2] != 3 or frame.size == 0 or not frame.flags.writeable):
         return None
     return frame
 

@@ -6,6 +6,7 @@ whether a frame is trustworthy enough to feed into recognition consensus.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Any
 
 import cv2
@@ -25,25 +26,37 @@ class FaceQuality:
     center_offset: float
 
 
+def visible_face_box(frame: np.ndarray, face: Any) -> tuple[float, float, float, float] | None:
+    """Clip detector coordinates before slicing: negative ends wrap in NumPy."""
+    try:
+        x1, y1, x2, y2 = map(float, face.bbox)
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return None
+    if not all(map(math.isfinite, (x1, y1, x2, y2))):
+        return None
+    h, w = frame.shape[:2]
+    x1, y1 = max(0.0, x1), max(0.0, y1)
+    x2, y2 = min(float(w), x2), min(float(h), y2)
+    if x2 - x1 <= 1 or y2 - y1 <= 1:
+        return None
+    return x1, y1, x2, y2
+
+
 def measure_face_quality(frame: np.ndarray, face: Any) -> FaceQuality:
     """Estimate if a detected face is sharp, lit, foreground-sized, and centered."""
-    det_score = float(getattr(face, "det_score", 0.75))
-    h, w = frame.shape[:2]
-
     try:
-        x1, y1, x2, y2 = [float(v) for v in face.bbox]
-    except Exception:
+        det_score = float(getattr(face, "det_score", 0.75))
+    except (TypeError, ValueError, OverflowError):
+        return _empty_quality(0.0)
+    if not 0.0 <= det_score <= 1.0:
+        return _empty_quality(0.0)
+    h, w = frame.shape[:2]
+    box = visible_face_box(frame, face)
+    if box is None:
         return _empty_quality(det_score)
-
-    box_w = max(0.0, x2 - x1)
-    box_h = max(0.0, y2 - y1)
-    if box_w <= 1.0 or box_h <= 1.0 or h <= 0 or w <= 0:
-        return _empty_quality(det_score)
-
-    ix1 = max(0, int(round(x1)))
-    iy1 = max(0, int(round(y1)))
-    ix2 = min(w, int(round(x2)))
-    iy2 = min(h, int(round(y2)))
+    x1, y1, x2, y2 = box
+    box_w, box_h = x2 - x1, y2 - y1
+    ix1, iy1, ix2, iy2 = map(round, box)
     roi = frame[iy1:iy2, ix1:ix2]
     if roi.size == 0:
         return _empty_quality(det_score)
@@ -94,7 +107,7 @@ def measure_face_quality(frame: np.ndarray, face: Any) -> FaceQuality:
 
 def _empty_quality(det_score: float) -> FaceQuality:
     return FaceQuality(
-        score=float(det_score) * 0.20,
+        score=0.0,
         det_score=float(det_score),
         sharpness=0.0,
         sharp_score=0.0,

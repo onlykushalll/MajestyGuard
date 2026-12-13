@@ -95,6 +95,7 @@ class Supervisor:
         self._worker_children: set[psutil.Process] = set()
         self._enrollment_process: Optional[subprocess.Popen] = None
         self._resume_after_enrollment: bool = False
+        self._resume_retry_pending = False
         self._clock = clock
         self._identity_probe = identity_probe  # None: the real OS probe
         self._started_at: Optional[float] = None
@@ -112,13 +113,13 @@ class Supervisor:
     def status(self) -> RuntimeStatus:
         if self._enrollment_process is not None and self._enrollment_process.poll() is not None:
             self._enrollment_process = None
-            if self._resume_after_enrollment and self.enrollment_present():
-                self._resume_after_enrollment = False
-                self.start()
+            self._restore_after_enrollment()
         if self._process is None:
             if self._orphan_state() == process_identity.LIVE:
                 return RuntimeStatus.RUNNING  # a daemon from before this Control Center started
-            return RuntimeStatus.PAUSED if load_settings(self._settings_path).paused else RuntimeStatus.STOPPED
+            if load_settings(self._settings_path).paused:
+                return RuntimeStatus.PAUSED
+            return RuntimeStatus.DEGRADED if self._resume_retry_pending else RuntimeStatus.STOPPED
         return RuntimeStatus.RUNNING if self._process.poll() is None else RuntimeStatus.DEGRADED
 
     def enrollment_present(self) -> bool:
@@ -162,6 +163,18 @@ class Supervisor:
     def enrollment_running(self) -> bool:
         return self._enrollment_process is not None and self._enrollment_process.poll() is None
 
+    def _restore_after_enrollment(self, *, launch_failed: bool = False) -> None:
+        if not self._resume_after_enrollment:
+            return
+        self._resume_after_enrollment = False
+        if (not launch_failed and not self.enrollment_present()) or load_settings(self._settings_path).paused:
+            return
+        if not self.start():
+            # The original worker exited cleanly. A failed spawn has no dead
+            # process handle, so keep the restart intent until explicit stop.
+            self._resume_retry_pending = True
+            self._schedule_recovery(self._clock())
+
     def _save_settings(self, settings: RuntimeSettings) -> bool:
         try:
             save_settings(self._settings_path, settings)
@@ -203,11 +216,13 @@ class Supervisor:
         Returns '' (nothing to do), 'waiting' (restart scheduled), 'restarted' or 'gave_up'.
         Never restarts anything the user stopped or paused, and never without an enrollment.
         """
+        if self.enrollment_running():
+            return ""
         process = self._process
-        if process is None:
+        if process is None and not self._resume_retry_pending:
             return ""
         now = self._clock()
-        if process.poll() is None:
+        if process is not None and process.poll() is None:
             if self._started_at is not None and now - self._started_at >= STABLE_AFTER_S:
                 self._crashes.clear()
                 self._gave_up = False
@@ -216,7 +231,7 @@ class Supervisor:
             return ""
         if self._gave_up:
             return "gave_up"
-        if self._noted_dead is not process:
+        if process is not None and self._noted_dead is not process:
             self._noted_dead = process
             self._schedule_recovery(now)
             if self._gave_up:
@@ -307,6 +322,7 @@ class Supervisor:
             log.exception("Could not launch protection worker")
             return False
         self._started_at = self._clock()
+        self._resume_retry_pending = False
         self._startup_token = token
         self._startup_result = None
         return True
@@ -472,6 +488,10 @@ class Supervisor:
         self._process = None
         self._worker_children.clear()
         self._resume_after_enrollment = False
+        self._resume_retry_pending = False
+        self._crashes.clear()
+        self._gave_up = False
+        self._noted_dead = None
         self._last_recovery_at = None
         if state == process_identity.STALE:
             self._clear_lock_state()
@@ -618,8 +638,7 @@ class Supervisor:
             self._enrollment_process = None
             if was_running:
                 # Nothing will ever signal completion; put protection back now.
-                self._resume_after_enrollment = False
-                self.start()
+                self._restore_after_enrollment(launch_failed=True)
             return False
         return True
 

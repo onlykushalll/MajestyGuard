@@ -65,9 +65,9 @@ class Aperture(QWidget):
     artOpacity = pyqtProperty(float, lambda self: self._art_opacity, _set_art_opacity)
 
     def set_protection_art(self, mode, *, skip_intro=False):
-        if self._mini or (self._mode == mode and not (skip_intro and self._intro)):
+        if self._mode == mode and not (skip_intro and self._intro):
             return
-        if skip_intro or mode is None:
+        if self._mini or skip_intro or mode is None:
             self._intro = False
             self._handoff.stop()
         elif mode == "starting":
@@ -131,8 +131,7 @@ class Aperture(QWidget):
     def sync_motion_preference(self):
         if reduced_motion(self):
             self._settle()
-        if not self._mini:
-            self._sync_art()
+        self._sync_art()
 
     def set_reading(self, reading):
         if self._reading == reading:
@@ -165,8 +164,7 @@ class Aperture(QWidget):
 
     def showEvent(self, event):
         super().showEvent(event)
-        if not self._mini:
-            self._sync_art()
+        self._sync_art()
 
     def paintEvent(self, event):
         p = QPainter(self)

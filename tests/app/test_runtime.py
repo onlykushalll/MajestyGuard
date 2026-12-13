@@ -679,6 +679,50 @@ def test_dead_daemon_is_restarted_after_a_short_pause(tmp_path, monkeypatch):
     assert "restarted automatically" in sup.recovery_note()
 
 
+def test_enrollment_does_not_spend_worker_retries(tmp_path, monkeypatch):
+    sup, clock, spawned = _recovering_supervisor(tmp_path, monkeypatch)
+    spawned[-1].returncode = 1
+    (tmp_path / "daemon" / "enroll_continuous.py").touch()
+    enrollment = FakeProcess()
+    monkeypatch.setattr(sup, "_spawn_enrollment", lambda *_: enrollment)
+    assert sup.start_enrollment()
+    for _ in range(10):
+        clock.now += 20
+        assert sup.maintain() == ""
+    assert not sup._crashes and len(spawned) == 1
+    enrollment.returncode = 0
+    assert sup.maintain() == "waiting"
+    clock.now += 3
+    assert sup.maintain() == "restarted"
+    assert len(spawned) == 2
+
+
+@pytest.mark.parametrize("action", ["retry", "pause", "stop"])
+def test_failed_auto_resume_after_enrollment_recovers_unless_cancelled(tmp_path, monkeypatch, action):
+    sup, clock, spawned = _recovering_supervisor(tmp_path, monkeypatch)
+    (tmp_path / "daemon" / "enroll_continuous.py").touch()
+    enrollment = FakeProcess()
+    monkeypatch.setattr(sup, "_spawn_enrollment", lambda *_: enrollment)
+    assert sup.start_enrollment(allow_pause=True)
+    enrollment.returncode = 1  # cancelled; the original profile is still present
+    with monkeypatch.context() as m:
+        def fail_once(*args):
+            raise OSError("transient launch failure")
+        m.setattr(sup, "_spawn", fail_once)
+        assert sup.status() is RuntimeStatus.DEGRADED
+        assert sup.maintain() == "waiting"
+    if action != "retry":
+        assert getattr(sup, action)()
+    clock.now += 3
+    if action == "retry":
+        assert sup.maintain() == "restarted"
+        assert sup.status() is RuntimeStatus.RUNNING
+        assert len(spawned) == 2
+    else:
+        assert sup.maintain() == ""
+        assert len(spawned) == 1
+
+
 def test_transient_spawn_failure_does_not_lose_the_pending_recovery(tmp_path, monkeypatch):
     sup, clock, spawned = _recovering_supervisor(tmp_path, monkeypatch)
     real_spawn = sup._spawn

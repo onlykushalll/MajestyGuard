@@ -37,7 +37,7 @@ from parent_watch import (
     quit_requested,
 )
 from soft_lock import SoftLockOverlay
-from states import get_state, COMMAND_PIPE_NAME, PIPE_NAME
+from states import STATES, get_state, COMMAND_PIPE_NAME, PIPE_NAME
 from verification_feedback import request_verification_with_feedback
 
 log = logging.getLogger("MajestyGuard.UI")
@@ -272,6 +272,7 @@ class PipeReader(threading.Thread):
         self._last_seq: Optional[int] = None
         self._last_generation: Optional[int] = None
         self._pending = b""
+        self._discard_line = False
         self._expected_server_pid = (
             configured_daemon_pid() if expected_server_pid is None else expected_server_pid
         )
@@ -285,6 +286,7 @@ class PipeReader(threading.Thread):
     def reset_stream(self) -> None:
         with self._state_lock:
             self._pending = b""
+            self._discard_line = False
             self._last_state_dict = {}
             self._last_seq = None
             self._last_generation = None
@@ -345,12 +347,18 @@ class PipeReader(threading.Thread):
         """Accept raw pipe bytes; emit one state per complete newline-
         terminated line. A line split across two reads (or a UTF-8 character
         split at a read boundary) is held until its remainder arrives."""
-        self._pending += chunk
-        if len(self._pending) > 65536 and b"\n" not in self._pending:
-            self._pending = b""  # runaway/garbage guard; resync on next line
-            return
-        *lines, self._pending = self._pending.split(b"\n")
+        if self._discard_line:
+            _, separator, chunk = chunk.partition(b"\n")
+            if not separator:
+                return
+            self._discard_line = False
+        *lines, self._pending = (self._pending + chunk).split(b"\n")
+        if len(self._pending) > 65536:
+            self._pending = b""
+            self._discard_line = True
         for line in lines:
+            if len(line) > 65536:
+                continue
             text = line.decode("utf-8", errors="replace").strip()
             if text:
                 self._parse_and_emit(text)
@@ -373,6 +381,17 @@ class PipeReader(threading.Thread):
                 log.warning("Ignoring state payload with non-integer generation: %r", raw[:80])
                 return
 
+            # Only a usable update can advance the stream. Unknown names must
+            # not be converted to the local placeholder state by get_state().
+            name = data.get("state")
+            detail = data.get("detail", "")
+            if not isinstance(name, str) or name not in STATES or not isinstance(detail, str):
+                log.warning("Ignoring update with invalid state or detail")
+                return
+            state = get_state(
+                name, data.get("confidence"), data.get("liveness"),
+                data.get("progress"), data.get("quality"), data.get("face_position"), detail,
+            )
             with self._state_lock:
                 if has_gen:
                     if self._last_generation is not None and gen < self._last_generation:
@@ -392,20 +411,11 @@ class PipeReader(threading.Thread):
                         return
                     self._last_state_dict = data
 
-            state = get_state(
-                data.get("state", "idle"),
-                data.get("confidence"),
-                data.get("liveness"),
-                data.get("progress"),
-                data.get("quality"),
-                data.get("face_position"),
-                data.get("detail", ""),
-            )
             self._sig.state_changed.emit(state)
             log.debug("State: %s", data.get("state"))
         except json.JSONDecodeError as e:
             log.warning("Bad JSON from pipe: %r — %s", raw[:80], e)
-        except (TypeError, ValueError) as e:
+        except (TypeError, ValueError, OverflowError, RecursionError) as e:
             # e.g. a non-numeric metric: drop this one update, keep the pipe.
             log.warning("Unusable state payload %r — %s", raw[:80], e)
 

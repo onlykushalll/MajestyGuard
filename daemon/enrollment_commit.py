@@ -209,7 +209,7 @@ def commit_gallery(
                 if refusal:
                     return CommitOutcome(False, f"precondition_failed:{str(refusal)[:80]}")
             backups = backup_existing([gallery_path, meta_path], protect=protect, is_protected=is_protected)
-            targets = [gallery_path, meta_path]
+            published = []
             pid = os.getpid()
             tmp_gallery = gallery_path.with_name(f"{gallery_path.name}.{pid}.tmp")
             tmp_meta = meta_path.with_name(f"{meta_path.name}.{pid}.tmp")
@@ -225,13 +225,16 @@ def commit_gallery(
                         return CommitOutcome(False, f"encryption_failed:{exc}", backups=backups)
                     payload = raw
                 tmp_gallery.write_bytes(payload)
-                os.replace(tmp_gallery, gallery_path)
-
                 meta_bytes = json.dumps(metadata, indent=2).encode("utf-8")
                 tmp_meta.write_bytes(protect(meta_bytes, META_DESCRIPTION))
+
+                # Stage both encrypted files before either live path changes.
+                # A failed replace leaves its own destination untouched.
+                os.replace(tmp_gallery, gallery_path)
+                published.append(gallery_path)
                 os.replace(tmp_meta, meta_path)
             except Exception as exc:
-                errors = rollback(targets, backups)
+                errors = rollback(published, backups)
                 return CommitOutcome(False, f"write_failed:{exc}", backups=backups,
                                      rollback_errors=errors, rolled_back=not errors)
             finally:

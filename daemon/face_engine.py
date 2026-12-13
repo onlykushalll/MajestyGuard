@@ -187,7 +187,7 @@ except ImportError:
 
 from liveness_detector import LivenessDetector
 from virtual_camera_detector import is_virtual_camera
-from face_quality import measure_face_quality
+from face_quality import measure_face_quality, visible_face_box
 from diagnostic_common import resolve_resource_dir
 
 logger = logging.getLogger("MajestyGuard.CVEngine")
@@ -1277,21 +1277,15 @@ class FaceEngine:
 
     def _select_primary_face(self, frame: np.ndarray, faces: list) -> Optional[object]:
         """
-        Select one centered, high-confidence primary face from raw detections.
-
-        The detector can produce duplicate boxes around one person. Processing
-        only the strongest primary candidate avoids false multi-face states
-        without weakening liveness or recognition checks.
+        Pick a usable face for processing. The live path already checked
+        the raw face count before selecting a candidate.
         """
         if not faces:
             return None
 
-        h, w = frame.shape[:2]
-        frame_area = max(1, h * w)
-        frame_center_x = w / 2.0
-        frame_center_y = h / 2.0
-
-        selected = max(faces, key=lambda face: self._primary_face_candidate_score(frame, face))
+        selected = faces[0] if len(faces) == 1 else max(
+            faces, key=lambda face: self._primary_face_candidate_score(frame, face)
+        )
         return selected if self._primary_face_candidate_score(frame, selected) >= 0.0 else None
 
     def _select_processing_face(self, frame: np.ndarray, faces: list) -> tuple[Optional[object], dict]:
@@ -1621,9 +1615,15 @@ class FaceEngine:
 
     @staticmethod
     def _primary_face_candidate_score(frame: np.ndarray, face) -> float:
+        box = visible_face_box(frame, face)
+        if box is None:
+            return -1.0
+        x1, y1, x2, y2 = box
         try:
-            x1, y1, x2, y2 = [float(v) for v in face.bbox]
-        except Exception:
+            det_score = float(getattr(face, "det_score", 0.75))
+        except (TypeError, ValueError, OverflowError):
+            return -1.0
+        if not 0 <= det_score <= 1:
             return -1.0
 
         h, w = frame.shape[:2]
@@ -1644,7 +1644,6 @@ class FaceEngine:
         center_score = max(0.0, 1.0 - ((dist_x + dist_y) / 2.0))
         contains_center = x1 <= frame_center_x <= x2 and y1 <= frame_center_y <= y2
         center_bonus = 0.15 if contains_center else 0.0
-        det_score = float(getattr(face, "det_score", 0.75))
 
         return (
             det_score * 0.45 +
@@ -1702,7 +1701,7 @@ class FaceEngine:
             face._cached_face_quality = q
             return q.score
         except Exception:
-            return 0.5
+            return 0.0
 
     def _enhance_frame(self, frame: np.ndarray) -> np.ndarray:
         """CLAHE lighting enhancement. Applied only in low-light conditions."""

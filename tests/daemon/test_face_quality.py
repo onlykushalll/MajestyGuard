@@ -1,5 +1,6 @@
 import cv2
 import numpy as np
+import pytest
 
 from face_quality import measure_face_quality
 
@@ -16,6 +17,18 @@ def _checkerboard_frame(value_a=32, value_b=224):
     board = np.where(((xx // 4) + (yy // 4)) % 2 == 0, value_a, value_b).astype(np.uint8)
     frame[40:200, 80:240] = cv2.cvtColor(board, cv2.COLOR_GRAY2BGR)
     return frame
+
+
+@pytest.mark.parametrize("box", [(-110, 10, -5, 170), (20, -90, 200, -1),
+                                 (80, 40, np.inf, 200), (80, 40, 240, np.nan)])
+def test_unusable_face_box_never_measures_unrelated_pixels(box):
+    quality = measure_face_quality(_checkerboard_frame(), FakeFace(box))
+    assert quality.score == quality.height_frac == quality.sharpness == 0
+
+
+def test_partial_box_measures_only_visible_pixels():
+    quality = measure_face_quality(_checkerboard_frame(), FakeFace([80, -100, 240, 60]))
+    assert quality.height_frac == pytest.approx(.25)
 
 
 def test_face_quality_rewards_sharp_faces():

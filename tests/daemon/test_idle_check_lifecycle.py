@@ -60,6 +60,55 @@ def test_idle_owner_probe_is_short_and_separate_from_locked_verification():
     assert daemon_main.SOFT_LOCK_VERIFY_WINDOW_SECONDS == 15.0
 
 
+@pytest.mark.parametrize("origin", ["face", "windows", "quiet"])
+def test_parked_worker_times_from_new_session_not_old_idle(monkeypatch, tmp_path, origin):
+    from session_monitor import SessionEvent
+    monkeypatch.setattr(daemon_main, "_MG_STATE_DIR", tmp_path)
+    now = [100.]
+    monkeypatch.setattr(daemon_main.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(daemon_main, "get_idle_seconds", lambda: 600.)
+    daemon = _bare_daemon()
+    daemon._persistent_idle_loop = True
+    daemon._current_idle_timeout = lambda: 60.
+    daemon._start_idle_probe = Mock()
+    daemon._loop_wake.wait = Mock(return_value=False)
+    if origin == "windows":
+        daemon.state = State.SYSTEM_LOCKED
+        daemon._handle_session_event(SessionEvent.SESSION_UNLOCK)
+    elif origin == "face":
+        daemon.state = State.SOFT_LOCK
+        daemon._clear_soft_lock(confidence=0.93, liveness=0.86)
+    else:
+        daemon._finish_idle_check_owner(confidence=0.93, liveness=0.86)
+    now[0] = 125.
+    assert daemon._handle_persistent_idle_park()
+    daemon._start_idle_probe.assert_not_called()
+    daemon._current_idle_timeout = lambda: 30.
+    now[0] = 131.
+    assert daemon._handle_persistent_idle_park()
+    daemon._start_idle_probe.assert_called_once()
+
+
+@pytest.mark.parametrize("path", ["prefilter", "camera_fault", "scan"])
+def test_main_loop_erases_frames_even_without_face_engine(monkeypatch, path):
+    import numpy as np
+    daemon = _bare_daemon()
+    frame = np.full((12, 16, 3), 127, dtype=np.uint8)
+    daemon._cap = SimpleNamespace(read=lambda: (True, frame))
+    daemon._drain_session_events = daemon._drain_ui_commands = Mock()
+    daemon._mark_verification_phase = Mock()
+    daemon._should_skip_idle_frame = lambda f: path == "prefilter"
+    daemon._tick_guarded = Mock()
+    def observe(f):
+        daemon._stop.set()
+        return path == "camera_fault"
+    daemon._observe_frame_health = observe
+    daemon._loop_wake.wait = Mock()
+    daemon._pace = Mock()
+    daemon._run_loop()
+    assert not frame.any()
+
+
 def test_stalled_probe_open_locks_only_while_idle_and_discards_late_camera(monkeypatch, tmp_path):
     monkeypatch.setattr(daemon_main, "_MG_STATE_DIR", tmp_path)
     monkeypatch.setattr(daemon_main.audit_log, "record", Mock())

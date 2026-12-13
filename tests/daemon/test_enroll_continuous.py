@@ -148,6 +148,14 @@ def test_detector_only_face_is_described_after_quality_gate():
     run.release_observation(obs)
 
 
+@pytest.mark.parametrize("box", [(1, 2, 3), (0, 0, float("nan"), 10), (-300, 0, -1, 100)])
+def test_bad_region_skips_analysis_and_preview_marker(box):
+    an, calls = make_analyzer([good_face(bbox=box)])
+    obs = an.observe(FRAME(), 1.0, 1)
+    assert obs.face_box is None and obs.embedding is None and calls["live"] == 0
+    assert obs.framing == "center"
+
+
 def test_missing_landmarks_means_no_embedding_and_no_liveness():
     face = good_face()
     face.kps = None

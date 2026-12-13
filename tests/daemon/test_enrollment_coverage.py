@@ -259,6 +259,23 @@ def test_bad_framing_blocks_calibration_and_collection(framing, rig):
     assert fresh.frame(framing=framing).reason == framing
 
 
+@pytest.mark.parametrize("vector", [
+    np.zeros(DIM), np.ones((1, DIM)), np.ones(DIM - 1), np.zeros(0), np.full(DIM, np.inf),
+])
+def test_unusable_vectors_do_not_advance_or_break_a_scan(rig, vector):
+    for r in (Rig(), rig):
+        r.frame()
+        assert r.frame(embedding=vector).reason == "no_embedding"
+        assert not r.frame().accepted
+
+
+@pytest.mark.parametrize("field,reason", [
+    ("det", "detection"), ("live", "liveness"), ("quality", "quality"),
+])
+def test_out_of_bounds_scores_are_not_evidence(rig, field, reason):
+    assert rig.frame(**{field: 1.1}).reason == reason
+
+
 def test_other_person_is_rejected_by_identity(rig):
     stranger = ec._unit(np.random.default_rng(1234).standard_normal(DIM)).astype(np.float32)
     fbs = [rig.frame(0.0, 0.0, embedding=stranger.copy()) for _ in range(4)]

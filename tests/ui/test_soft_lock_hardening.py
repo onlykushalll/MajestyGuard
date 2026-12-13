@@ -30,7 +30,6 @@ def qapp():
 def test_capture_protection_enabled_while_locked_and_cleared_on_unlock(qapp, monkeypatch):
     monkeypatch.setattr(soft_lock, "_install_hooks", lambda _o: None)
     monkeypatch.setattr(soft_lock, "_uninstall_hooks", lambda: None)
-    monkeypatch.setattr(soft_lock, "_set_taskbar_visible", lambda _v: None)
     monkeypatch.setattr(soft_lock, "_post_media_command", lambda *_: None)
     monkeypatch.setattr(soft_lock.SoftLockOverlay, "_capture_background", lambda self: None)
 
@@ -189,7 +188,6 @@ def test_virtual_desktop_follower_runs_on_qt_main_thread_not_hook_thread(qapp, m
 
     monkeypatch.setattr(soft_lock, "_install_hooks", lambda _o: None)
     monkeypatch.setattr(soft_lock, "_uninstall_hooks", lambda: None)
-    monkeypatch.setattr(soft_lock, "_set_taskbar_visible", lambda _v: None)
     monkeypatch.setattr(soft_lock, "_post_media_command", lambda *_: None)
     monkeypatch.setattr(soft_lock.SoftLockOverlay, "_capture_background", lambda self: None)
 
@@ -215,7 +213,6 @@ def test_screen_topology_change_rebuilds_backdrop_and_reduced_motion_throttles_t
     monkeypatch.setenv("MG_UI_REDUCE_MOTION", "1")
     monkeypatch.setattr(soft_lock, "_install_hooks", lambda _o: None)
     monkeypatch.setattr(soft_lock, "_uninstall_hooks", lambda: None)
-    monkeypatch.setattr(soft_lock, "_set_taskbar_visible", lambda _v: None)
     monkeypatch.setattr(soft_lock, "_post_media_command", lambda *_: None)
 
     overlay = soft_lock.SoftLockOverlay()
@@ -228,8 +225,18 @@ def test_screen_topology_change_rebuilds_backdrop_and_reduced_motion_throttles_t
 
     overlay._layout_cache = ("stale", None)
     overlay._lens_cache["k"] = "stale"
-    overlay._on_screen_changed()
-    assert rebuilds == ["rebuilt"]
+    from PyQt6.QtCore import QRect
+    timer_id = overlay._timer.timerId()
+    for _ in range(8):
+        overlay._on_screen_changed(QRect(0, 0, 800, 600))
+        overlay.apply_state(get_state("soft_locked"))
+    assert overlay._timer.timerId() == timer_id
+    assert len(overlay._connected_screens) == len(qapp.screens())
+    assert rebuilds == []
     assert overlay._layout_cache is None
     assert overlay._lens_cache == {}
+    qapp.processEvents()
+    assert rebuilds == ["rebuilt"]
+    assert overlay._layout_cache is None or overlay._layout_cache[0] != "stale"
+    assert "k" not in overlay._lens_cache
     overlay.hide()

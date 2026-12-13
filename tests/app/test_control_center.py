@@ -1609,6 +1609,84 @@ def test_tray_timeout_persists_only_confirmed_values_and_rechecks_lock(qapp, tmp
     assert not any(b.isEnabled() for b in view._quick.presets.values())
 
 
+def test_failed_preset_rolls_back_both_views_and_keeps_live_status(qapp, tmp_path):
+    sup = FakeSupervisor(RuntimeStatus.RUNNING)
+    view = ControlCenter(sup, tmp_path / "settings.json")
+    live = view._detail_label.text()
+    view._quick.presets[120].click()
+    assert view._detail_label.text() == live
+    sup.set_idle_timeout = lambda _: False
+    view._quick.presets[300].click()
+    assert view._timeout_input.value() == 120
+    assert [b.property("seconds") for b in view._preset_buttons
+            if b.property("current") == "true"] == [120]
+    assert "could not be saved" in view._quick.note.text()
+    assert view._detail_label.text() == live
+    sup._status = RuntimeStatus.PAUSED
+    view.refresh()
+    assert view._quick.note.text() == view._detail_label.text() != live
+    view._timeout_input.setValue(85)
+    assert "Unsaved" in view.timeout_note_text()
+
+
+def test_tray_open_restores_minimized_window(qapp, tmp_path):
+    view = ControlCenter(FakeSupervisor(RuntimeStatus.RUNNING), tmp_path / "settings.json")
+    view.showMinimized()
+    qapp.processEvents()
+    assert view.isMinimized()
+    view._quick.open_center.click()
+    qapp.processEvents()
+    assert view.isVisible() and not view.isMinimized()
+
+
+def test_feedback_expires_and_never_masks_a_changed_protection_state(qapp, tmp_path, monkeypatch):
+    clock = [180.]
+    monkeypatch.setattr(control_center_module, "monotonic", lambda: clock[0])
+    sup = FakeSupervisor(RuntimeStatus.RUNNING)
+    view = ControlCenter(sup, tmp_path / "settings.json")
+    live = view._detail_label.text()
+    view._result_note(False, "Temporary notice")
+    assert view._quick.note.text() == "Temporary notice"
+    clock[0] += 10.
+    view.refresh()
+    assert view._quick.note.text() == live
+    view._result_note(False, "Temporary notice")
+    sup._status = RuntimeStatus.DEGRADED
+    view.refresh()
+    assert "unexpectedly" in view._quick.note.text()
+    assert not view._action_note
+
+
+def test_action_pin_retry_updates_without_reopening_the_prompt(qapp, tmp_path, monkeypatch):
+    sup = FakeSupervisor(RuntimeStatus.RUNNING)
+    view = ControlCenter(sup, tmp_path / "settings.json")
+    live = view._quick.note.text()
+    assert view._pin.set_pin("780419")
+    remaining = [12]
+    monkeypatch.setattr(view._pin, "wait_seconds", lambda: remaining[0])
+    view._primary_button.click()
+    assert "12s" in view._quick.note.text() and sup.stop_calls == 0
+    remaining[0] = 4
+    view.refresh()
+    assert "4s" in view._quick.note.text()
+    remaining[0] = 0
+    view.refresh()
+    assert view._quick.note.text() == live and not view._pin_retry_note
+
+
+@pytest.mark.parametrize("marker", [b"\xff", b"<b>READY</b>", b"UNLOCKED" + b" " * 4096])
+def test_damaged_status_never_breaks_refresh_or_looks_live(qapp, tmp_path, marker):
+    sup = FakeSupervisor(RuntimeStatus.RUNNING)
+    view = ControlCenter(sup, tmp_path / "settings.json")
+    (tmp_path / "lock_state.txt").write_bytes(marker)
+    view.refresh()
+    assert view._lock_chip.text() == "Unavailable"
+    assert view._stat_camera.text() == "Not reported"
+    (tmp_path / "lock_state.txt").write_bytes(b"VERIFYING\r\n")
+    view.refresh()
+    assert view._lock_chip.text() == "Verifying"
+
+
 def test_appearance_motion_preference_applies_to_tray_and_survives_reopening(qapp, tmp_path, monkeypatch):
     from app.cc_theme import reduced_motion
     monkeypatch.delenv("MG_UI_REDUCE_MOTION", raising=False)

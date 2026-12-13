@@ -29,13 +29,12 @@ def test_relock_cancels_stale_dissolve_and_reinstalls_hooks(monkeypatch, qapp):
     calls: list[str] = []
     monkeypatch.setattr(soft_lock, "_install_hooks", lambda _overlay: calls.append("install"))
     monkeypatch.setattr(soft_lock, "_uninstall_hooks", lambda: calls.append("uninstall"))
-    monkeypatch.setattr(soft_lock, "_set_taskbar_visible", lambda visible: calls.append(f"taskbar:{visible}"))
     monkeypatch.setattr(soft_lock, "_post_media_command", lambda *_: None)
 
     overlay = soft_lock.SoftLockOverlay()
     overlay.apply_state(get_state("soft_locked"))
     overlay.apply_state(get_state("active"))
-    assert calls[:4] == ["install", "taskbar:False", "uninstall", "taskbar:True"]
+    assert calls == ["install", "uninstall"]
     calls_after_first_dissolve = list(calls)
     overlay.dissolve()
     assert calls == calls_after_first_dissolve
@@ -45,13 +44,43 @@ def test_relock_cancels_stale_dissolve_and_reinstalls_hooks(monkeypatch, qapp):
 
     assert overlay._lock_generation != old_generation
     assert calls.count("install") == 2
-    assert calls[-1] == "taskbar:False"
+    assert calls[-1] == "install"
 
     overlay._hide_after_dissolve()
 
     assert overlay.isVisible()
     assert calls.count("uninstall") == 1
     overlay.hide()
+
+
+def test_parked_updates_never_touch_input_or_raise_the_screen(qapp, monkeypatch):
+    from PyQt6.QtGui import QCloseEvent
+
+    calls = []
+    overlay = soft_lock.SoftLockOverlay()
+    monkeypatch.setattr(soft_lock, "_uninstall_hooks", lambda: calls.append("uninstall"))
+    monkeypatch.setattr(overlay, "_show_locked_surface", lambda: calls.append("raise"))
+    for name in ("idle", "idle_detected", "scanning", "active", "idle"):
+        overlay.apply_state(get_state(name))
+    overlay.closeEvent(QCloseEvent())
+    assert not calls and not overlay.isVisible()
+    assert not overlay._timer.isActive()
+
+
+def test_overlay_covers_full_virtual_geometry_without_changing_shell_windows(qapp, monkeypatch):
+    from types import SimpleNamespace
+    from PyQt6.QtCore import QRect
+
+    overlay = soft_lock.SoftLockOverlay()
+    desktop = QRect(-1280, -320, 3200, 1400)
+    primary = SimpleNamespace(virtualGeometry=lambda: desktop, geometry=lambda: QRect(0, 0, 1920, 1080))
+    monkeypatch.setattr(soft_lock.QGuiApplication, "primaryScreen", lambda: primary)
+    overlay._fit_virtual_screen()
+    assert overlay.geometry() == desktop
+    assert overlay._hud_rect() == QRect(1280, 320, 1920, 1080)
+    for path in ("ui/soft_lock.py", "daemon/main.py"):
+        source = (ROOT / path).read_text(encoding="utf-8")
+        assert "Shell_TrayWnd" not in source and "TaskManagerWindow" not in source
 
 
 @pytest.mark.parametrize("accepted", [False, True])
@@ -91,7 +120,6 @@ def test_windows_request_keeps_screen_guarded_until_observed(monkeypatch, qapp, 
 def test_lock_destination_only_requests_on_entry(monkeypatch, qapp, strict):
     requests = []
     monkeypatch.setattr(soft_lock, "_install_hooks", lambda *_: None)
-    monkeypatch.setattr(soft_lock, "_set_taskbar_visible", lambda *_: None)
     monkeypatch.setattr(soft_lock, "_apply_background_activity", lambda: None)
     overlay = soft_lock.SoftLockOverlay(signin_on_overlay=strict)
     monkeypatch.setattr(overlay, "_use_windows_lock", lambda: requests.append(1))
@@ -137,7 +165,6 @@ def test_windows_handoff_holds_verification_until_daemon_returns(qapp):
 
 def test_overlay_clears_glass_buffers_once_dissolved(monkeypatch, qapp):
     monkeypatch.setattr(soft_lock, "_uninstall_hooks", lambda: None)
-    monkeypatch.setattr(soft_lock, "_set_taskbar_visible", lambda *_: None)
     overlay = soft_lock.SoftLockOverlay()
     overlay._lens_src = object()
     overlay._lens_cache["lens"] = object()
@@ -154,7 +181,6 @@ def test_lock_entry_respects_media_choice_and_never_repeats_the_command(tmp_path
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     calls = []
     monkeypatch.setattr(soft_lock, "_install_hooks", lambda *_: None)
-    monkeypatch.setattr(soft_lock, "_set_taskbar_visible", lambda *_: None)
     monkeypatch.setattr(soft_lock, "_post_media_command", calls.append)
     overlay = soft_lock.SoftLockOverlay()
     try:

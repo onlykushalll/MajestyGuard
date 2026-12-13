@@ -33,7 +33,6 @@ def hook_calls(monkeypatch):
     calls: list[str] = []
     monkeypatch.setattr(soft_lock, "_install_hooks", lambda _overlay: calls.append("install"))
     monkeypatch.setattr(soft_lock, "_uninstall_hooks", lambda: calls.append("uninstall"))
-    monkeypatch.setattr(soft_lock, "_set_taskbar_visible", lambda visible: calls.append(f"taskbar:{visible}"))
     monkeypatch.setattr(soft_lock, "_post_media_command", lambda *_: None)
     return calls
 
@@ -56,7 +55,7 @@ def test_repeated_active_during_dissolve_does_not_relock(qapp, hook_calls):
 
     assert overlay._lock_generation == generation, "a repeated active must not bump the lock generation"
     assert hook_calls.count("install") == installs, "input hooks were reinstalled during an unlock"
-    assert hook_calls[-1] == "taskbar:True", "the taskbar was hidden again during an unlock"
+    assert hook_calls == ["install", "uninstall"]
     assert overlay._dissolve_anim.state() == QAbstractAnimation.State.Running, "the dissolve was cancelled"
     overlay.hide()
 
@@ -71,7 +70,7 @@ def test_repeated_lock_state_still_reasserts_lock_ownership(qapp, hook_calls):
 
     assert overlay._lock_generation == generation
     assert hook_calls.count("install") == 2
-    assert hook_calls[-1] == "taskbar:False"
+    assert hook_calls[-1] == "install"
     overlay.hide()
 
 

@@ -23,6 +23,7 @@ _MANUAL_LOCK_HOTKEY_ID = 1
 _MANUAL_LOCK_MODIFIERS = 0x0002 | 0x0004  # Ctrl + Shift
 _MOD_NOREPEAT = 0x4000
 _MANUAL_LOCK_KEY = ord("L")
+_SHORTCUT_RETRY_SECONDS = 15.0
 WTS_SESSION_LOGON = 0x5
 WTS_SESSION_LOGOFF = 0x6
 WTS_SESSION_LOCK = 0x7
@@ -93,6 +94,7 @@ class SessionMonitor:
         probe: Callable[[], Optional[bool]] = None,
         *,
         manual_lock_hotkey: bool = False,
+        on_shortcut_status: Optional[Callable[[str], None]] = None,
     ):
         self._callback = callback
         self._probe = probe if probe is not None else windows_session_locked
@@ -104,6 +106,9 @@ class SessionMonitor:
         self._hwnd: Optional[int] = None
         self._manual_lock_hotkey = manual_lock_hotkey
         self._manual_lock_registered = False
+        self._on_shortcut_status = on_shortcut_status
+        self._shortcut_status = None
+        self._shortcut_retry_at = 0.0
         self.available = False
 
     def start(self) -> bool:
@@ -152,6 +157,7 @@ class SessionMonitor:
         except Exception as exc:
             self.available = False
             log.warning("Windows session monitor unavailable: %s", exc)
+            self._report_shortcut("unavailable")
             return False
         retry = False
 
@@ -193,6 +199,8 @@ class SessionMonitor:
                     break
                 if not win32gui.IsWindow(self._hwnd):
                     raise RuntimeError("session monitor window was destroyed")
+                if self._manual_lock_hotkey and not self._manual_lock_registered:
+                    self._register_manual_lock_hotkey(win32gui)
                 if self._lock_inferred and time.monotonic() - self._last_recheck >= 3.0:
                     self._last_recheck = time.monotonic()
                     self.recheck_inferred_lock()
@@ -203,6 +211,8 @@ class SessionMonitor:
             log.warning("Windows session monitor stopped unexpectedly: %s", exc)
         finally:
             self.available = False
+            if retry and not self._stop.is_set():
+                self._report_shortcut("restarting")
             if self._hwnd:
                 self._unregister_manual_lock_hotkey(win32gui)
                 if registered:
@@ -222,16 +232,32 @@ class SessionMonitor:
                     pass
         return retry
 
+    def _report_shortcut(self, status: str) -> None:
+        if not self._manual_lock_hotkey or self._shortcut_status == status:
+            return
+        self._shortcut_status = status
+        if self._on_shortcut_status is not None:
+            try:
+                self._on_shortcut_status(status)
+            except OSError:
+                log.debug("Could not report the shortcut status", exc_info=True)
+
     def _register_manual_lock_hotkey(self, win32gui) -> None:
-        if not self._manual_lock_hotkey:
+        if (not self._manual_lock_hotkey or self._manual_lock_registered
+                or self._stop.is_set() or time.monotonic() < self._shortcut_retry_at):
             return
         try:
             win32gui.RegisterHotKey(self._hwnd, _MANUAL_LOCK_HOTKEY_ID,
                                     _MANUAL_LOCK_MODIFIERS | _MOD_NOREPEAT, _MANUAL_LOCK_KEY)
         except Exception as exc:
-            log.warning("Privacy lock shortcut Ctrl+Shift+L unavailable: %s", exc)
+            self._shortcut_retry_at = time.monotonic() + _SHORTCUT_RETRY_SECONDS
+            if self._shortcut_status != "unavailable":
+                log.warning("Privacy lock shortcut Ctrl+Shift+L unavailable: %s", exc)
+            self._report_shortcut("unavailable")
         else:
+            self._shortcut_retry_at = 0.0
             self._manual_lock_registered = True
+            self._report_shortcut("ready")
 
     def _unregister_manual_lock_hotkey(self, win32gui) -> None:
         if not self._manual_lock_registered:

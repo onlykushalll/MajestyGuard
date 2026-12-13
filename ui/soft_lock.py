@@ -84,7 +84,6 @@ _OVERLAY_INPUT_EVENTS = frozenset({
 
 WH_KEYBOARD_LL = 13
 WH_MOUSE_LL = 14
-WM_CLOSE = 0x0010
 WM_KEYDOWN = 0x0100
 WM_KEYUP = 0x0101
 WM_SYSKEYDOWN = 0x0104
@@ -527,7 +526,6 @@ def _hook_thread_func():
         _hooks_ready.set()
 
     msg = ctypes.wintypes.MSG()
-    _last_taskmgr_check = 0.0
     _last_hook_refresh = _time.monotonic()
     try:
         while not _hook_thread_stop:
@@ -539,15 +537,6 @@ def _hook_thread_func():
             else:
                 _time.sleep(0.01)
             now = _time.monotonic()
-            if _overlay_locked and (now - _last_taskmgr_check) >= 0.4:
-                _last_taskmgr_check = now
-                try:
-                    hwnd_taskmgr = ctypes.windll.user32.FindWindowW("TaskManagerWindow", None)
-                    if hwnd_taskmgr:
-                        ctypes.windll.user32.PostMessageW(hwnd_taskmgr, WM_CLOSE, 0, 0)
-                except Exception:
-                    pass
-
             if _overlay_locked and not _hook_thread_stop and (now - _last_hook_refresh) >= 5.0:
                 _last_hook_refresh = now
                 with _hook_lock:
@@ -667,6 +656,8 @@ def _install_hooks(overlay=None) -> None:
 def _uninstall_hooks() -> None:
     global _kb_hook_id, _kb_callback_ref, _mouse_hook_id, _mouse_callback_ref
     global _overlay_locked, _mouse_locked, _hook_thread_stop, _hook_thread, _active_overlay
+    if not (_overlay_locked or _mouse_locked or _hook_thread or _kb_hook_id or _mouse_hook_id):
+        return
     _overlay_locked = False
     _mouse_locked = False
     _active_overlay = None
@@ -725,25 +716,8 @@ _install_keyboard_hook = _install_hooks
 _uninstall_keyboard_hook = _uninstall_hooks
 
 
-def _set_taskbar_visible(visible: bool) -> None:
-    """Show/hide the taskbar. Defense-in-depth alongside the fullscreen overlay —
-    the overlay already covers it, but actually hiding it prevents any edge-case
-    flash (e.g. during opacity animation) and matches what the function name
-    promises, rather than being a silent no-op."""
-    try:
-        user32 = ctypes.windll.user32
-        cmd = 5 if visible else 0  # SW_SHOW / SW_HIDE
-        for cls in ("Shell_TrayWnd", "Shell_SecondaryTrayWnd"):
-            hwnd = user32.FindWindowW(cls, None)
-            if hwnd:
-                user32.ShowWindow(hwnd, cmd)
-    except Exception:
-        pass
-
-
 def _atexit_release_all():
     _uninstall_hooks()
-    _set_taskbar_visible(True)
 
 
 atexit.register(_atexit_release_all)
@@ -799,7 +773,7 @@ class SoftLockOverlay(QWidget):
         self._desktop_follower_init_attempted = False
         self._last_desktop_check = 0.0
         self._last_reduced_paint_sec = -1
-        self._connected_screens: set[int] = set()
+        self._connected_screens = {}
 
         self._setup_window()
         self._setup_motion()
@@ -810,27 +784,34 @@ class SoftLockOverlay(QWidget):
             app.screenAdded.connect(self._on_screen_changed)
             app.screenRemoved.connect(self._on_screen_changed)
             app.primaryScreenChanged.connect(self._on_screen_changed)
-            self._connect_screen_signals(QGuiApplication.primaryScreen())
+            self._connect_screen_signals()
 
-    def _connect_screen_signals(self, screen) -> None:
-        if screen is None or id(screen) in self._connected_screens:
-            return
-        self._connected_screens.add(id(screen))
-        if hasattr(screen, "geometryChanged"):
-            screen.geometryChanged.connect(self._on_screen_changed)
-        if hasattr(screen, "virtualGeometryChanged"):
-            screen.virtualGeometryChanged.connect(self._on_screen_changed)
+    def _connect_screen_signals(self) -> None:
+        # Geometry signals pass a QRect, not a screen. Enumerate the current
+        # screens so removed devices and temporary rectangles cannot accumulate.
+        screens = {id(screen): screen for screen in QGuiApplication.screens()}
+        for key, screen in screens.items():
+            if key not in self._connected_screens:
+                screen.geometryChanged.connect(self._on_screen_changed)
+                screen.virtualGeometryChanged.connect(self._on_screen_changed)
+        self._connected_screens = screens
 
     def _on_screen_changed(self, *args) -> None:
-        if args:
-            self._connect_screen_signals(args[0])
-        self._connect_screen_signals(QGuiApplication.primaryScreen())
+        self._connect_screen_signals()
         self._fit_virtual_screen()
         self._layout_cache = None
         self._lens_cache.clear()
         if self.isVisible() and self._state.name in _LOCK_NAMES:
-            self._capture_background()
+            self._schedule_backdrop()
             self.update()
+
+    def _schedule_backdrop(self):
+        if not self._backdrop_timer.isActive():
+            self._backdrop_timer.start(0)
+
+    def _render_if_locked(self):
+        if self.isVisible() and self._state.name in _LOCK_NAMES:
+            self._capture_background()
 
     def _setup_window(self) -> None:
         self.setWindowFlags(
@@ -845,6 +826,8 @@ class SoftLockOverlay(QWidget):
         self.setCursor(Qt.CursorShape.ArrowCursor)
 
     def _setup_motion(self) -> None:
+        self._backdrop_timer = QTimer(self, singleShot=True)
+        self._backdrop_timer.timeout.connect(self._render_if_locked)
         self._timer = QTimer(self)
         self._timer.setInterval(250 if self._reduce_motion else 33)
         self._timer.timeout.connect(self._tick)
@@ -858,6 +841,8 @@ class SoftLockOverlay(QWidget):
         self._dissolve_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
 
     def _fit_virtual_screen(self) -> None:
+        # Cover the full desktop, including the taskbar area, with our own
+        # window. Never change the visibility of Explorer or other apps.
         screen = QGuiApplication.primaryScreen()
         if screen is None:
             return
@@ -993,9 +978,8 @@ class SoftLockOverlay(QWidget):
                 self.raise_()
                 self.activateWindow()
                 self.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
-                self._timer.start()
                 self._animate_opacity(0.0, 1.0)
-                QTimer.singleShot(0, self._capture_background)
+                self._schedule_backdrop()
 
                 self._lock_shown_at = time.monotonic()
                 self._state_changed_at = self._lock_shown_at
@@ -1012,13 +996,8 @@ class SoftLockOverlay(QWidget):
             self.update()
             return
 
-        if state.name not in _LOCK_NAMES:
-            if self.isVisible():
-                self.dissolve()
-            else:
-                self._set_capture_protection(False)
-                _uninstall_hooks()
-                _set_taskbar_visible(True)
+        if self.isVisible() or was_locked:
+            self.dissolve()
 
     def _resume_lock_state(self, *, new_lock: bool) -> None:
         """Cancel an obsolete unlock animation and restore lock ownership."""
@@ -1029,10 +1008,10 @@ class SoftLockOverlay(QWidget):
             self._dissolve_anim.stop()
             self._animate_opacity(self._opacity_value, 1.0)
             if self._background.isNull():
-                QTimer.singleShot(0, self._capture_background)
-        self._timer.start()
+                self._schedule_backdrop()
+        if not self._timer.isActive():
+            self._timer.start()
         _install_hooks(self)
-        _set_taskbar_visible(False)
         if self.isVisible():
             self._set_capture_protection(True)
         if new_lock:
@@ -1217,15 +1196,15 @@ class SoftLockOverlay(QWidget):
         # The unlock decision is already final by the time this runs. Restore
         # desktop ownership before the visual exit, then let the glass fade as
         # a purely cosmetic last step.
+        self._backdrop_timer.stop()
         self._set_capture_protection(False)
         if not self.isVisible():
+            self._timer.stop()
             _uninstall_hooks()
-            _set_taskbar_visible(True)
             return
         if self._dissolve_anim.state() != QAbstractAnimation.State.Stopped:
             return
         _uninstall_hooks()
-        _set_taskbar_visible(True)
         self._fade.stop()  # avoid competing writers if a fast check ends mid-entry
         self._dissolve_generation = self._lock_generation
         self._dissolve_anim.setStartValue(self._opacity_value)
@@ -1252,8 +1231,6 @@ class SoftLockOverlay(QWidget):
         self._lock_shown_at = None
         self.setWindowOpacity(1.0)  # reset for next show
         self._set_capture_protection(False)
-        _uninstall_hooks()
-        _set_taskbar_visible(True)
 
     def _animate_opacity(self, start: float, end: float) -> None:
         self._fade.stop()
@@ -1262,9 +1239,9 @@ class SoftLockOverlay(QWidget):
         self._fade.start()
 
     def _tick(self) -> None:
-        if not self._reduce_motion:
-            self._phase = (self._phase + 0.012) % 1.0
         now = time.monotonic()
+        if not self._reduce_motion and self._lock_shown_at is not None:
+            self._phase = ((now - self._lock_shown_at) / 2.75) % 1.0
         due_win32 = (now - getattr(self, "_last_win32_reassert_at", 0.0)) >= 0.22
 
         if _mouse_locked and due_win32:
@@ -1272,7 +1249,6 @@ class SoftLockOverlay(QWidget):
 
         if _overlay_locked and due_win32:
             self._last_win32_reassert_at = now
-            _set_taskbar_visible(False)
             self._set_capture_protection(True)
             self._force_topmost()
             self.raise_()
@@ -1669,12 +1645,15 @@ class SoftLockOverlay(QWidget):
         return _layout.status_label(self._state.name)
 
 
+    def can_request_verification(self) -> bool:
+        return (self._state.name in {"locked_passive", "soft_locked", "social_lock", "camera_fault"}
+                and not self._state.windows_handoff_pending
+                and time.monotonic() >= self._windows_lock_retry_at)
+
     def _request_verification(self, source: str) -> None:
-        if self._state.windows_handoff_pending or time.monotonic() < self._windows_lock_retry_at:
+        if not self.can_request_verification():
             return
         self._mark_key("SPACE")
-        if self._state.name not in {"locked_passive", "soft_locked", "social_lock", "camera_fault"}:
-            return
         if self._on_verify_requested is not None:
             self._on_verify_requested(source)
 
@@ -1720,6 +1699,8 @@ class SoftLockOverlay(QWidget):
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
         if self._allow_close:
+            self._backdrop_timer.stop()
+            self._timer.stop()
             self._set_capture_protection(False)
             if self._desktop_follower is not None:
                 try:
@@ -1729,8 +1710,10 @@ class SoftLockOverlay(QWidget):
                 finally:
                     self._desktop_follower = None
             _uninstall_hooks()
-            _set_taskbar_visible(True)
             event.accept()
+        elif self._state.name not in _LOCK_NAMES:
+            # A close request while parked must not raise an empty shield.
+            event.ignore()
         else:
             event.ignore()
             self._show_locked_surface()

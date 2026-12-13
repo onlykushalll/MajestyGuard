@@ -351,6 +351,7 @@ class MajestyGuardDaemon:
         self._control_ready = False
         self._attempts = VerificationAttempts(audit_log.record)
         self._idle_probe_starting = False
+        self._camera_busy = False
         self._stop = threading.Event()
         self._loop_wake = threading.Event()
         self._whcdf_stop = threading.Event()
@@ -365,6 +366,7 @@ class MajestyGuardDaemon:
         self._control_server: Optional[ShutdownServer] = None
         self.session_monitor = SessionMonitor(
             self._queue_session_event, manual_lock_hotkey=IDLE_CHECK_MODE and PERSISTENT_IDLE_LOOP,
+            on_shortcut_status=self._report_shortcut_status,
         )
         self._session_events: "queue.Queue[SessionEvent]" = queue.Queue()
         self._ui_commands: "queue.Queue[tuple[str, str]]" = queue.Queue()
@@ -417,7 +419,9 @@ class MajestyGuardDaemon:
             # A restarted worker is not still running its predecessor's probe.
             path = _MG_STATE_DIR / "lock_state.txt"
             try:
-                if path.read_text(encoding="utf-8").strip() == "VERIFYING":
+                with path.open("rb") as handle:
+                    marker = handle.read(33)
+                if len(marker) <= 32 and marker.strip() == b"VERIFYING":
                     self._publish_lock_marker("UNLOCKED")
             except OSError:
                 pass
@@ -446,8 +450,6 @@ class MajestyGuardDaemon:
             except OSError:
                 pass
             self.ipc.broadcast_state("locked_passive", detail="Force lock startup")
-        elif self._idle_check_mode:
-            self.ipc.broadcast_state("idle")
         else:
             self.ipc.broadcast_state("idle")
         self.session_monitor.start()
@@ -490,10 +492,15 @@ class MajestyGuardDaemon:
         else:
             t_warm = warm()
             if getattr(self, "_persistent_idle_loop", False):
-                self._set_idle_check_phase("WAITING_FOR_IDLE")
+                with self._state_gate().lock:
+                    if self.state is State.IDLE:
+                        self._set_idle_check_phase("WAITING_FOR_IDLE")
+                        log.info("Persistent idle-guard ready: camera parked until system idle >= %.1fs",
+                                 self._current_idle_timeout())
+                    elif self.state is State.SOFT_LOCK:
+                        self._set_idle_check_phase("LOCKED")
+                        log.info("Persistent idle-guard ready: locked, camera parked until verification")
                 self._write_camera_health_snapshot()
-                log.info("Persistent idle-guard ready: camera parked until system idle >= %.1fs",
-                         self._current_idle_timeout())
             elif self._should_open_camera_on_start():
                 open_begin = time.perf_counter()
                 self._open_camera()
@@ -990,14 +997,50 @@ class MajestyGuardDaemon:
             epoch = gate.epoch
         self._open_camera(max_attempts=1, retry_delay_s=0, expected_epoch=epoch)
 
+    def _camera_call(self, fn, *args, epoch=None, must_run=False):
+        """Allow the shortcut to commit while the loop is blocked in native code.
+
+        Only wrap the blocking call, never the state transition that consumes
+        its result. Inference results are revalidated against the frame epoch.
+        """
+        gate = self._state_gate()
+        with gate.lock:
+            if epoch is None:
+                epoch = getattr(self, "_tick_token", None)
+            if not must_run and epoch is not None and gate.is_stale(epoch, self._pending_session_count()):
+                return None
+            self._camera_busy = True
+        try:
+            return fn(*args)
+        finally:
+            with gate.lock:
+                self._camera_busy = False
+
     def _release_camera(self) -> None:
         cap, self._cap = self._cap, None
         if cap is not None:
-            release_capture(cap)
+            self._camera_call(release_capture, cap, must_run=True)
             self._write_camera_health_snapshot()
 
+    @staticmethod
+    def _report_shortcut_status(status: str) -> None:
+        token = os.environ.get("MG_STARTUP_TOKEN", "")
+        if len(token) == 32 and all(c in "0123456789abcdef" for c in token):
+            _atomic_write_file(_MG_STATE_DIR / "shortcut.status", f"{token} {status}")
+
     def _queue_session_event(self, event: SessionEvent) -> None:
-        self._session_events.put(event)
+        with self._state_gate().lock:
+            if event is SessionEvent.MANUAL_PRIVACY_LOCK:
+                # Don't wait behind model warmup or a blocking camera driver. Only
+                # the loop may release its camera; it discards the old epoch first.
+                busy = (not getattr(self, "_control_ready", True)
+                        or getattr(self, "_idle_probe_starting", False)
+                        or getattr(self, "_camera_busy", False))
+                if busy and self._session_events.empty():
+                    self._lock_from_shortcut(release_camera=False)
+                    self._loop_wake.set()
+                    return
+            self._session_events.put(event)
         self._loop_wake.set()
 
     def _queue_ui_command(self, command: str, detail: str) -> None:
@@ -1034,13 +1077,15 @@ class MajestyGuardDaemon:
             self._loop_stall_guard = guard
         return guard
 
+    def _pending_session_count(self) -> int:
+        return self._session_events.qsize() if hasattr(self, "_session_events") else 0
+
     def _discard_stale_result(self) -> bool:
         """True when the frame result in hand predates a newer lock decision and must be dropped."""
         token = getattr(self, "_tick_token", None)
         if token is None:
             return False
-        queued = self._session_events.qsize() if hasattr(self, "_session_events") else 0
-        if self._state_gate().is_stale(token, queued):
+        if self._state_gate().is_stale(token, self._pending_session_count()):
             log.info("Dropping stale frame result (state changed or urgent request pending)")
             return True
         return False
@@ -1148,7 +1193,7 @@ class MajestyGuardDaemon:
             getattr(event, "value", event),
         )
 
-    def _lock_from_shortcut(self) -> None:
+    def _lock_from_shortcut(self, *, release_camera: bool = True) -> None:
         gate = self._state_gate()
         with gate.lock:
             if (self._stop.is_set() or getattr(self, "_windows_lock_exit_pending", False)
@@ -1162,7 +1207,8 @@ class MajestyGuardDaemon:
                 return
             gate.bump()
             self._enter_soft_lock_locked("manual_lock")
-        self._release_camera()
+        if release_camera:
+            self._release_camera()
 
     def _handle_ui_command(self, command: str, detail: str) -> None:
         if command == "emergency_lock":
@@ -1378,19 +1424,7 @@ class MajestyGuardDaemon:
         except Exception as e:
             log.warning("[Teardown] Failed to broadcast exit: %s", e)
 
-        # 2. Restore taskbar visibility (SW_SHOW) just in case
-        try:
-            hwnd = ctypes.windll.user32.FindWindowW("Shell_TrayWnd", None)
-            if hwnd:
-                ctypes.windll.user32.ShowWindow(hwnd, 5)
-            hwnd2 = ctypes.windll.user32.FindWindowW("Shell_SecondaryTrayWnd", None)
-            if hwnd2:
-                ctypes.windll.user32.ShowWindow(hwnd2, 5)
-            log.info("[Teardown] Taskbar restored")
-        except Exception as e:
-            log.error("[Teardown] Taskbar restore failed: %s", e)
-
-        # 3. Clear FaceState
+        # The overlay covers the screen without modifying Explorer.
         log.info("[Teardown] Clearing FaceState")
         try:
             FaceState.clear()
@@ -1524,7 +1558,17 @@ class MajestyGuardDaemon:
                     continue
             self._mark_verification_phase("camera_ready")
             capture_start = time.perf_counter() if os.environ.get("MG_PROFILE_PIPELINE") == "1" else None
-            frame = read_bgr_frame(self._cap)
+            gate = self._state_gate()
+            with gate.lock:
+                if self._is_soft_lock_passive() or self.state in (State.SHUTTING_DOWN, State.SYSTEM_LOCKED):
+                    continue
+                read_epoch = gate.epoch
+            frame = self._camera_call(read_bgr_frame, self._cap, epoch=read_epoch)
+            if gate.is_stale(read_epoch, self._pending_session_count()):
+                if frame is not None:
+                    frame.fill(0)
+                    del frame
+                continue
             if capture_start is not None:
                 log.info("[PipelineTiming] camera_read_ms=%.2f", (time.perf_counter() - capture_start) * 1000)
             if frame is None:
@@ -1763,7 +1807,7 @@ class MajestyGuardDaemon:
         proc = getattr(self, "_overlay_proc", None)
         if proc is None or proc.poll() is not None:
             return
-        # Ask the UI to leave through its normal shutdown (restores taskbar, cursor clip,
+        # Ask the UI to leave through its normal shutdown (restores cursor clip,
         # hooks, gestures). terminate() skips all of that, so it is only the fallback.
         # The authenticated pipe carries the request that works while the lock overlay is
         # up; the flag file is only honoured by a UI that is not locking the screen.
@@ -1918,7 +1962,7 @@ class MajestyGuardDaemon:
         self._enter_camera_fault()
 
     def _tick_idle(self, frame: np.ndarray) -> None:
-        detected = self.presence.has_face(frame)
+        detected = self._camera_call(self.presence.has_face, frame)
         with self._state_gate().lock:
             if self.state != State.IDLE or self._discard_stale_result():
                 return
@@ -1977,7 +2021,7 @@ class MajestyGuardDaemon:
         return True
 
     def _tick_scanning(self, frame: np.ndarray, frame_no: int) -> None:
-        result = self._require_face_engine().process_frame(frame)
+        result = self._camera_call(self._require_face_engine().process_frame, frame)
         if self._discard_stale_result() or self._deny_shared_frame(result):
             return
         self._note_attempt_frame(result)
@@ -2012,7 +2056,7 @@ class MajestyGuardDaemon:
         liveness_ok = result.liveness_score >= LIVENESS_THRESHOLD
 
         if score >= RECOGNITION_THRESHOLD and liveness_ok and not getattr(result, "replay_suspected", False):
-            log.info("STATE: SCANNING -> ACTIVE (score=%.3f, liveness=%.3f)",
+            log.debug("Scanning: owner candidate (score=%.3f, liveness=%.3f)",
                      score, result.liveness_score)
             self._finish_idle_check_owner(
                 confidence=self._presence_confidence(result),
@@ -2035,8 +2079,8 @@ class MajestyGuardDaemon:
                 SCANNING_FAST_OWNER_CONFIRM_FRAMES,
             )
             if self._scanning_owner_candidate_frames >= SCANNING_FAST_OWNER_CONFIRM_FRAMES:
-                log.info(
-                    "STATE: SCANNING -> ACTIVE (fast owner consensus score=%.3f, liveness=%.3f)",
+                log.debug(
+                    "Scanning: fast owner consensus candidate (score=%.3f, liveness=%.3f)",
                     score,
                     result.liveness_score,
                 )
@@ -2104,7 +2148,7 @@ class MajestyGuardDaemon:
         )
 
     def _tick_active(self, frame: np.ndarray, frame_no: int) -> None:
-        result = self._require_face_engine().process_frame(frame)
+        result = self._camera_call(self._require_face_engine().process_frame, frame)
         if self._discard_stale_result() or self._deny_shared_frame(result):
             return
         self._broadcast_detection_result(result)

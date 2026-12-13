@@ -31,7 +31,6 @@ def test_capture_never_grabs_the_screen(qapp, monkeypatch):
 
     monkeypatch.setattr(soft_lock, "_install_hooks", lambda _o: None)
     monkeypatch.setattr(soft_lock, "_uninstall_hooks", lambda: None)
-    monkeypatch.setattr(soft_lock, "_set_taskbar_visible", lambda _v: None)
     monkeypatch.setattr(soft_lock, "_post_media_command", lambda *_: None)
     monkeypatch.setattr(QScreen, "grabWindow", boom, raising=False)
     overlay = soft_lock.SoftLockOverlay()

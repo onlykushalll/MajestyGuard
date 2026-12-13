@@ -67,6 +67,11 @@ REASON_TEXT = {
     "move_closer": "Move a little closer",
     "move_back": "Move back a little",
     "center": "Center your face in the circle",
+    "pose": "Keep both eyes and your mouth in view",
+    "shift_left": "Move a little to your left",
+    "shift_right": "Move a little to your right",
+    "shift_down": "Move a little lower",
+    "shift_up": "Sit a little higher",
     "identity_mismatch": "Please keep to one person",
     "hold_still": "Hold still for a moment",
     "identity_unstable": "Hold still, starting again",
@@ -82,6 +87,12 @@ REASON_TEXT = {
     "blur": "Pause briefly so the camera can focus",
     "chin_level": "Keep your chin level as you turn",
     "face_forward": "Face forward as you move your chin",
+}
+
+_RECOVER_VIEW = {
+    "shift_left", "shift_right", "shift_up", "shift_down", "move_back", "move_closer",
+    "center", "pose", "multiple_faces", "no_face", "too_dark", "too_bright", "blur",
+    "identity_mismatch", "duplicate_frame",
 }
 
 _BLUE = QColor(127, 178, 255)
@@ -150,7 +161,7 @@ class CoverageRing(QWidget):
         self._progress = float(fb.progress)
         self._shown_progress = min(self._shown_progress, self._progress)
         self._calibration = float(getattr(fb, "calibration", 0.0))
-        target = getattr(fb, "target", None)
+        target = None if getattr(fb, "reason", "") in _RECOVER_VIEW else getattr(fb, "target", None)
         self._target = target
         goal = None
         if target in SECTOR_ANGLE and SECTOR_ANGLE[target][1] != 2:
@@ -496,6 +507,10 @@ class CoverageEnrollmentWindow(QWidget):
         elif fb.state == "complete":
             self.title.setText("Checking your scan")
             self.hint.setText("")
+        if fb.state in ("calibrating", "collecting") and fb.reason in _RECOVER_VIEW:
+            self.title.setText(REASON_TEXT[fb.reason])
+            self.hint.setText("Your completed views are kept." if fb.total else
+                              "Capture starts automatically when the view is clear.")
 
     def _end_capture(self):
         self._review_timer.stop()

@@ -184,7 +184,7 @@ class Observation:
     illumination: float = 0.0
     live_score: Optional[float] = None  # None: liveness was not evaluated
     embedding: Optional[np.ndarray] = None
-    framing: str = ""              # "" ok, else move_closer / move_back / center
+    framing: str = ""              # empty when the whole face is in view
     face_box: Optional[tuple[float, float, float, float]] = None
     quality_hint: str = ""
 
@@ -417,7 +417,7 @@ class CoverageCollector:
 
     def _gate(self, obs: Observation) -> str:
         c = self.config
-        if obs.face_count == 0:
+        if obs.face_count < 1:
             return "no_face"
         if obs.face_count > 1:
             return "multiple_faces"
@@ -428,17 +428,24 @@ class CoverageCollector:
             and math.isfinite(obs.yaw)
             and math.isfinite(obs.pitch)
             and math.isfinite(obs.roll)
-            and math.isfinite(obs.height_frac)
-            and math.isfinite(obs.illumination)
+            and 0.0 < obs.height_frac <= 1.0
+            and 0.0 <= obs.illumination <= 255.0
         ):
             return "pose"
-        if not math.isfinite(obs.det_score) or obs.det_score < c.min_det:
+        if not c.min_det <= obs.det_score <= 1.0:
             return "detection"
-        if not math.isfinite(obs.quality) or obs.quality < c.min_quality:
+        if not c.min_quality <= obs.quality <= 1.0:
             return obs.quality_hint or "quality"
-        if obs.embedding is None or not np.all(np.isfinite(obs.embedding)):
+        emb = obs.embedding
+        ref = self._cal[0].embedding if self._cal else self._base_emb
+        if (not isinstance(emb, np.ndarray) or emb.ndim != 1 or not emb.size
+                or emb.dtype.kind not in "fiu" or (ref is not None and emb.shape != ref.shape)
+                or not np.all(np.isfinite(emb))):
             return "no_embedding"
-        if obs.live_score is None or not math.isfinite(obs.live_score) or obs.live_score < c.liveness_threshold:
+        norm = float(np.linalg.norm(emb))
+        if not math.isfinite(norm) or norm < 1e-8:
+            return "no_embedding"
+        if obs.live_score is None or not c.liveness_threshold <= obs.live_score <= 1.0:
             return "liveness"
         return ""
 
@@ -483,6 +490,7 @@ class CoverageCollector:
             centre = _unit(embs.mean(axis=0))
             sims = embs @ centre
             if float(sims.min()) < c.calibration_min_identity_cos:
+                _zero(centre)
                 return False
             self._base_emb = centre
             self._base_yaw = float(np.median([o.yaw for o in self._cal]))

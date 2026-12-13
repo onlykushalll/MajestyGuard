@@ -138,14 +138,18 @@ def test_manual_lock_feedback_cannot_replace_a_newer_verification(qapp):
 
 
 @pytest.mark.parametrize("lock_name", ["hostile_lock", "camera_fault", "verify_failed"])
-def test_stranger_shake_defers_extended_lock_states(qapp, lock_name):
+def test_stranger_shake_only_defers_ordinary_retry_feedback(qapp, lock_name):
     w = island.IslandWidget()
     try:
         w._state = get_state("stranger")
         w._anim_shake_active = True
         w.apply_state(get_state(lock_name))
-        assert w._deferred_lock_state is not None
-        assert w._deferred_lock_state.name == lock_name
+        if lock_name == "verify_failed":
+            assert w._deferred_lock_state.name == lock_name
+            assert w._anim_shake_active
+        else:
+            assert w._visible_state.name == lock_name
+            assert not w._anim_shake_active and w._deferred_lock_state is None
     finally:
         w.close()
 

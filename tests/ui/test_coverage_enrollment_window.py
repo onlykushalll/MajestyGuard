@@ -107,6 +107,14 @@ def test_cue_and_reason_text(win):
     assert win.percent.text() == "20%"
 
 
+def test_framing_recovery_takes_priority_over_rotation_and_keeps_progress(win):
+    win.apply_feedback(fb(cue="left", target="left_mild", reason="shift_right"))
+    assert "right" in win.title.text().lower() and "turn" not in win.title.text().lower()
+    assert win.ring._dot_goal is None and win.percent.text() == "20%"
+    win.apply_feedback(fb(cue="left", target="left_mild"))
+    assert win.ring._dot_goal is not None and "left" in win.title.text().lower()
+
+
 def test_calibration_copy_and_no_percent(win):
     win.apply_feedback(fb(ec.CALIBRATING, 0.0, reason="hold_still"))
     assert win.percent.text() == ""

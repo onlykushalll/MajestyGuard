@@ -53,7 +53,7 @@ from app.motion_preview import MotionPreview
 from app.pin_cloud import PinCloud
 from app.recovery_practice import RecoveryPractice
 from app.quick_controls import QuickControls
-from app.runtime import RuntimeStatus
+from app.runtime import RuntimeStatus, read_lock_marker
 from daemon.enroll_reauth import verify_windows_password
 from ui.brand import BrandTrace
 
@@ -227,6 +227,9 @@ class ControlCenter(QMainWindow):
         self._touchpad_settings_button: QPushButton | None = None
         self._touchpad_note: QLabel | None = None
         self._action_note = ""
+        self._action_status = None
+        self._action_until = 0.
+        self._pin_retry_note = False
         self._async_actions = async_actions
         self._operation = None
         self._operation_poll = QTimer(self, interval=30)
@@ -437,7 +440,7 @@ class ControlCenter(QMainWindow):
         self._app_auth_pending = True
         try:
             if self._pin.wait_seconds():
-                self._action_note = f"PIN retry available in {self._pin.wait_seconds()}s."
+                self._pin_retry_note = True
                 self.refresh()
                 return False
             pin, accepted = self._ask_pin(action, "Enter your MajestyGuard PIN")
@@ -448,7 +451,8 @@ class ControlCenter(QMainWindow):
                 if self._app_access_granted:
                     self._note_app_input()
                 return True
-            self._action_note = note or _LOCKED_NOTE
+            self._action_feedback(note or _LOCKED_NOTE)
+            self._pin_retry_note = bool(self._pin.wait_seconds())
             self.refresh()
             return False
         finally:
@@ -807,7 +811,7 @@ class ControlCenter(QMainWindow):
         self._timeout_input.setMinimumWidth(150)
         self._saved_timeout = self._current_idle_timeout()
         self._timeout_input.setValue(self._saved_timeout)
-        self._timeout_input.valueChanged.connect(lambda _v: self._mark_current_preset())
+        self._timeout_input.valueChanged.connect(self._timeout_edited)
         row.addWidget(self._timeout_input)
         self._save_timeout_button = QPushButton("Save", idle)
         self._save_timeout_button.setObjectName("secondary")
@@ -825,7 +829,7 @@ class ControlCenter(QMainWindow):
             row.addWidget(btn)
         row.addStretch(1)
         idle_box.addLayout(row)
-        self._timeout_note = _label("Changes apply on the next start.", "detail", idle, True)
+        self._timeout_note = _label("", "detail", idle, True)
         idle_box.addWidget(self._timeout_note)
         box.addWidget(idle)
 
@@ -956,7 +960,7 @@ class ControlCenter(QMainWindow):
         health_box.addLayout(health_header)
         self._health_values = {}
         self._health_dots = {}
-        for name in ("Worker", "Engine", "Camera"):
+        for name in ("Worker", "Engine", "Camera", "Ctrl + Shift + L"):
             row = QHBoxLayout()
             dot = Dot("idle", 10, health)
             row.addWidget(dot)
@@ -1070,7 +1074,14 @@ class ControlCenter(QMainWindow):
                 "Needs attention": ("Needs attention", "warn"),
             }.get(self._camera_caption.text(), ("Not reported", "idle"))
         )
-        for name, (text, tone) in zip(("Worker", "Engine", "Camera"), (worker, engine, camera)):
+        shortcut = {
+            "ready": ("Registered", "ok"),
+            "unavailable": ("Shortcut unavailable", "warn"),
+            "restarting": ("Reconnecting", "warn"),
+        }.get(getattr(self, "_shortcut_state", None), ("Not reported", "idle"))
+        if inactive:
+            shortcut = "Off", "idle"
+        for name, (text, tone) in zip(self._health_values, (worker, engine, camera, shortcut)):
             self._health_values[name].setText(text)
             self._health_dots[name].set_tone(tone)
 
@@ -1610,9 +1621,11 @@ class ControlCenter(QMainWindow):
         self._present_quick(QRect(button.mapToGlobal(QPoint()), button.size()))
 
     def _quick_timeout(self, seconds):
-        self.apply_timeout_preset(seconds)
-        self._action_note = self._timeout_note.text()
+        saved = self.apply_timeout_preset(seconds)
         self.refresh()
+        if not saved and self._quick.primary.isEnabled():
+            self._quick.note.setText(self._timeout_note.text())
+            self._quick.fit_to_anchor()
 
     def _present_quick(self, anchor):
         if self._quick.isVisible():
@@ -1660,6 +1673,10 @@ class ControlCenter(QMainWindow):
         except OSError:
             return 60
 
+    def _timeout_edited(self, value: int) -> None:
+        self._mark_current_preset()
+        self._timeout_note.setText("Unsaved changes." if value != self._saved_timeout else "")
+
     def _mark_current_preset(self) -> None:
         """Highlight the preset that matches the timeout currently in the box."""
         value = self._timeout_input.value()
@@ -1670,6 +1687,8 @@ class ControlCenter(QMainWindow):
 
     # --------------------------------------------------------------- refresh
     def _apply_lock_state(self, locked: bool, *, operation_pending: bool = False) -> None:
+        if not locked and self._timeout_note.text() == _LOCKED_NOTE:
+            self._timeout_edited(self._timeout_input.value())
         for widget in (self._reenroll_btn, self._startover_btn, self._timeout_input,
                        self._save_timeout_button, self._info_button, self._background_activity, self._app_lock_switch,
                        self._history_visibility, self._practice_button, self._display_choice,
@@ -1713,12 +1732,8 @@ class ControlCenter(QMainWindow):
         self._coverage_note.setText("\n".join(coverage) or "No direction breakdown is available for this profile.")
         self._gallery_chip.setText(gallery)
 
-        lock_file = state_dir / "lock_state.txt"
-        try:
-            lock_state = lock_file.read_text(encoding="utf-8").strip()
-        except OSError:
-            lock_state = ""
-        self._lock_chip.setText(lock_state.replace("_", " ").capitalize() or "Not reported")
+        marker = read_lock_marker(state_dir)
+        self._lock_chip.setText(marker.capitalize() if marker else "Not reported")
 
         perf_text = "Not measured"
         log_file = state_dir / "daemon.log"
@@ -1747,16 +1762,16 @@ class ControlCenter(QMainWindow):
         self._perf_chip.setText(perf_text)
         return gallery
 
+    def _action_feedback(self, text: str) -> None:
+        self._action_note = text
+        self._action_status = self._supervisor.status()
+        self._action_until = monotonic() + 8.
+        self._pin_retry_note = False
+
     def refresh(self) -> None:
         if self._operation is not None:
             return
-        if self._app_gate_locked() and self._pin.configured:
-            remaining = self._pin.wait_seconds()
-            self._unlock_access.setEnabled(not remaining)
-            if remaining:
-                self._access_status.setText(f"Try again in {remaining}s.")
-            elif self._access_status.text().startswith("Try again in "):
-                self._access_status.clear()
+        self._expire_app_access()
         self._change_pin_button.setVisible(self._app_lock_enabled)
         self._forgot_pin.setVisible(self._pin.configured)
         if self._pin.configured:
@@ -1767,6 +1782,12 @@ class ControlCenter(QMainWindow):
         enrolled = self._supervisor.enrollment_present()
         status = self._supervisor.status()
         startup = self._startup_reading(status)
+        if self._pin_retry_note:
+            remaining = self._pin.wait_seconds() if self._pin.configured else 0
+            self._pin_retry_note = bool(remaining)
+            self._action_note = f"PIN retry available in {remaining}s." if remaining else ""
+        elif self._action_note and (status != self._action_status or monotonic() >= self._action_until):
+            self._action_note = ""
         if not enrolled:
             text, action, color = "Enrollment required", "Enroll face", "#c06a00"
             detail = "Create a local face profile before starting protection."
@@ -1797,7 +1818,9 @@ class ControlCenter(QMainWindow):
             detail = "Face setup is open. Protection cannot use the camera until it closes."
             if status is not RuntimeStatus.RUNNING:
                 action = "Face setup open"
-        elif self._action_note:
+        elif self._action_note and status != RuntimeStatus.DEGRADED and startup not in (
+            "unconfirmed", "profile-unavailable",
+        ):
             detail = self._action_note
         self._status_label.setText(text)
         self._detail_label.setText(detail)
@@ -1816,6 +1839,8 @@ class ControlCenter(QMainWindow):
             self._tray.setIcon(make_tray_icon(color))
             self._tray_color = color
         self._enrolled = enrolled
+        self._shortcut_state = (getattr(self._supervisor, "shortcut_reading", lambda: None)()
+                                if status is RuntimeStatus.RUNNING else None)
         artwork = ("starting" if status is RuntimeStatus.STARTING or startup == "loading" else
                    "running" if status is RuntimeStatus.RUNNING and startup in (None, "ready") else None)
         self._set_protection_art(artwork if enrolled and not enrolling else None)
@@ -1846,6 +1871,8 @@ class ControlCenter(QMainWindow):
             self._quick.routes[key].setAccessibleDescription(value)
         health_note = (getattr(self._supervisor, "control_note", lambda: "")()
                        or (detail if status is RuntimeStatus.DEGRADED else ""))
+        if not health_note and self._shortcut_state == "unavailable":
+            health_note = "Ctrl+Shift+L is unavailable. Check for another app using this shortcut."
         self._tray.setToolTip("MajestyGuard: " + ("Session locked" if locked else text)
                               + (f"\n{health_note}" if health_note and not locked else ""))
         if health_note != self._tray_health:
@@ -1853,7 +1880,7 @@ class ControlCenter(QMainWindow):
             if health_note and not locked and self._tray.isVisible():
                 self._tray.showMessage("MajestyGuard", health_note)
         if self._quick.isVisible():
-            self._quick.adjustSize()
+            self._quick.fit_to_anchor()
         if enrolling:
             self._reenroll_btn.setEnabled(False)
             self._startover_btn.setEnabled(False)
@@ -1875,7 +1902,7 @@ class ControlCenter(QMainWindow):
             self._camera_dot.set_tone("idle")
             self._camera_headline.setText("No live camera data")
             self._camera_hint.setText("Camera status appears here while protection is running.")
-            self._stat_camera.setText("Idle")
+            self._stat_camera.setText("Not reported" if running else "Idle")
             self._camera_meta.setText("")
             self._camera_meta.hide()
             self._camera_events.setText("")
@@ -2122,7 +2149,7 @@ class ControlCenter(QMainWindow):
 
     def _result_note(self, result, failure):
         control_note = getattr(self._supervisor, "control_note", lambda: "")()
-        self._action_note = (control_note or failure) if result is False else ""
+        self._action_feedback((control_note or failure) if result is False else "")
         self.refresh()
 
     def _protection_start_result(self, result, failure):
@@ -2141,26 +2168,31 @@ class ControlCenter(QMainWindow):
                             lambda ok: self._protection_start_result(ok, "Protection could not start. Check Diagnostics."),
                             protection_start=True)
 
-    def apply_timeout_preset(self, seconds: int) -> None:
+    def apply_timeout_preset(self, seconds: int) -> bool:
         if self._refuse_while_locked():
-            return
+            return False
         self._timeout_input.setValue(int(seconds))
-        self.save_idle_timeout()
+        if self.save_idle_timeout():
+            return True
+        message = self._timeout_note.text()
+        self._timeout_input.setValue(self._saved_timeout)
+        self._timeout_note.setText(message)
+        return False
 
-    def save_idle_timeout(self) -> None:
+    def save_idle_timeout(self) -> bool:
         if self._refuse_while_locked():
-            return
+            return False
         seconds = self._timeout_input.value()
-        self._mark_current_preset()
         if self._supervisor.set_idle_timeout(seconds):
             self._saved_timeout = seconds
             if self._supervisor.status() is RuntimeStatus.RUNNING:
-                self._timeout_note.setText("Saved. Active protection updated live (next start also uses this).")
+                self._timeout_note.setText("Saved for the next idle check.")
             else:
                 self._timeout_note.setText("Saved. Changes apply on the next start.")
             self._stat_timeout.setText(self._format_seconds(seconds))
-        else:
-            self._timeout_note.setText("The idle timeout could not be saved.")
+            return True
+        self._timeout_note.setText("The idle timeout could not be saved.")
+        return False
 
     def _save_background_activity(self, _index: int) -> None:
         choice = self._background_activity
@@ -2219,7 +2251,7 @@ class ControlCenter(QMainWindow):
             opened = QDesktopServices.openUrl(QUrl.fromLocalFile(str(directory)))
         except OSError:
             opened = False
-        self._action_note = "" if opened else "The local log folder could not be opened."
+        self._action_feedback("" if opened else "The local log folder could not be opened.")
         self._diagnostic_note.setText(self._action_note)
         self._diagnostic_note.setVisible(not opened)
         if not opened:
@@ -2262,8 +2294,7 @@ class ControlCenter(QMainWindow):
             f"First recognition result: {self._first_result_time.text()}",
             f"Protection startup: {self._startup_breakdown.text()}",
         )))
-        self._action_note = "Diagnostics summary copied."
-        self._diagnostic_note.setText(self._action_note)
+        self._diagnostic_note.setText("Diagnostics summary copied.")
         self._diagnostic_note.show()
 
     def stop_protection(self) -> None:
@@ -2306,6 +2337,8 @@ class ControlCenter(QMainWindow):
             return
         self._quick.hide()
         self.refresh()
+        if self.isMinimized():
+            self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
         screen = self.screen() or QApplication.primaryScreen()
         if screen is not None:
             available = screen.availableGeometry()
@@ -2324,7 +2357,7 @@ class ControlCenter(QMainWindow):
         if self._app_auth_pending or self._refuse_if_protection_locked():
             return
         if getattr(self._supervisor, "enrollment_running", lambda: False)():
-            self._action_note = "Close face setup before quitting MajestyGuard."
+            self._action_feedback("Close face setup before quitting MajestyGuard.")
             self.refresh()
             self.show_center()
             return
@@ -2334,8 +2367,8 @@ class ControlCenter(QMainWindow):
 
     def _finish_quit(self, stopped):
         if stopped is False:
-            self._action_note = (getattr(self._supervisor, "control_note", lambda: "")()
-                                 or "Could not stop protection. MajestyGuard is still open.")
+            self._action_feedback(getattr(self._supervisor, "control_note", lambda: "")()
+                                  or "Could not stop protection. MajestyGuard is still open.")
             self.refresh()
             return
         self._quitting = True

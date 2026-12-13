@@ -32,6 +32,7 @@ class QuickControls(QFrame):
         self.setObjectName("quickControls")
         self.setWindowTitle("MajestyGuard quick controls")
         self.setAccessibleName(self.windowTitle())
+        self._placement = None
         self.setFixedWidth(340)
         box = QVBoxLayout(self)
         box.setContentsMargins(20, 16, 20, 14)
@@ -121,9 +122,16 @@ class QuickControls(QFrame):
         rule.setObjectName("hair")
         layout.addWidget(rule)
 
-    def present(self, anchor, work):
+    def fit_to_anchor(self):
         self.adjustSize()
-        self.move(popup_position(anchor, work, self.size()))
+        if self._placement is not None:
+            position = popup_position(*self._placement, self.size())
+            if self.pos() != position:
+                self.move(position)
+
+    def present(self, anchor, work):
+        self._placement = (QRect(anchor), QRect(work))
+        self.fit_to_anchor()
         animate = not reduced_motion(self)
         self.setWindowOpacity(0.65 if animate else 1.0)
         self.show()
@@ -133,6 +141,7 @@ class QuickControls(QFrame):
             self._entry.start()
 
     def hideEvent(self, event):
+        self._placement = None
         self._entry.stop()
         self.setWindowOpacity(1.0)
         super().hideEvent(event)

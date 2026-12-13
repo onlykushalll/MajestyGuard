@@ -72,6 +72,24 @@ def framing_problem(height_frac: float, center_dx: float, center_dy: float) -> s
     return ""
 
 
+def _framing_cue(box, w, h, height_frac):
+    # The detector works on unmirrored pixels; the user sees the opposite x axis.
+    x1, y1, x2, y2 = box
+    dx, dy = (x1 + x2 - w) / w, (y1 + y2 - h) / h
+    cue = framing_problem(height_frac, abs(dx), abs(dy))
+    if (x1 <= 0 and x2 >= w) or (y1 <= 0 and y2 >= h) or cue == "move_back":
+        return "move_back"
+    if x1 <= 0 or x2 >= w:
+        return "shift_left" if x1 <= 0 else "shift_right"
+    if y1 <= 0 or y2 >= h:
+        return "shift_down" if y1 <= 0 else "shift_up"
+    if cue != "center":
+        return cue
+    if abs(dx) >= abs(dy):
+        return "shift_left" if dx < 0 else "shift_right"
+    return "shift_down" if dy < 0 else "shift_up"
+
+
 @dataclass
 class Analyzer:
     """Wraps the detector, quality metric and liveness model behind one call."""
@@ -100,12 +118,11 @@ class Analyzer:
             x1, y1, x2, y2 = box
             quality = self.measure_quality(frame, face)
             height_frac = float(quality.height_frac)
-            framing = framing_problem(
-                height_frac,
-                abs((x1 + x2) / 2.0 - w / 2.0) / max(1.0, w / 2.0),
-                abs((y1 + y2) / 2.0 - h / 2.0) / max(1.0, h / 2.0),
-            )
-            det = float(getattr(face, "det_score", 0.0))
+            framing = _framing_cue(box, w, h, height_frac)
+            try:
+                det = float(getattr(face, "det_score", 0.0))
+            except (TypeError, ValueError, OverflowError):
+                det = 0.0
             light = float(getattr(quality, "illumination_mean", 0.0))
             hint = ("too_dark" if light < 75 else "too_bright" if light > 185 else
                     "blur" if getattr(quality, "sharp_score", 1.0) < 0.35 else "")
@@ -117,8 +134,11 @@ class Analyzer:
             )
             pose = pose_from_5pt(getattr(face, "kps", None))
             cfg = self.config
-            if (pose is None or framing or not np.isfinite(det) or det < cfg.min_det
-                    or not np.isfinite(obs.quality) or obs.quality < cfg.min_quality):
+            if (framing or not cfg.min_det <= det <= 1.0
+                    or not cfg.min_quality <= obs.quality <= 1.0):
+                return obs
+            if pose is None or not np.isfinite(height_frac) or not 0 <= light <= 255:
+                obs.framing = "pose"
                 return obs
             obs.yaw, obs.pitch, obs.roll = pose
             # Describe only single-face frames that pass the inexpensive gates.
@@ -170,10 +190,13 @@ def run_session(
     now: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
     make_preview: Optional[Callable[[np.ndarray], np.ndarray]] = None,
+    seen_frames: Optional[set[int]] = None,
 ) -> SessionOutcome:
     failures = 0
     frame_id = 0
-    last_frame = None
+    # Some drivers cycle several buffers when stalled. Remember checksums only,
+    # scoped to this capture and its holdout check, never raw camera frames.
+    seen = seen_frames if seen_frames is not None else set()
     stale = 0
 
     def interrupted():
@@ -206,7 +229,7 @@ def run_session(
             if outcome := interrupted():
                 return outcome
             fingerprint = zlib.crc32(memoryview(np.ascontiguousarray(raw)))
-            if fingerprint == last_frame:
+            if fingerprint in seen:
                 stale += 1
                 if stale == 5:
                     emit_feedback(collector._fb(False, "duplicate_frame"))
@@ -216,7 +239,7 @@ def run_session(
                 sleep(0.05)
                 continue
             stale = 0
-            last_frame = fingerprint
+            seen.add(fingerprint)
             if make_preview is not None:
                 emit_preview(make_preview(raw))
             obs = analyzer.observe(raw, now(), frame_id)
@@ -257,12 +280,12 @@ def _await_review(approved, stop, *, now=time.monotonic, deadline=None):
 
 
 def compare_fresh_views(cap, analyzer, collector, candidate, previous, stop, notify, *,
-                        now=time.monotonic, seconds=25):
+                        now=time.monotonic, seconds=25, seen_frames=None):
     """Compare both galleries on the same new camera reads. Never train on these views."""
     start = now()
     next_read = start + 1.0
     scores = []
-    seen = set()
+    seen = seen_frames if seen_frames is not None else set()
     last_notice = None
 
     def report(reason):
@@ -584,10 +607,11 @@ def main(argv: Optional[list[str]] = None) -> int:
                                           "No camera frames. Close other camera apps or check Windows camera access, then try again.")
                 return
             deadline = time.monotonic() + (args.max_seconds if args.max_seconds > 0 else DEFAULT_SESSION_SECONDS)
+            seen_frames = set()
             outcome = run_session(
                 cap, analyzer, collector, emit_preview=emit_preview,
                 emit_feedback=window.feedback_signal.emit, should_stop=stop.is_set,
-                deadline=deadline, make_preview=make_preview,
+                deadline=deadline, make_preview=make_preview, seen_frames=seen_frames,
             )
             if stop.is_set():
                 window.result_signal.emit(False, "Enrollment canceled. Nothing was saved.")
@@ -603,7 +627,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                         compatible = previous is not None and previous.shape[1] == candidate.shape[1]
                         report = compare_fresh_views(cap, analyzer, collector, candidate,
                                                      previous if compatible else None, stop,
-                                                     window.check_signal.emit)
+                                                     window.check_signal.emit, seen_frames=seen_frames)
                     finally:
                         candidate.fill(0)
                         if previous is not None:

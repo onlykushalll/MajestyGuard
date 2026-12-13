@@ -38,7 +38,7 @@ from parent_watch import (
 )
 from soft_lock import SoftLockOverlay
 from states import STATES, get_state, COMMAND_PIPE_NAME, PIPE_NAME
-from verification_feedback import request_verification_with_feedback
+from verification_feedback import show_verification_feedback
 
 log = logging.getLogger("MajestyGuard.UI")
 logging.basicConfig(
@@ -424,13 +424,17 @@ class PipeReader(threading.Thread):
 
 
 class _QueuedCommand:
-    def __init__(self, payload: str) -> None:
+    def __init__(self, payload: str, timeout: float) -> None:
         self.payload = payload
+        self.deadline = time.monotonic() + timeout
         self.done = threading.Event()
         self.cancelled = threading.Event()
         self.ok = False
         self.handle_lock = threading.Lock()
         self.active_handle: Optional[int] = None
+
+    def expired(self) -> bool:
+        return self.cancelled.is_set() or time.monotonic() >= self.deadline
 
 
 class CommandWriter:
@@ -475,7 +479,7 @@ class CommandWriter:
                 continue
             if item is None:
                 break
-            if self._stop_event.is_set() or item.cancelled.is_set():
+            if self._stop_event.is_set() or item.expired():
                 item.ok = False
                 item.done.set()
                 continue
@@ -496,13 +500,13 @@ class CommandWriter:
         item.cancelled.set()
         with item.handle_lock:
             handle = item.active_handle
-        if not _is_invalid_handle(handle):
-            try:
-                k32 = ctypes.windll.kernel32
-                _bind_kernel32_pipe_api(k32)
-                k32.CancelIoEx(handle, None)
-            except Exception:
-                pass
+            if not _is_invalid_handle(handle):
+                try:
+                    k32 = ctypes.windll.kernel32
+                    _bind_kernel32_pipe_api(k32)
+                    k32.CancelIoEx(handle, None)
+                except Exception:
+                    pass
 
     def cancel_pending(self) -> None:
         """Cancel any queued or in-flight command writes."""
@@ -537,51 +541,52 @@ class CommandWriter:
             now = time.monotonic()
             if now - self._last_verify_at < 0.35:
                 return False
-            payload = json.dumps({"cmd": "verify_requested", "source": source}, separators=(",", ":")) + "\n"
-            ok = self._write_command(payload)
+            ok = self._write_command("verify_requested", source)
             if ok:
                 self._last_verify_at = time.monotonic()
             return ok
 
     def emergency_lock(self, source: str = "ui") -> bool:
-        payload = json.dumps({"cmd": "emergency_lock", "source": source}, separators=(",", ":")) + "\n"
-        return self._write_command(payload, cancel_pending=True)
+        return self._write_command("emergency_lock", source)
 
     def windows_lock_used(self, source: str = "ui") -> bool:
-        payload = json.dumps({"cmd": "windows_lock_used", "source": source}, separators=(",", ":")) + "\n"
-        return self._write_command(payload, cancel_pending=True)
+        return self._write_command("windows_lock_used", source)
 
-    def _write_command(self, payload: str, *, cancel_pending: bool = False) -> bool:
+    def _write_command(self, command: str, source: str) -> bool:
         """Queue a command write onto the dedicated pipe worker and wait briefly
         for completion. Timed-out or superseded writes are cancelled so stale
         commands cannot fire later after state transitions."""
-        if self._stop_event.is_set():
+        item = self.enqueue(command, source)
+        if item is None:
             return False
-        if cancel_pending:
+        if not item.done.wait(timeout=self._write_timeout):
+            self._cancel_item(item)
+            return False
+        return not item.cancelled.is_set() and bool(item.ok)
+
+    def enqueue(self, command: str, source: str) -> Optional[_QueuedCommand]:
+        if self._stop_event.is_set():
+            return None
+        if command in ("windows_lock_used", "emergency_lock"):
             self.cancel_pending()
         self._ensure_worker()
-        item = _QueuedCommand(payload=payload)
+        payload = json.dumps({"cmd": command, "source": source}, separators=(",", ":")) + "\n"
+        item = _QueuedCommand(payload, self._write_timeout)
         try:
             self._queue.put_nowait(item)
         except queue.Full:
             log.warning("Command writer queue full; dropping command")
-            return False
-
-        if not item.done.wait(timeout=self._write_timeout):
-            self._cancel_item(item)
-            return False
-        if item.cancelled.is_set():
-            return False
-        return bool(item.ok)
+            return None
+        return item
 
     def _sync_write_command(self, payload: str, item: Optional[_QueuedCommand] = None) -> bool:
-        if item is not None and item.cancelled.is_set():
+        if item is not None and item.expired():
             return False
         k32 = ctypes.windll.kernel32
         _bind_kernel32_pipe_api(k32)
 
         k32.WaitNamedPipeW(COMMAND_PIPE_NAME, 250)
-        if item is not None and item.cancelled.is_set():
+        if item is not None and item.expired():
             return False
 
         handle = k32.CreateFileW(
@@ -599,12 +604,12 @@ class CommandWriter:
         try:
             if not self._verify_server(handle, self._expected_server_pid):
                 return False
-            if item is not None and item.cancelled.is_set():
+            if item is not None and item.expired():
                 return False
             if item is not None:
                 with item.handle_lock:
                     item.active_handle = handle
-                    if item.cancelled.is_set():
+                    if item.expired():
                         item.active_handle = None
                         return False
             data = payload.encode("utf-8")
@@ -624,6 +629,67 @@ class CommandWriter:
                 with item.handle_lock:
                     item.active_handle = None
             k32.CloseHandle(handle)
+
+
+class _OverlayCommands:
+    """One UI request at a time. Only the pipe worker may wait on Windows."""
+
+    def __init__(self, writer, delivered):
+        self._writer = writer
+        self._delivered = delivered
+        self._pending = None
+        self._command = ""
+        self._retry_at = 0.
+        self._origin = None
+        self._timer = QTimer()
+        self._timer.setInterval(16)
+        self._timer.timeout.connect(self._poll)
+
+    def observe(self, state):
+        # Coalesce identical heartbeats, but never show an acknowledgement
+        # over a newer verification result, handoff or independent lock.
+        identity = (state.name, state.multiple_faces, state.windows_handoff_pending)
+        if self._pending is not None and self._command == "verify_requested" and self._origin != identity:
+            self.cancel()
+        self._origin = identity
+
+    def verify(self, source):
+        if self._pending is not None or time.monotonic() < self._retry_at:
+            return False
+        return self._begin("verify_requested", source)
+
+    def windows_lock_used(self):
+        self.cancel()
+        self._begin("windows_lock_used", "ui")
+
+    def _begin(self, command, source):
+        self._pending = self._writer.enqueue(command, source)
+        if self._pending is None:
+            return False
+        self._command = command
+        self._timer.start()
+        return True
+
+    def _poll(self):
+        item = self._pending
+        if item is None:
+            return
+        if not item.done.is_set() and not item.expired():
+            return
+        self._timer.stop()
+        self._pending = None
+        if item.expired() or not item.ok:
+            self._writer._cancel_item(item)
+            log.warning("Overlay request %s not confirmed; waiting for worker state", self._command)
+        elif self._command == "verify_requested":
+            self._retry_at = time.monotonic() + .35
+            self._delivered()
+
+    def cancel(self):
+        self._timer.stop()
+        if self._pending is not None:
+            self._writer._cancel_item(self._pending)
+            self._pending = None
 
 
 def _make_signal_shutdown_handler(
@@ -655,22 +721,19 @@ def main() -> None:
     stop_event = threading.Event()
     reader = PipeReader(sig, stop_event)
 
+    def _show_feedback():
+        if widget is not None and (shield is None or shield.can_request_verification()):
+            show_verification_feedback(shield, widget, pipe_reader=reader)
+
+    commands = _OverlayCommands(command_writer, _show_feedback)
+
     def _request_verification(source: str) -> None:
-        if widget is None:
-            return
-        if not request_verification_with_feedback(
-            command_writer, shield, widget, source, pipe_reader=reader
-        ):
-            log.warning(
-                "Verify-now request from %r did not reach the daemon (pipe unavailable) "
-                "- no UI feedback was shown, since showing 'verifying' here would be "
-                "false. If this repeats, the daemon is likely not running.",
-                source,
-            )
+        if widget is not None and (shield is None or shield.can_request_verification()):
+            commands.verify(source)
 
     shield = None if disable_soft_lock_overlay else SoftLockOverlay(
         on_verify_requested=_request_verification,
-        on_windows_lock_used=command_writer.windows_lock_used,
+        on_windows_lock_used=commands.windows_lock_used,
         signin_on_overlay=(os.environ.get("MG_SIGNIN_ON_OVERLAY") == "1" and app.platformName() == "windows"),
     )
     prefs_dir = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
@@ -720,11 +783,11 @@ def main() -> None:
         shutdown_started.set()
         log.info("Shutting down UI")
         stop_event.set()
+        commands.cancel()
         command_writer.close()
         try:
-            from soft_lock import _uninstall_hooks, _set_taskbar_visible
+            from soft_lock import _uninstall_hooks
             _uninstall_hooks()
-            _set_taskbar_visible(True)
         except Exception:
             pass
         if shield is not None:
@@ -733,6 +796,7 @@ def main() -> None:
         app.quit()
 
     def _apply_state(state):
+        commands.observe(state)
         if state.name == "exit":
             log.info("Exit state received — shutting down UI cleanly")
             _shutdown()
@@ -771,7 +835,7 @@ def main() -> None:
 
     def _check_quit_request() -> None:
         # Deliberate stop by the daemon (it is unlocking or exiting): shut down through the
-        # normal path so the taskbar, cursor clip and hooks are restored, unlike terminate().
+        # normal path so the cursor and hooks are restored, unlike terminate().
         if quit_requested(quit_path, bool(shield is not None and shield.isVisible())):
             log.info("Daemon asked the UI to quit")
             _shutdown()

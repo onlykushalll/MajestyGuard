@@ -73,6 +73,30 @@ def test_monitor_without_shortcut_does_not_reserve_the_keys():
     assert not monitor._manual_lock_registered
 
 
+def test_shortcut_recovers_from_collision_without_retry_spin(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    import session_monitor
+
+    clock = [100.]
+    monkeypatch.setattr(session_monitor.time, "monotonic", lambda: clock[0])
+    api = SimpleNamespace(RegisterHotKey=Mock(side_effect=[OSError("busy"), OSError("busy"), None]))
+    reports = []
+    monitor = SessionMonitor(lambda event: None, manual_lock_hotkey=True, on_shortcut_status=reports.append)
+    monitor._hwnd = 123
+    monitor._register_manual_lock_hotkey(api)
+    monitor._register_manual_lock_hotkey(api)
+    assert api.RegisterHotKey.call_count == 1 and reports == ["unavailable"]
+    for _ in range(2):
+        clock[0] += 31
+        monitor._register_manual_lock_hotkey(api)
+    assert monitor._manual_lock_registered
+    assert reports == ["unavailable", "ready"]
+    clock[0] += 31
+    monitor._register_manual_lock_hotkey(api)
+    assert api.RegisterHotKey.call_count == 3
+
+
 def test_manual_lock_hotkey_collision_leaves_session_events_available():
     from types import SimpleNamespace
 

@@ -79,6 +79,7 @@ _SCAN_PERIOD_MS = 900
 _PAD = 8
 _VERIFY_REQUEST_STATES = {"locked_passive", "soft_locked", "social_lock", "camera_fault"}
 _IMMEDIATE_STATES = {"idle", "hostile_lock", "camera_fault"}
+_OVERLAY_STATES = _VERIFY_REQUEST_STATES | {"verifying_lock", "hostile_lock", "verify_failed", "locked"}
 
 # Dot-pulse scanning constants
 _DOT_COUNT = 3
@@ -290,9 +291,21 @@ class IslandWidget(QWidget):
         if state == self._state and not self._in_exit_sequence and not self._anim_shake_active:
             return
 
+        # Resolve priority before same-name and shake coalescing: a heartbeat
+        # can carry a new handoff or another detected face.
+        immediate = (manual_lock or state.name in _IMMEDIATE_STATES or state.multiple_faces
+                     or state.windows_handoff_pending
+                     or (self._in_exit_sequence and state.name in _OVERLAY_STATES))
         if state.name == self._state.name not in ("active", "welcome"):
             self._state = state
-            if self._pending_state is not None:
+            if immediate:
+                self._cancel_deferred_result()
+                self._visible_state = state
+                self._pending_state = None
+                self._anim_content_active = self._content_fading_out = False
+                self._content_alpha, self._content_slide_y = 1.0, 0.0
+                self.update()
+            elif self._pending_state is not None:
                 self._pending_state = state
             elif self._visible_state.name == state.name:
                 self._visible_state = state
@@ -303,8 +316,8 @@ class IslandWidget(QWidget):
         if self._in_exit_sequence and state.name not in ("active", "welcome"):
             self._abort_exit_sequence()
 
-        # If the stranger shake is running, defer applying any locked states until the shake completes
-        if self._anim_shake_active and state.name in {"locked_passive", "soft_locked", "social_lock", "hostile_lock", "camera_fault", "verify_failed", "locked"}:
+        if (not immediate and self._anim_shake_active
+                and state.name in _OVERLAY_STATES and state.name != "verifying_lock"):
             self._deferred_lock_state = state
             return
 
@@ -313,17 +326,12 @@ class IslandWidget(QWidget):
         if state.name == "active":
             if self._in_exit_sequence:
                 return
-            if self._state.name in {"idle_detected", "scanning", "locked_passive", "soft_locked", "verifying_lock", "social_lock", "hostile_lock", "verify_failed", "locked"}:
-                self._begin_exit_sequence(
-                    state,
-                    show_welcome=self._state.name in {
-                        "locked_passive", "soft_locked", "verifying_lock",
-                        "social_lock", "hostile_lock", "verify_failed", "locked",
-                    },
-                )
+            from_overlay = self._state.name in _OVERLAY_STATES or (
+                self._state.name == "stranger" and self._deferred_lock_state is not None
+            )
+            if from_overlay or self._state.name in {"idle_detected", "scanning"}:
+                self._begin_exit_sequence(state, show_welcome=from_overlay)
                 return
-
-
             self.apply_state(get_state("idle"))
             return
 
@@ -336,6 +344,7 @@ class IslandWidget(QWidget):
         if (
             self._state.name == "verifying_lock"
             and state.name in {"social_lock", "stranger"}
+            and not immediate
             and not self._reduce_motion
         ):
             if getattr(self, "_deferred_lock_state", None) is None or state.name != "stranger":
@@ -343,7 +352,6 @@ class IslandWidget(QWidget):
             state = get_state("stranger")
 
         # Enforce minimum verification scan time (650ms) before transitioning out of verifying_lock
-        immediate = state.name in _IMMEDIATE_STATES or state.multiple_faces or state.windows_handoff_pending
         if self._state.name == "verifying_lock" and not immediate and not self._reduce_motion:
             elapsed = time.monotonic() - getattr(self, "_verify_start_time", 0.0)
             min_duration = 0.65
@@ -366,13 +374,6 @@ class IslandWidget(QWidget):
             self._verify_start_time = time.monotonic()
 
         previous_mode = self._state.mode
-
-        # If it's the same state name, do not reset running animations or morphs
-        if state.name == self._state.name:
-            self._state = state
-            self._visible_state = state
-            self.update()
-            return
 
         content_changed = (
             state.label != self._visible_state.label
@@ -503,6 +504,8 @@ class IslandWidget(QWidget):
         self._anim_dot_scan_active = False
         self._anim_scan_active = False
         self._anim_orb_active = False
+        self._anim_shake_active = False
+        self._shake_offset = 0.0
         self._alpha = 1.0
 
         if not self._reduce_motion:
@@ -516,6 +519,8 @@ class IslandWidget(QWidget):
         self._verified_dwell_timer.start(_VERIFIED_DURATION_MS)
 
     def _after_verified(self) -> None:
+        if not self._in_exit_sequence or self._state.name != "active":
+            return
         if self._show_welcome_after_verification:
             self._begin_welcome()
         else:
@@ -550,7 +555,9 @@ class IslandWidget(QWidget):
         self.update()
 
     def _begin_pill_fade(self) -> None:
-        """Instant Sucking Blipp: Rapidly contract pill to a dot and snap hide."""
+        """Contract the confirmation to a dot only while it still owns the pill."""
+        if not self._in_exit_sequence or self._state.name not in ("active", "welcome"):
+            return
         if not self._reduce_motion:
             self._content_alpha = 0.0
             self._target_w = 4.0
@@ -565,6 +572,10 @@ class IslandWidget(QWidget):
 
     def _finish_exit_sequence(self) -> None:
         """Clean up after exit sequence completes."""
+        self._verified_dwell_timer.stop()
+        self._welcome_dwell_timer.stop()
+        self._hovered = False
+        self._hover_progress = 0.0
         self._in_exit_sequence = False
         self._show_welcome_after_verification = False
         self._pill_opacity = 1.0

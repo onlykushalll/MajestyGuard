@@ -37,6 +37,7 @@ def _bare_daemon() -> MajestyGuardDaemon:
     daemon.motion = FakeMotion()
     daemon._stop = threading.Event()
     daemon._loop_wake = threading.Event()
+    daemon._session_events = queue.Queue()
     daemon._absent_frames = 0
     daemon._stranger_frames = 0
     daemon._active_reacquire_grace_frames = 0
@@ -253,6 +254,188 @@ def test_manual_lock_does_not_claim_success_when_ui_cannot_start(monkeypatch, tm
     daemon._handle_session_event(SessionEvent.MANUAL_PRIVACY_LOCK)
     assert daemon.state == State.IDLE and not daemon.ipc.states
     assert not (tmp_path / "lock_state.txt").exists()
+
+
+def test_shortcut_reason_survives_passive_ticks_before_island_connects(monkeypatch, tmp_path):
+    from ipc_server import IPCServer
+    from session_monitor import SessionEvent
+
+    monkeypatch.setattr(daemon_main, "_MG_STATE_DIR", tmp_path)
+    monkeypatch.setattr(daemon_main.audit_log, "record", Mock())
+    daemon = _bare_daemon()
+    daemon.ipc = IPCServer()
+    daemon._loop_wake.wait = Mock()
+    daemon._launch_ui = daemon._ensure_overlay_alive_if_needed = Mock()
+    daemon._handle_session_event(SessionEvent.MANUAL_PRIVACY_LOCK)
+    for _ in range(3):
+        daemon._handle_passive_soft_lock()
+    initial = daemon.ipc.get_state()
+    assert (initial["state"], initial["detail"]) == ("locked_passive", "manual_lock")
+    daemon.ipc.broadcast_state("verifying_lock")
+    assert daemon.ipc.get_state()["state"] == "verifying_lock"
+
+
+def test_hotkey_during_real_loop_read_discards_frame_and_parks(monkeypatch, tmp_path):
+    import numpy as np
+    from ipc_server import IPCServer
+    from session_monitor import SessionMonitor, WM_HOTKEY
+
+    monkeypatch.setattr(daemon_main, "_MG_STATE_DIR", tmp_path)
+    monkeypatch.setattr(daemon_main.audit_log, "record", Mock())
+    daemon = _bare_daemon()
+    daemon._control_ready = daemon._persistent_idle_loop = True
+    daemon._session_events = queue.Queue()
+    daemon._ui_commands = queue.Queue()
+    daemon._launch_ui = Mock()
+    daemon._ensure_overlay_alive_if_needed = Mock()
+    daemon._idle_check_deadline = daemon_main.time.monotonic() + 5
+    daemon.ipc = IPCServer()
+    daemon._tick_guarded = Mock()
+    daemon._open_camera = Mock()
+    monitor = SessionMonitor(daemon._queue_session_event, manual_lock_hotkey=True)
+    monitor._hwnd = 123
+    monitor._register_manual_lock_hotkey(SimpleNamespace(RegisterHotKey=Mock()))
+    frame = np.full((8, 8, 3), 23, np.uint8)
+    read_started, resume = threading.Event(), threading.Event()
+    def read():
+        read_started.set()
+        assert resume.wait(4)
+        return True, frame
+    cap = SimpleNamespace(read=read, release=Mock())
+    daemon._cap = cap
+    daemon._loop_wake.wait = lambda *_: daemon.stop()
+    worker = threading.Thread(target=daemon._run_loop)
+    worker.start()
+    try:
+        assert read_started.wait(2)
+        monitor._wnd_proc(123, WM_HOTKEY, 1, (ord("L") << 16) | 6)
+        assert daemon.state == State.SOFT_LOCK
+        cap.release.assert_not_called()
+    finally:
+        resume.set()
+        worker.join(4)
+    assert not worker.is_alive()
+    assert not frame.any()
+    cap.release.assert_called_once()
+    daemon._tick_guarded.assert_not_called()
+    daemon._open_camera.assert_not_called()
+    assert daemon.ipc.get_state()["detail"] == "manual_lock"
+
+
+@pytest.mark.parametrize("phase", ["warmup", "open", "read"])
+def test_shortcut_during_busy_driver_does_not_wait_or_release_on_listener(monkeypatch, tmp_path, phase):
+    from session_monitor import SessionEvent
+
+    monkeypatch.setattr(daemon_main, "_MG_STATE_DIR", tmp_path)
+    monkeypatch.setattr(daemon_main.audit_log, "record", Mock())
+    daemon = _bare_daemon()
+    daemon._persistent_idle_loop = True
+    daemon._session_events = queue.Queue()
+    daemon._control_ready = phase != "warmup"
+    daemon._idle_probe_starting = phase == "open"
+    daemon._camera_busy = phase == "read"
+    daemon._launch_ui = Mock()
+    daemon._release_camera = Mock()
+    daemon._queue_session_event(SessionEvent.MANUAL_PRIVACY_LOCK)
+    assert daemon.state == State.SOFT_LOCK and daemon._loop_wake.is_set()
+    assert daemon._session_events.empty()
+    daemon._launch_ui.assert_called_once()
+    daemon._release_camera.assert_not_called()
+
+
+def test_already_queued_lock_skips_costly_inference_and_never_skips_release(monkeypatch, tmp_path):
+    from session_monitor import SessionEvent
+
+    monkeypatch.setattr(daemon_main, "_MG_STATE_DIR", tmp_path)
+    monkeypatch.setattr(daemon_main.audit_log, "record", Mock())
+    daemon = _bare_daemon()
+    daemon.state = State.SCANNING
+    daemon._launch_ui = Mock()
+    daemon._write_camera_health_snapshot = Mock()
+    daemon.face_eng = Mock()
+    cap = daemon._cap = Mock()
+    daemon._queue_session_event(SessionEvent.MANUAL_PRIVACY_LOCK)
+    daemon._tick_guarded(None, 1)
+    daemon.face_eng.process_frame.assert_not_called()
+    assert daemon._tick_error_streak == 0
+    daemon._drain_session_events()
+    cap.release.assert_called_once()
+    assert daemon.state == State.SOFT_LOCK
+
+
+@pytest.mark.parametrize("phase", ["presence", "inference", "release"])
+def test_shortcut_during_long_native_call_wins_before_it_returns(monkeypatch, tmp_path, phase):
+    from session_monitor import SessionEvent
+
+    monkeypatch.setattr(daemon_main, "_MG_STATE_DIR", tmp_path)
+    monkeypatch.setattr(daemon_main.audit_log, "record", Mock())
+    daemon = _bare_daemon()
+    daemon._persistent_idle_loop = True
+    daemon._session_events = queue.Queue()
+    daemon._control_ready = True
+    daemon._launch_ui = Mock()
+    daemon._write_camera_health_snapshot = Mock()
+    daemon._set_vcam_keepwarm = Mock()
+    daemon.state = State.IDLE if phase == "presence" else State.SCANNING
+    at_interrupt = []
+
+    def interrupt(*args):
+        daemon._queue_session_event(SessionEvent.MANUAL_PRIVACY_LOCK)
+        at_interrupt.append(daemon.state)
+        return True
+
+    if phase == "release":
+        daemon._cap = SimpleNamespace(release=interrupt)
+        daemon._finish_idle_check_owner(confidence=.91, liveness=.9)
+    else:
+        daemon.presence = SimpleNamespace(has_face=interrupt)
+        daemon.face_eng = SimpleNamespace(process_frame=interrupt)
+        daemon._tick_guarded(None, 1)
+        assert daemon._tick_error_streak == 0
+    assert at_interrupt == [State.SOFT_LOCK]
+    assert daemon.state is State.SOFT_LOCK
+    assert daemon.ipc.states[-1] == ("locked_passive", {"detail": "manual_lock"})
+    assert (tmp_path / "idle_check_result.txt").read_text().strip() == "LOCKED"
+
+
+def test_hotkey_during_warmup_preserves_lock_through_startup(tmp_path, monkeypatch):
+    from session_monitor import SessionEvent
+
+    monkeypatch.setattr(daemon_main, "_MG_STATE_DIR", tmp_path)
+    monkeypatch.setattr(daemon_main.audit_log, "record", Mock())
+    monkeypatch.setattr(daemon_main, "WHCDF_IPC_ENABLED", False)
+    monkeypatch.setattr(daemon_main, "SERVICE_IPC_ENABLED", False)
+    for dep in ("CMDServer", "build_user_pipe_security_attributes", "ShutdownServer"):
+        monkeypatch.setattr(daemon_main, dep, Mock())
+    daemon = MajestyGuardDaemon()
+    daemon._persistent_idle_loop = daemon._idle_check_mode = True
+    daemon.ipc = daemon.session_monitor = Mock()
+    for dep in ("_launch_ui", "_start_overlay_watchdog", "_start_loop_stall_guard",
+                "_warmup_inference", "_run_loop", "_write_camera_health_snapshot"):
+        setattr(daemon, dep, Mock())
+    daemon._load_cv_engine = lambda: daemon._queue_session_event(SessionEvent.MANUAL_PRIVACY_LOCK)
+    daemon._start_and_run()
+    assert daemon.state == State.SOFT_LOCK
+    assert (tmp_path / "idle_check_result.txt").read_text().strip() == "LOCKED"
+
+
+def test_expired_match_does_not_report_unlock(monkeypatch, tmp_path, caplog):
+    monkeypatch.setattr(daemon_main, "_MG_STATE_DIR", tmp_path)
+    monkeypatch.setattr(daemon_main.audit_log, "record", Mock())
+    monkeypatch.setattr(daemon_main, "get_idle_seconds", lambda: 44.)
+    daemon = _bare_daemon()
+    daemon.state = State.SCANNING
+    daemon._idle_check_deadline = 1.
+    daemon.face_eng = Mock()
+    daemon.face_eng.process_frame.return_value = SimpleNamespace(
+        raw_face_count=1, face_count=1, recognition_score=.9, liveness_score=.9, presence_confidence=.9,
+    )
+    daemon._log_frame_result = Mock()
+    with caplog.at_level("INFO"):
+        daemon._tick_scanning(None, 1)
+    assert daemon.state == State.SOFT_LOCK
+    assert "active" not in [s for s, _ in daemon.ipc.states]
+    assert "SCANNING -> ACTIVE" not in caplog.text
 
 
 @pytest.mark.parametrize("second, starts", [(0.02, 0), (30.3, 1)])

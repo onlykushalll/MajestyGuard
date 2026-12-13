@@ -167,10 +167,17 @@ class IPCServer:
         if generation is not None:
             payload["generation"] = int(generation)
         with self._lock:
+            # A fresh overlay may take longer to connect than the first passive
+            # tick. Don't let a heartbeat erase a not-yet-sent shortcut cue.
+            # Real state changes (including a Windows handoff) always supersede it.
+            if (state == "locked_passive" and detail == "Press Space to verify"
+                    and self._state.get("state") == state and self._state.get("detail") == "manual_lock"
+                    and self._state.get("generation") == generation and self._has_new_state.is_set()):
+                return
             self._seq += 1
             payload["seq"] = self._seq
             self._state = payload
-        self._has_new_state.set()
+            self._has_new_state.set()
         log.debug("IPCServer: state → %s", payload)
 
     def get_state(self) -> dict:
@@ -302,8 +309,8 @@ class IPCServer:
                         if self._stop.is_set():
                             break
                         if signaled:
-                            self._has_new_state.clear()
                             with self._lock:
+                                self._has_new_state.clear()
                                 payload = json.dumps(self._state, allow_nan=False) + "\n"
                             try:
                                 win32file.WriteFile(handle, payload.encode("utf-8"))
@@ -332,6 +339,7 @@ class IPCServer:
                 finally:
                     with self._lock:
                         self._client_handle = None
+                        self._client_connected.clear()
                     if handle is not None:
                         try:
                             win32pipe.DisconnectNamedPipe(handle)

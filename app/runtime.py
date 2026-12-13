@@ -35,6 +35,21 @@ class RuntimeStatus(Enum):
     DEGRADED = "degraded"
 
 
+def read_lock_marker(state_dir: Path) -> str | None:
+    """Bound reads on the UI thread. Missing and unreadable markers are distinct."""
+    try:
+        with (state_dir / "lock_state.txt").open("rb") as stream:
+            raw = stream.read(33)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return "UNAVAILABLE"
+    value = raw.strip().upper()
+    if len(raw) > 32 or value not in (b"UNLOCKED", b"LOCKED", b"VERIFYING"):
+        return "UNAVAILABLE"
+    return value.decode("ascii")
+
+
 # A daemon that dies unexpectedly is restarted with growing pauses; too many deaths in a short
 # window means something is really wrong (bad camera driver, corrupt install), so stop and say so
 # instead of restarting forever.
@@ -148,6 +163,21 @@ class Supervisor:
         if self._startup_result is None and self._started_at is not None and self._clock() - self._started_at >= 45:
             return "unconfirmed"
         return self._startup_result or "loading"
+
+    def shortcut_reading(self) -> Optional[str]:
+        """Display registration for this worker only. It may change while running."""
+        if not self._startup_token or self._process is None or self._process.poll() is not None:
+            return None
+        marker = self._local_app_data / "MajestyGuard" / "shortcut.status"
+        try:
+            with marker.open("rb") as stream:
+                raw = stream.read(128)
+        except OSError:
+            return None
+        for status in ("ready", "unavailable", "restarting"):
+            if raw == f"{self._startup_token} {status}".encode("ascii"):
+                return status
+        return None
 
     def start(self) -> bool:
         """Start protection on the user's request (forgives earlier crashes)."""
@@ -373,13 +403,7 @@ class Supervisor:
 
     def session_locked(self) -> bool:
         """True during a protected owner check or when the overlay lock is engaged."""
-        try:
-            text = (self._settings_path.parent / "lock_state.txt").read_text(encoding="utf-8")
-        except FileNotFoundError:
-            return False
-        except (OSError, UnicodeError):
-            return True
-        return text.strip().upper() != "UNLOCKED"
+        return read_lock_marker(self._settings_path.parent) not in (None, "UNLOCKED")
 
     def controls_locked(self) -> bool:
         """Lifecycle and settings controls are unavailable while locked.

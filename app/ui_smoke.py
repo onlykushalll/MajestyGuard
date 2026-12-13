@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import secrets
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -17,11 +18,15 @@ class PreviewSupervisor:
     def enrollment_present(self):
         return True
 
+    def pause(self):
+        self.runtime_status = RuntimeStatus.PAUSED
+        return True
+
 
 def run() -> int:
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
     os.environ["MG_UI_REDUCE_MOTION"] = "1"
-    from PyQt6.QtCore import Qt
+    from PyQt6.QtCore import Qt, QTimer
     from PyQt6.QtGui import QMovie
     from PyQt6.QtWidgets import QApplication, QLabel
 
@@ -29,6 +34,7 @@ def run() -> int:
     from app.control_center import ControlCenter
     from app.launch import LaunchPanel
     from app.aperture import _INTRO_PATH
+    from app.access_pin import valid_pin
 
     app = QApplication([])
     with TemporaryDirectory(prefix="mg-ui-smoke-") as data:
@@ -108,13 +114,44 @@ def run() -> int:
         film.reject()
         dialog.accept()
         # Exercise the packaged Windows credential store against this temp profile only.
-        if not center._pin.set_pin("749260"):
+        test_pin = ""
+        while not valid_pin(test_pin):
+            test_pin = str(secrets.randbelow(900000) + 100000)
+        if not center._pin.set_pin(test_pin):
             return 13
         center._app_lock_enabled = True
         center._relock_control_center()
-        center._ask_pin = lambda *_: ("749260", True)
-        if center._app_gate_locked() or not center._confirm_pin_action("Pause protection"):
+        center.show_page(0)
+        supervisor.runtime_status = RuntimeStatus.RUNNING
+        center.refresh()
+        app.processEvents()
+        if center._app_gate_locked() or not center._primary_button.isVisible():
             return 14
+        seen = []
+        for button, expected in ((center._primary_button, RuntimeStatus.RUNNING),
+                                 (center._quick.primary, RuntimeStatus.PAUSED)):
+            if button is center._quick.primary:
+                center._quick.show()
+                app.processEvents()
+
+            def respond():
+                prompt = center._pin_dialog
+                if prompt is not None:
+                    seen.append(prompt.anchor is button and prompt.window() is button.window()
+                                and prompt.sheet.rect().contains(prompt.geometry()))
+                    prompt.field.setText(test_pin)
+                    if expected is RuntimeStatus.PAUSED:
+                        prompt.submit.click()
+                    else:
+                        prompt.cancel.click()
+
+            QTimer.singleShot(0, respond)
+            button.click()
+            if supervisor.status() is not expected or center._pin_dialog is not None:
+                return 18
+        if seen != [True, True]:
+            return 19
+        center._quick.hide()
         center.hide()
         return 0
 

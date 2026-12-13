@@ -395,6 +395,60 @@ def test_urgent_updates_discard_queued_scan_result(qapp, status):
     widget.close()
 
 
+@pytest.mark.parametrize("name,detail", [
+    ("hostile_lock", ""), ("camera_fault", "Camera disconnected"),
+    ("locked_passive", "multiple_faces"), ("verify_failed", "multiple_faces:30"),
+    ("social_lock", "Waiting for Windows sign-in"), ("locked_passive", "manual_lock"),
+])
+def test_urgent_state_wins_over_an_inflight_rejection(qapp, name, detail):
+    widget = island.IslandWidget()
+    try:
+        widget.apply_state(get_state("verifying_lock"))
+        widget._verify_start_time -= 1
+        widget.apply_state(get_state("social_lock"))
+        assert widget._anim_shake_active
+        widget.apply_state(get_state(name, detail=detail))
+        assert widget._visible_state.name == name
+        assert not widget._anim_shake_active and widget._deferred_lock_state is None
+        for _ in range(55):
+            widget._tick_animations()
+        assert widget._state.name == name
+        if detail.startswith("multiple_faces"):
+            assert widget._visible_state.multiple_faces
+        if detail == "Waiting for Windows sign-in":
+            assert widget._visible_state.windows_handoff_pending
+    finally:
+        widget.close()
+
+
+def test_late_result_does_not_flash_an_older_success_or_restore_its_timer(qapp):
+    widget = island.IslandWidget()
+    try:
+        widget.apply_state(get_state("camera_fault"))
+        # The next received update can be the final result after a fast retry.
+        widget.apply_state(get_state("active"))
+        assert widget._in_exit_sequence and widget._show_welcome_after_verification
+        widget._after_verified()
+        widget.apply_state(get_state("locked_passive"))
+        assert widget._visible_state.name == "locked_passive"
+        widget._verified_dwell_timer.timeout.emit()
+        widget._welcome_dwell_timer.timeout.emit()
+        assert not widget._in_exit_sequence and not widget._anim_pill_fade_active
+        assert widget._state.name == "locked_passive"
+    finally:
+        widget.close()
+
+
+def test_urgent_detail_replaces_pending_content_even_if_state_name_is_the_same(qapp):
+    widget = island.IslandWidget()
+    try:
+        widget.apply_state(get_state("locked_passive"))
+        widget.apply_state(get_state("locked_passive", detail="multiple_faces"))
+        assert widget._visible_state.multiple_faces and not widget._pending_state
+    finally:
+        widget.close()
+
+
 def test_hidden_pill_stops_frame_clock_after_welcome(qapp):
     widget = island.IslandWidget()
     widget.apply_state(get_state("locked_passive"))

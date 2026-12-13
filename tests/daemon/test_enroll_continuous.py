@@ -101,6 +101,31 @@ def test_good_face_produces_full_observation_with_copied_embedding():
     ec._zero(obs.embedding)
 
 
+@pytest.mark.parametrize("box,advice", [
+    ((-1, 140, 432, 360), "shift_left"),
+    ((208, 140, 641, 360), "shift_right"),
+    ((170, -3, 460, 320), "shift_down"),
+    ((170, 160, 460, 481), "shift_up"),
+    ((-10, 10, 651, 380), "move_back"),
+])
+def test_edge_crop_guides_in_mirrored_preview_before_embedding(box, advice):
+    an, calls = make_analyzer([good_face(bbox=box)])
+    an.embed = lambda *_: pytest.fail("clipped image reached the recognizer")
+    obs = an.observe(FRAME(), 1.0, 1)
+    assert obs.framing == advice and obs.face_box is not None
+    assert calls["live"] == 0
+
+
+def test_landmark_loss_gives_pose_or_light_guidance_not_a_spurious_focus_error():
+    face = good_face()
+    face.kps = None
+    an, _ = make_analyzer([face])
+    collector = ec.CoverageCollector()
+    assert collector.feed(an.observe(FRAME(), 1.0, 1)).reason == "pose"
+    an.measure_quality = lambda *_: SimpleNamespace(height_frac=.4, score=.1, illumination_mean=40)
+    assert collector.feed(an.observe(FRAME(), 1.1, 2)).reason == "too_dark"
+
+
 def test_bad_framing_or_quality_skips_liveness():
     an, calls = make_analyzer([good_face()], height=0.15)
     assert an.observe(FRAME(), 1.0, 1).framing == "move_closer"
@@ -257,6 +282,17 @@ def test_check_compares_the_same_fresh_views_and_never_trains(frozen):
     assert ("No accuracy result" if frozen else "Previous: -") in result
 
 
+def test_fresh_check_cannot_score_a_frame_used_for_training():
+    collector, clock = ec.CoverageCollector(), Clock()
+    stop = SimpleNamespace(is_set=lambda: False, wait=clock.sleep)
+    notices = []
+    result = run.compare_fresh_views(
+        SimpleNamespace(read=lambda: (True, FRAME())), None, collector, None, None,
+        stop, lambda reason, n: notices.append((reason, n)), now=clock, seconds=4,
+        seen_frames={run.zlib.crc32(memoryview(FRAME()))})
+    assert notices == [("duplicate_frame", 0)] and "No accuracy result" in result
+
+
 def test_check_explains_waiting_and_drops_late_frame():
     collector = ec.CoverageCollector()
     cap, clock = FakeCap(), Clock()
@@ -358,6 +394,16 @@ def test_identical_camera_frames_never_advance_enrollment():
     assert outcome.reason == "camera"
     assert any(f.reason == "duplicate_frame" for f in feedback)
     assert not c.samples
+
+
+def test_repeating_two_frames_cannot_calibrate_a_profile():
+    from itertools import cycle
+    c = ec.CoverageCollector(ec.CoverageConfig.guided_webcam())
+    images = cycle((FRAME(), FRAME() + 1))
+    cap = SimpleNamespace(read=lambda: (True, next(images).copy()))
+    outcome, _, feedback = session(cap, ScriptedAnalyzer(c), c)
+    assert outcome.reason == "camera" and not c.samples
+    assert any(f.reason == "duplicate_frame" for f in feedback)
 
 
 def test_dry_run_validates_but_writes_nothing(tmp_path):

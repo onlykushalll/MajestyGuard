@@ -218,6 +218,83 @@ def test_command_writer_queues_cancels_stale_writes_and_does_not_stamp_on_failur
     assert cancel_events == [True]
 
 
+def test_confirmation_waits_off_gui_and_drops_superseded_requests(monkeypatch):
+    from PyQt6.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication([])
+    mod = _load_ui_main()
+    entered, resume = threading.Event(), threading.Event()
+    delivered = []
+    calls = []
+    writer = mod.CommandWriter(write_timeout=1)
+    def delayed(payload, item=None):
+        calls.append(json.loads(payload)["cmd"])
+        entered.set()
+        return resume.wait(2)
+
+    monkeypatch.setattr(writer, "_sync_write_command", delayed)
+    commands = mod._OverlayCommands(writer, lambda: delivered.append(threading.get_ident()))
+    try:
+        commands.observe(mod.get_state("locked_passive"))
+        assert commands.verify("overlay_key")
+        assert entered.wait(.8)
+        first = commands._pending
+        for _ in range(20):
+            assert not commands.verify("island_click")
+        commands.observe(mod.get_state("locked_passive", detail="Press Space to verify"))
+        app.processEvents()
+        assert not first.done.is_set() and commands._timer.isActive() and not delivered
+        commands.observe(mod.get_state("active"))
+        assert first.cancelled.is_set() and not commands._timer.isActive()
+        resume.set()
+        assert first.done.wait(.8)
+        commands._poll()
+        assert calls == ["verify_requested"] and not delivered
+        commands.observe(mod.get_state("locked_passive"))
+        assert commands.verify("overlay_key")
+        assert commands._pending.done.wait(.8)
+        commands._poll()
+        assert delivered == [threading.get_ident()]
+        assert not commands.verify("overlay_key")
+    finally:
+        resume.set()
+        commands.cancel()
+        writer.close()
+
+
+def test_command_deadline_and_windows_fallback_cancel_pending_feedback():
+    from PyQt6.QtWidgets import QApplication
+    from unittest.mock import Mock
+
+    app = QApplication.instance() or QApplication([])
+    mod = _load_ui_main()
+    writer = mod.CommandWriter()
+    # Do not contact a real pipe. Hold queued items until the timer runs.
+    writer._ensure_worker = Mock()
+    feedback = Mock()
+    commands = mod._OverlayCommands(writer, feedback)
+    try:
+        assert commands.verify("overlay_key")
+        first = commands._pending
+        first.deadline = 0
+        commands._poll()
+        assert first.cancelled.is_set() and not commands._timer.isActive()
+        assert commands.verify("overlay_key")
+        second = commands._pending
+        commands.windows_lock_used()
+        assert second.cancelled.is_set()
+        assert json.loads(commands._pending.payload)["cmd"] == "windows_lock_used"
+        assert not commands.verify("overlay_key")
+        commands._pending.ok = True
+        commands._pending.done.set()
+        commands._poll()
+        app.processEvents()
+        feedback.assert_not_called()
+    finally:
+        commands.cancel()
+        writer.close()
+
+
 def test_signal_shutdown_handler_defers_to_qt_loop():
     mod = _load_ui_main()
     stop_event = threading.Event()

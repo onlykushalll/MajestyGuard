@@ -31,6 +31,12 @@ def request_verification_with_feedback(
     if not command_writer.verify_requested(source):
         return False
 
+    show_verification_feedback(shield, island, pipe_reader=pipe_reader)
+    return True
+
+
+def show_verification_feedback(shield, island, *, pipe_reader=None) -> None:
+    """Acknowledge a delivered command without granting access."""
     if pipe_reader is not None and hasattr(pipe_reader, "invalidate_state_cache"):
         pipe_reader.invalidate_state_cache()
 
@@ -38,4 +44,3 @@ def request_verification_with_feedback(
     if shield is not None:
         shield.apply_state(verifying)
     island.apply_state(verifying)
-    return True

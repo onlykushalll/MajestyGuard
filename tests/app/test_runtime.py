@@ -865,6 +865,22 @@ def test_live_orphan_with_locked_marker_keeps_controls_locked(tmp_path):
     assert supervisor.pause() is False
 
 
+def test_shortcut_status_belongs_to_current_protection_run(tmp_path):
+    sup = Supervisor(tmp_path, Path("python.exe"), tmp_path / "settings.json", local_app_data=tmp_path)
+    sup._process = FakeProcess()
+    sup._startup_token = "c" * 32
+    marker = tmp_path / "MajestyGuard" / "shortcut.status"
+    marker.parent.mkdir()
+    assert sup.shortcut_reading() is None
+    marker.write_text("x" * 32 + " ready")
+    assert sup.shortcut_reading() is None
+    for state in ("unavailable", "ready", "restarting"):
+        marker.write_text(sup._startup_token + " " + state)
+        assert sup.shortcut_reading() == state
+    sup._process.returncode = 0
+    assert sup.shortcut_reading() is None
+
+
 def test_missing_record_never_releases_a_locked_marker(tmp_path):
     supervisor = _orphan_supervisor(tmp_path, locked=True, record=None, probe_table={})
 

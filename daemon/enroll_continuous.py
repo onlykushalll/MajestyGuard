@@ -425,12 +425,8 @@ def finish(
 def _build_analyzer(config: CoverageConfig):
     import cv2  # noqa: F401
     from diagnostic_common import enhance_frame, resolve_resource_dir
-    from face_engine import _verify_model_pack_tofu
+    from face_engine import BuffaloModels, _verify_model_pack_tofu
     from face_quality import measure_face_quality
-    from import_speedups import skip_unused_insightface_modules
-    skip_unused_insightface_modules()
-    from insightface.app import FaceAnalysis
-    from insightface.app.common import Face
     from liveness_detector import LivenessDetector
 
     models = resolve_resource_dir("models_insightface")
@@ -440,23 +436,15 @@ def _build_analyzer(config: CoverageConfig):
     if not _verify_model_pack_tofu(str(live_dir), require_models=True):
         raise RuntimeError(f"Auxiliary model pack integrity check failed for {live_dir}")
     log.info("Loading face model")
-    app = FaceAnalysis(name="buffalo_l", root=str(models), providers=["CPUExecutionProvider"],
-                       allowed_modules=["detection", "recognition"])
+    app = BuffaloModels(str(models), ["CPUExecutionProvider"])
     # Enrollment can spend more on locating a small face than the live worker.
     app.prepare(ctx_id=0, det_size=(512, 512))
     log.info("Loading liveness model")
     liveness = LivenessDetector(model_dir=str(live_dir), defer_heavy_models=True)
     liveness.reset_session()
 
-    def detect_faces(frame):
-        boxes, landmarks = app.det_model.detect(frame, max_num=0, metric="default")
-        return [
-            Face(bbox=box[:4], kps=None if landmarks is None else landmarks[i], det_score=box[4])
-            for i, box in enumerate(boxes)
-        ]
-
     analyzer = Analyzer(
-        detect=detect_faces, measure_quality=measure_face_quality,
+        detect=app.detect, measure_quality=measure_face_quality,
         liveness_score=liveness.score_fast, enhance=enhance_frame, config=config,
         embed=app.models["recognition"].get,
     )

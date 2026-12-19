@@ -62,6 +62,7 @@ class ProcessReading:
     ram_bytes: int | None
     cpu_percent: float | None
     uptime_seconds: float | None
+    private_bytes: int | None = None
 
 
 class ResourceSampler:
@@ -87,10 +88,11 @@ class ResourceSampler:
                     if not sampling:
                         process = psutil.Process(pid)
                     with process.oneshot():
-                        ram = process.memory_info().rss
+                        memory = process.memory_info()
                         uptime = max(0.0, time.time() - process.create_time())
                     cpu = process.cpu_percent(interval=None) / self._cores
-                    readings.append(ProcessReading(group, pid, ram, cpu if sampling else None, uptime))
+                    readings.append(ProcessReading(group, pid, memory.rss, cpu if sampling else None,
+                                                   uptime, getattr(memory, "private", None)))
                     self._processes[pid] = process
                 except psutil.NoSuchProcess:
                     continue

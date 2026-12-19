@@ -19,7 +19,11 @@ $json = & $PythonPath (Join-Path $PSScriptRoot 'stage_update.py') $PreviousBundl
 if ($LASTEXITCODE -ne 0) { throw 'Could not stage the update. Use the full installer.' }
 $delta = ($json -join [Environment]::NewLine) | ConvertFrom-Json
 $base = $delta.base_executables
+$brandIcon = Join-Path $out 'majestyguard.ico'
+& $PythonPath (Join-Path $PSScriptRoot '..\tools\render_brand_icon.py') $brandIcon
+if ($LASTEXITCODE -ne 0) { throw 'Could not render the update icon.' }
 $compileArgs = @(
+    "/DBrandIcon=$brandIcon",
     "/O$out", "/FMajestyGuard-Update-from-$FromVersion", "/DBundleRoot=$stage", "/DPatchFromVersion=$FromVersion",
     "/DPatchCenterSHA256=$($base.'MajestyGuard/MajestyGuard.exe')",
     "/DPatchDaemonSHA256=$($base.'MajestyGuardDaemon/MajestyGuardDaemon.exe')",

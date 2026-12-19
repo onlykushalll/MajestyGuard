@@ -48,6 +48,7 @@ from app.cc_widgets import (
     Surface, TabStrip, Toggle, TransportButton, WorkspaceBackground, make_tray_icon,
 )
 from app.config import load_settings
+from daemon.session_monitor import LOCK_COMBOS, LOCK_KEYS
 from app.diagnostics import ResourceSampler, TimingSnapshot, format_ms, read_timing_snapshot
 from app.motion_preview import MotionPreview
 from app.pin_cloud import PinCloud
@@ -831,27 +832,49 @@ class ControlCenter(QMainWindow):
         idle_box.addLayout(row)
         self._timeout_note = _label("", "detail", idle, True)
         idle_box.addWidget(self._timeout_note)
+        shortcut = QHBoxLayout()
+        shortcut.setSpacing(6)
+        shortcut.addWidget(_label("Preferred lock key", "rowTitle", idle, True), 1)
+        shortcut.addWidget(_label("Ctrl+Alt+Shift+", "detail", idle))
+        self._shortcut_keys = QButtonGroup(idle)
+        self._preferred_key = load_settings(self._settings_path).lock_shortcut
+        self._key_save_failed = False
+        for index, letter in enumerate(LOCK_KEYS):
+            key = QPushButton(letter, idle)
+            key.setObjectName("filter")
+            key.setCheckable(True)
+            key.setChecked(letter == self._preferred_key)
+            key.setFixedSize(44, 34)
+            combo = LOCK_COMBOS[f"ready:{letter}"]
+            key.setAccessibleName(f"Prefer {combo}")
+            key.setToolTip(f"Lock with {combo}")
+            self._shortcut_keys.addButton(key, index)
+            shortcut.addWidget(key)
+        self._shortcut_keys.idClicked.connect(self._save_shortcut)
+        idle_box.addLayout(shortcut)
+        self._shortcut_note = _label("", "detail", idle, True)
+        idle_box.addWidget(self._shortcut_note)
         box.addWidget(idle)
 
         boundary, boundary_box = _card(page)
         boundary_box.addWidget(_label("When protection locks", "cardTitle", boundary))
         self._lock_destination = QButtonGroup(boundary)
-        choices = QHBoxLayout()
-        choices.setSpacing(16)
+        choices = QGridLayout()
+        choices.setHorizontalSpacing(16)
+        choices.setVerticalSpacing(8)
         for index, (title, note) in enumerate((
             ("Privacy overlay", "Use face verification to return. Touchpad gestures may expose apps."),
             ("Windows sign-in", "Lock the Windows session. Return with your usual Windows sign-in method."),
         )):
-            column = QVBoxLayout()
             choice = QPushButton(title, boundary)
             choice.setObjectName("filter")
             choice.setCheckable(True)
             choice.setAccessibleDescription(note)
             choice.setCursor(Qt.CursorShape.PointingHandCursor)
             self._lock_destination.addButton(choice, index)
-            column.addWidget(choice)
-            column.addWidget(_label(note, "detail", boundary, True))
-            choices.addLayout(column, 1)
+            choices.addWidget(choice, 0, index)
+            choices.addWidget(_label(note, "detail", boundary, True), 1, index, Qt.AlignmentFlag.AlignTop)
+            choices.setColumnStretch(index, 1)
         selected = int(load_settings(self._settings_path).windows_signin_on_overlay)
         self._lock_destination.button(selected).setChecked(True)
         boundary_box.addLayout(choices)
@@ -960,7 +983,7 @@ class ControlCenter(QMainWindow):
         health_box.addLayout(health_header)
         self._health_values = {}
         self._health_dots = {}
-        for name in ("Worker", "Engine", "Camera", "Ctrl + Shift + L"):
+        for name in ("Worker", "Engine", "Camera", "Lock shortcut"):
             row = QHBoxLayout()
             dot = Dot("idle", 10, health)
             row.addWidget(dot)
@@ -982,7 +1005,12 @@ class ControlCenter(QMainWindow):
         self._worker_cpu.setToolTip("Share of total CPU capacity used by the protection worker and helpers.")
         box.addLayout(row)
         trace_card, trace_box = _card(page, margins=(18, 12, 18, 10), spacing=3)
-        trace_box.addWidget(_label("Worker memory", "rowTitle", trace_card))
+        trace_header = QHBoxLayout()
+        trace_header.addWidget(_label("Worker memory", "rowTitle", trace_card), 1)
+        self._private_commit = _label("", "detail", trace_card)
+        self._private_commit.setToolTip("Memory Windows has committed to the worker. Some may be on disk, not in RAM.")
+        trace_header.addWidget(self._private_commit)
+        trace_box.addLayout(trace_header)
         self._memory_trace = MemoryTrace(trace_card)
         trace_box.addWidget(self._memory_trace)
         box.addWidget(trace_card)
@@ -1067,6 +1095,13 @@ class ControlCenter(QMainWindow):
             "unconfirmed": ("Startup not confirmed", "warn"),
         }.get(startup, ("Not running", "idle") if inactive else
               ("Loading", "info") if status is RuntimeStatus.STARTING else ("Not reported", "idle"))
+        if startup == "ready":
+            models = getattr(self._supervisor, "model_reading", lambda: None)()
+            engine = {
+                "parked": ("Models parked", "ok"),
+                "warming": ("Preparing models", "info"),
+                "unavailable": ("Face check unavailable", "warn"),
+            }.get(models, engine)
         camera = ("Not requested", "idle") if inactive else (
             ("Awaiting worker", "idle") if startup == "loading" or status is RuntimeStatus.STARTING else {
                 "In use": ("In use", "ok"),
@@ -1075,7 +1110,7 @@ class ControlCenter(QMainWindow):
             }.get(self._camera_caption.text(), ("Not reported", "idle"))
         )
         shortcut = {
-            "ready": ("Registered", "ok"),
+            **{status: (key, "ok") for status, key in LOCK_COMBOS.items()},
             "unavailable": ("Shortcut unavailable", "warn"),
             "restarting": ("Reconnecting", "warn"),
         }.get(getattr(self, "_shortcut_state", None), ("Not reported", "idle"))
@@ -1113,6 +1148,7 @@ class ControlCenter(QMainWindow):
         self._refresh_health(status, readings)
         if readings is None:
             self._memory_trace.observe(None)
+            self._private_commit.clear()
             for label in (self._worker_ram, self._center_ram, self._worker_cpu):
                 label.setText("--")
             self._process_detail.setText("Process readings unavailable.")
@@ -1123,6 +1159,10 @@ class ControlCenter(QMainWindow):
 
         workers = [item for item in readings if item.group == "Protection"]
         centers = [item for item in readings if item.group == "Control Center"]
+        self._private_commit.setText(
+            f"Private commit: {ram(sum(item.private_bytes for item in workers))}"
+            if workers and all(item.private_bytes is not None for item in workers) else ""
+        )
         self._memory_trace.observe(sum(item.ram_bytes for item in workers)
                                    if all(item.ram_bytes is not None for item in workers) else None)
         for label, group in ((self._worker_ram, workers), (self._center_ram, centers)):
@@ -1403,14 +1443,17 @@ class ControlCenter(QMainWindow):
         grid = QGridLayout()
         grid.setHorizontalSpacing(14)
         grid.setVerticalSpacing(8)
-        for r, (combo, what) in enumerate((("Ctrl + Shift + L", "Lock now while protection is running"),
+        for r, (combo, what) in enumerate((("", "Lock while protection is running"),
                                            (f"Ctrl + 1 to {len(_PAGES)}", "Switch tab"), ("Ctrl + R", "Re-enroll face"),
                                            ("Ctrl + D", "Open diagnostics"))):
             cap = _label(combo, "keycap", keys)
             cap.setAlignment(Qt.AlignmentFlag.AlignCenter)
             grid.addWidget(cap, r, 0)
-            grid.addWidget(_label(what, "detail", keys), r, 1)
-        grid.setColumnStretch(2, 1)
+            if r == 0:
+                self._about_lock_key = cap
+            grid.addWidget(_label(what, "detail", keys, True), r, 1)
+        grid.setColumnStretch(1, 1)
+        self._update_shortcut_note(self._supervisor.status())
         kbox.addLayout(grid)
         content.addWidget(keys)
         content.addStretch()
@@ -1441,6 +1484,7 @@ class ControlCenter(QMainWindow):
         if self._about_film is not None:
             self._about_film.reject()
         self._about_dialog = None
+        self._about_lock_key = None
         self._touchpad_settings_button = None
         self._touchpad_note = None
 
@@ -1693,7 +1737,8 @@ class ControlCenter(QMainWindow):
                        self._save_timeout_button, self._info_button, self._background_activity, self._app_lock_switch,
                        self._history_visibility, self._practice_button, self._display_choice,
                        self._release_alert, *self._lock_destination.buttons(), self._change_pin_button,
-                       self._app_lock_shortcut, self._forgot_pin, *self._preset_buttons):
+                       self._app_lock_shortcut, self._forgot_pin, *self._preset_buttons,
+                       *self._shortcut_keys.buttons()):
             widget.setEnabled(not locked)
         if locked:
             if self._app_access_granted and not operation_pending:
@@ -1841,6 +1886,7 @@ class ControlCenter(QMainWindow):
         self._enrolled = enrolled
         self._shortcut_state = (getattr(self._supervisor, "shortcut_reading", lambda: None)()
                                 if status is RuntimeStatus.RUNNING else None)
+        self._update_shortcut_note(status)
         artwork = ("starting" if status is RuntimeStatus.STARTING or startup == "loading" else
                    "running" if status is RuntimeStatus.RUNNING and startup in (None, "ready") else None)
         self._set_protection_art(artwork if enrolled and not enrolling else None)
@@ -1871,9 +1917,13 @@ class ControlCenter(QMainWindow):
             self._quick.routes[key].setAccessibleDescription(value)
         health_note = (getattr(self._supervisor, "control_note", lambda: "")()
                        or (detail if status is RuntimeStatus.DEGRADED else ""))
+        registered = LOCK_COMBOS.get(self._shortcut_state)
         if not health_note and self._shortcut_state == "unavailable":
-            health_note = "Ctrl+Shift+L is unavailable. Check for another app using this shortcut."
+            health_note = "Lock shortcut unavailable. Retrying in 15 seconds."
+        if not health_note and registered and self._shortcut_state != f"ready:{self._preferred_key}":
+            health_note = f"Lock shortcut: {registered} (alternate)"
         self._tray.setToolTip("MajestyGuard: " + ("Session locked" if locked else text)
+                              + (f"\nLock: {registered}" if registered and not locked and not health_note else "")
                               + (f"\n{health_note}" if health_note and not locked else ""))
         if health_note != self._tray_health:
             self._tray_health = health_note
@@ -2194,6 +2244,36 @@ class ControlCenter(QMainWindow):
         self._timeout_note.setText("The idle timeout could not be saved.")
         return False
 
+    def _update_shortcut_note(self, status):
+        state = getattr(self, "_shortcut_state", None)
+        current = LOCK_COMBOS.get(state)
+        preferred = LOCK_COMBOS[f"ready:{self._preferred_key}"]
+        if self._key_save_failed:
+            note = "Could not save the shortcut."
+        elif current:
+            note = (f"Active: {current}" if current == preferred else
+                    f"Active: {current}. Using an alternate shortcut for this session.")
+        elif state == "unavailable":
+            note = "No shortcut registered. Retrying every 15 seconds."
+        elif status in (RuntimeStatus.RUNNING, RuntimeStatus.STARTING):
+            note = "Waiting for shortcut registration."
+        else:
+            note = "Available while protection is running."
+        self._shortcut_note.setText(note)
+        if (cap := getattr(self, "_about_lock_key", None)) is not None:
+            cap.setText(current or ("Not registered" if status is RuntimeStatus.RUNNING else preferred))
+
+    def _save_shortcut(self, index):
+        key = LOCK_KEYS[index]
+        save = getattr(self._supervisor, "set_lock_shortcut", None)
+        self._key_save_failed = self._refuse_while_locked() or not callable(save) or not save(key)
+        if self._key_save_failed:
+            self._shortcut_keys.button(LOCK_KEYS.index(self._preferred_key)).setChecked(True)
+        else:
+            self._preferred_key = key
+            self._shortcut_state = None
+        self._update_shortcut_note(self._supervisor.status())
+
     def _save_background_activity(self, _index: int) -> None:
         choice = self._background_activity
         save = getattr(self._supervisor, "set_background_activity", None)
@@ -2287,6 +2367,7 @@ class ControlCenter(QMainWindow):
             f"Status: {status}",
             *(f"{name}: {label.text()}" for name, label in self._health_values.items()),
             f"Worker RAM: {self._worker_ram.text()}",
+            self._private_commit.text() or "Private commit: --",
             f"App RAM: {self._center_ram.text()}",
             f"Worker CPU: {self._worker_cpu.text()}",
             f"Last face unlock: {self._verify_time.text()}",

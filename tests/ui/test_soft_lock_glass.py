@@ -153,6 +153,39 @@ def test_lens_image_cached_and_disable_switch(overlay, monkeypatch):
     assert overlay._lens_image(rect, 30.0, tint_alpha=0.2) is None
 
 
+def test_lock_intro_is_opaque_and_keys_interrupt_cosmetic_delay(overlay, monkeypatch):
+    overlay._fade.stop()
+    overlay._opacity_value = 0.
+    overlay._manual_intro_at = 200.
+    monkeypatch.setattr(soft_lock.time, "monotonic", lambda: 200.1)
+    first = overlay.grab().toImage()
+    assert first.pixelColor(1, 1).alpha() == 255
+    overlay._opacity_value = 1.
+    before = overlay.grab().toImage()
+    overlay._mark_key("SPACE")
+    assert overlay._manual_intro_at is None
+    assert before != overlay.grab().toImage()
+
+
+def test_late_backdrop_fades_without_exposing_the_desktop(overlay, monkeypatch):
+    from PyQt6.QtGui import QColor, QImage
+    overlay._fade.stop()
+    overlay._opacity_value = 1.
+    overlay._reduce_motion = False
+    overlay._manual_intro_at = 100.
+    image = QImage(64, 64, QImage.Format.Format_RGB32)
+    image.fill(QColor("#4477CC"))
+    pixels = []
+    for when in (101., 101.16, 101.35):
+        monkeypatch.setattr(soft_lock.time, "monotonic", lambda: when)
+        if not pixels:
+            overlay._on_background_ready(image, overlay._lock_generation)
+        color = overlay.grab().toImage().pixelColor(1, 1)
+        assert color.alpha() == 255
+        pixels.append(color.red())
+    assert pixels[0] > pixels[1] > pixels[2]
+
+
 def test_paint_works_with_and_without_glass(overlay):
     from PyQt6.QtGui import QPixmap
 

@@ -37,6 +37,9 @@ def test_installer_waits_for_protection_to_exit_without_shutting_apps_down():
     assert "CloseApplications=no" in text and "RestartApplications=no" in text
     assert "taskkill" not in text.lower()
     assert "SetupIconFile={#BrandIcon}" in text
+    for script in ("build_bundle.ps1", "build_update.ps1"):
+        builder = (ROOT / "packaging" / script).read_text(encoding="utf-8")
+        assert "render_brand_icon.py" in builder and '"/DBrandIcon=$brandIcon"' in builder
 
 
 def test_uninstall_preserves_enrollment_unless_explicitly_selected():

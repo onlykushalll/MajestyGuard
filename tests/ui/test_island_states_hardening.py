@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import sys
+from itertools import product
 from pathlib import Path
 from unittest.mock import patch
 
@@ -65,6 +66,108 @@ def test_manual_lock_shows_locking_then_locked_without_changing_the_lock_state(q
         assert w._state.name == "locked_passive" and w._state.label == "Locked"
         assert w._state.detail == "Press Space to verify"
         assert not w._manual_lock_timer.isActive()
+    finally:
+        w.close()
+
+
+@pytest.mark.parametrize("reduced", [True, False])
+def test_manual_lock_opens_from_dot_without_delaying_or_replaying(qapp, reduced):
+    w = island.IslandWidget()
+    w._reduce_motion = reduced
+    try:
+        with patch.object(island.time, "monotonic", return_value=123.) as clock:
+            w.apply_state(get_state("locked_passive", detail="manual_lock"))
+            target = get_state("locked_passive")
+            assert w._state.name == target.name
+            assert w._anim_w == (target.width if reduced else 10)
+            assert w._anim_h == (target.height if reduced else 10)
+            widths = []
+            for ms in (20, 90, 180, 290, 375, 500, 710, 815, 940):
+                clock.return_value = 123. + ms / 1000
+                w.apply_state(target)
+                w._tick_animations()
+                widths.append(w._anim_w)
+                assert 10 <= w._anim_h <= target.height
+                assert w._manual_lock_timer.isActive()
+                assert not w.grab().isNull()
+            assert widths == sorted(widths)
+            if not reduced:
+                assert 140 < widths[4] < 190
+            assert widths[-1] == target.width
+            w._finish_manual_lock_feedback()
+            assert w._visible_state.label == "Locked"
+            assert w._anim_w == target.width and w._anim_h == target.height
+    finally:
+        w.close()
+
+
+@pytest.mark.parametrize("name,detail", [
+    ("locked_passive", "multiple_faces"), ("locked_passive", "Waiting for Windows sign-in"),
+    ("locked_passive", "models_unavailable"), ("camera_fault", ""),
+    ("verifying_lock", ""), ("idle", ""), ("active", ""),
+])
+def test_manual_lock_interruption_never_replays_a_stale_title(qapp, name, detail):
+    w = island.IslandWidget()
+    try:
+        w.apply_state(get_state("locked_passive", detail="manual_lock"))
+        interrupt = get_state(name, detail=detail)
+        w.apply_state(interrupt)
+        w._finish_manual_lock_feedback()
+        assert not w._manual_lock_timer.isActive()
+        assert w._state.name == name
+        assert w._state.label != "Locking..."
+        if name == "locked_passive":
+            assert w._visible_state == interrupt and w._anim_w == interrupt.width
+    finally:
+        w.close()
+
+
+@pytest.mark.parametrize("reduced", [True, False])
+def test_urgent_states_own_the_pill_even_after_old_animation_callbacks(qapp, reduced):
+    starts = (
+        (), ("scanning",), ("locked_passive",), ("manual",), ("manual", "verifying_lock"),
+        ("verifying_lock", "verify_failed"), ("verifying_lock", "stranger", "social_lock"),
+        ("locked_passive", "active"), ("locked_passive", "active", "welcome"),
+        ("locked_passive", "active", "welcome", "fade"), ("camera_fault", "active"),
+        ("stranger",), ("multiple", "verifying_lock"), ("locked_passive", "pending"),
+        ("locked_passive", "models"), ("verifying_lock", "active", "manual"),
+    )
+    details = {"manual": "manual_lock", "multiple": "multiple_faces",
+               "pending": "Waiting for Windows sign-in", "models": "models_unavailable"}
+
+    def state(name):
+        return get_state("locked_passive", detail=details[name]) if name in details else get_state(name)
+
+    interrupts = ("camera_fault", "multiple", "pending", "models", "hostile_lock", "idle")
+    w = island.IslandWidget()
+    w.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    w._reduce_motion = reduced
+    try:
+        with patch.object(island.time, "monotonic", return_value=500.) as clock:
+            for sequence, final, delay in product(starts, interrupts, (0, .016, .075, .39)):
+                w.apply_state(get_state("idle"))
+                for action in sequence:
+                    if action == "welcome":
+                        w._after_verified()
+                    elif action == "fade":
+                        w._begin_pill_fade()
+                    else:
+                        w.apply_state(state(action))
+                    clock.return_value += delay
+                    w._tick_animations()
+                current = state(final)
+                w.apply_state(current)
+                w.apply_state(current)  # duplicate from the heartbeat
+                w._after_verified()
+                w._begin_pill_fade()
+                w._finish_manual_lock_feedback()
+                w._apply_deferred_scan_result()
+                clock.return_value += .12
+                w._tick_animations()
+                case = (sequence, final, delay)
+                assert w._state == w._visible_state == current, case
+                assert not w._in_exit_sequence and w._pending_state is None, case
+                assert w._manual_lock_target is None and w.isHidden() == (final == "idle"), case
     finally:
         w.close()
 

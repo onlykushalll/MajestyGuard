@@ -65,6 +65,12 @@ _PULSE_PERIOD_MS = 1800
 _FLASH_BLINKS = 4
 _FLASH_INTERVAL_MS = 110
 _FRAME_MS = 16
+_LOCK_FEEDBACK_MS = 980
+
+
+def _ease_window(ms: float, start: float, end: float) -> float:
+    t = min(1., max(0., (ms - start) / (end - start)))
+    return t * t * (3. - 2. * t)
 
 
 def _settle_axis(position, velocity, target, dt, rate):
@@ -250,13 +256,27 @@ class IslandWidget(QWidget):
         self._welcome_dwell_timer.timeout.connect(self._begin_pill_fade)
 
         self._manual_lock_target: IslandState | None = None
+        self._lock_birth: float | None = None
+        self._lock_ms = 0.
         self._manual_lock_timer = QTimer(self, singleShot=True)
+        self._manual_lock_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._manual_lock_timer.timeout.connect(self._finish_manual_lock_feedback)
 
     def _finish_manual_lock_feedback(self) -> None:
         target, self._manual_lock_target = self._manual_lock_target, None
         if target is not None:
             self.apply_state(target)
+
+    def _lock_geometry(self, now: float) -> None:
+        # Use elapsed time, not frame counts: a late repaint skips to the right
+        # point on the same trajectory instead of extending the intro.
+        self._lock_ms = ms = max(0., (now - self._lock_birth) * 1000.)
+        bloom = _ease_window(ms, 0., 180.)
+        open_title = _ease_window(ms, 75., 365.)
+        expand = _ease_window(ms, 660., 932.)
+        self._anim_w = 10. + 40.*bloom + 112.*open_title + (self._target_w - 162.)*expand
+        self._anim_h = 10. + 40.*bloom + (self._target_h - 50.)*expand
+        self._update_mask()
 
     def apply_state(self, state: IslandState) -> None:
         manual_lock = state.name == "locked_passive" and state.detail == "manual_lock"
@@ -270,11 +290,18 @@ class IslandWidget(QWidget):
                 return
         self._manual_lock_timer.stop()
         self._manual_lock_target = None
+        if self._lock_birth is not None:
+            self._lock_birth = None
+            if state.name == "locked_passive":
+                self._snap_exit_geometry()
         if manual_lock:
             state = replace(state, detail="")
             if self._state.name != state.name:
+                # Never collapse an existing warning/scan to a dot.
+                if not self._reduce_motion and self._state.name == "idle":
+                    self._lock_birth = time.monotonic()
                 self._manual_lock_target = state
-                self._manual_lock_timer.start(950)
+                self._manual_lock_timer.start(_LOCK_FEEDBACK_MS)
                 state = replace(state, label="Locking...")
 
         if state.name != "idle" and self._state.name == "idle":
@@ -293,7 +320,7 @@ class IslandWidget(QWidget):
 
         # Resolve priority before same-name and shake coalescing: a heartbeat
         # can carry a new handoff or another detected face.
-        immediate = (manual_lock or state.name in _IMMEDIATE_STATES or state.multiple_faces
+        immediate = (manual_lock or state.name in _IMMEDIATE_STATES or state.multiple_faces or state.models_unavailable
                      or state.windows_handoff_pending
                      or (self._in_exit_sequence and state.name in _OVERLAY_STATES))
         if state.name == self._state.name not in ("active", "welcome"):
@@ -451,7 +478,12 @@ class IslandWidget(QWidget):
             self._content_slide_y = 0.0
             self._content_alpha = 1.0
 
-        if self._reduce_motion:
+        if self._lock_birth is not None:
+            self._anim_morph_active = False
+            self._vel_w = self._vel_h = 0.
+            self._lock_geometry(self._lock_birth)
+            self.update()
+        elif self._reduce_motion:
             self._anim_w = self._target_w
             self._anim_h = self._target_h
             self._vel_w = 0.0
@@ -591,6 +623,8 @@ class IslandWidget(QWidget):
         self._anim_scan_active = self._anim_dot_scan_active = False
         self._anim_pulse_active = self._anim_flash_active = False
         self._main_timer.stop()
+        self._lens_cache_src = None
+        self._lens_cache = {}
         # Reset to idle
         idle = get_state("idle")
         self._state = idle
@@ -706,7 +740,10 @@ class IslandWidget(QWidget):
                     self._anim_content_active = False
             updated = True
 
-        if self._anim_morph_active:
+        if self._lock_birth is not None:
+            self._lock_geometry(now)
+            updated = True
+        elif self._anim_morph_active:
             rate = .73 if self._anim_pill_fade_active else .46
             self._anim_w, self._vel_w = _settle_axis(self._anim_w, self._vel_w, self._target_w, dt_scale, rate)
             self._anim_h, self._vel_h = _settle_axis(self._anim_h, self._vel_h, self._target_h, dt_scale, rate)
@@ -839,7 +876,11 @@ class IslandWidget(QWidget):
         self._paint_glow(painter, rect, radius, state)
         self._paint_body(painter, rect, radius, state)
         content_rect = rect.translated(0, int(round(self._content_slide_y)))
-        self._paint_content(painter, content_rect, visible)
+        if self._lock_birth is not None:
+            self._paint_lock_line(painter, rect, state, "latch", "Locked", "Verify to resume",
+                                  "Space", intro=self._lock_ms)
+        else:
+            self._paint_content(painter, content_rect, visible)
         painter.end()
 
     @staticmethod
@@ -1594,6 +1635,9 @@ class IslandWidget(QWidget):
             hint = "Only you should be in view" if state.retry_seconds else state.detail
             self._paint_lock_line(painter, rect, state, "pair", state.label, hint, key)
             return
+        if state.models_unavailable:
+            self._paint_lock_line(painter, rect, state, "shield", state.label, "Retry or use Windows", "Space")
+            return
         symbol, hint, key = {
             "social_lock": ("shield", "Owner verification required", "Space"),
             "hostile_lock": ("hold", "Press twice for Windows sign-in", "Tab"),
@@ -1603,22 +1647,35 @@ class IslandWidget(QWidget):
         display_hint = hint if state.name == "locked_passive" else state.detail or hint
         self._paint_lock_line(painter, rect, state, symbol, state.label, display_hint, key)
 
-    def _paint_lock_line(self, p, rect, state, symbol, title, hint, key):
+    def _paint_lock_line(self, p, rect, state, symbol, title, hint, key, *, intro=None):
         if state.width <= 0:
             return
         # One anchored layout through the morph. Reveal once it has room;
         # don't squeeze a long label into the preceding narrow pill.
-        aperture = min(1.0, max(0.0, (rect.width() / state.width - .66) / .34))
+        aperture = 1. if intro is not None else min(1.0, max(0.0, (rect.width() / state.width - .66) / .34))
         if aperture <= 0:
             return
         p.save()
-        p.setClipRect(rect.adjusted(8, 3, -8, -3), Qt.ClipOperation.IntersectClip)
+        p.setClipRect(rect, Qt.ClipOperation.IntersectClip)
         p.setOpacity(p.opacity() * self._alpha * self._content_alpha * aperture)
         cx, cy = rect.left() + 32.0, rect.center().y() + .5
         accent = QColor(state.accent_color)
+        if intro is not None:
+            cx = min(cx, rect.x() + rect.width()/2.)
+            reveal_badge = _ease_window(intro, 70., 202.)
+            if reveal_badge < 1.:
+                seed = QColor(accent)
+                seed.setAlphaF(1. - reveal_badge)
+                p.setBrush(seed)
+                p.setPen(Qt.PenStyle.NoPen)
+                r = 2.2 + 5.*reveal_badge
+                p.drawEllipse(QPointF(cx, cy), r, r)
+            p.setOpacity(p.opacity() * reveal_badge)
         # Tie the badge to the existing morph rather than starting another clock.
         reveal = 1. if self._reduce_motion else min(aperture, self._content_alpha)
         settle = (1. - reveal) ** 2
+        if intro is not None:
+            settle = 1. - _ease_window(intro, 310., 480.)
         glass = QColor(accent)
         glass.setAlpha(72)
         finish = QLinearGradient(QPointF(cx-11, cy-13), QPointF(cx+11, cy+13))
@@ -1678,6 +1735,43 @@ class IslandWidget(QWidget):
         align = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
         tx = int(cx + 24)
         right = rect.right() - 16
+        if intro is not None and intro < 946.:
+            text_in = _ease_window(intro, 248., 355.)
+            resolve = _ease_window(intro, 705., 850.)
+            p.save()
+            p.setOpacity(p.opacity() * text_in)
+            p.setFont(_font_px(11.5, QFont.Weight.DemiBold))
+            p.setPen(QColor("#F4F5F5"))
+            # Carry the word stem through the change of tense. Only the
+            # suffix rolls, leaving a stable visual anchor for the eye.
+            box = QRectF(tx, cy - 10.5 + 4*(1. - text_in) - 8.5*resolve, 96, 21)
+            p.drawText(box, align, "Lock")
+            stem = p.fontMetrics().horizontalAdvance("Lock")
+            outgoing = 1. - _ease_window(intro, 694., 770.)
+            incoming = _ease_window(intro, 761., 846.)
+            for suffix, opacity, offset in (("ing", outgoing, -5.*(1.-outgoing)),
+                                             ("ed", incoming, 5.*(1.-incoming))):
+                p.save()
+                p.setOpacity(p.opacity() * opacity)
+                p.drawText(box.translated(stem, offset), align, suffix)
+                p.restore()
+            x = tx + p.fontMetrics().horizontalAdvance("Locking") + 6.
+            p.setOpacity(p.opacity() * outgoing)
+            p.setPen(Qt.PenStyle.NoPen)
+            for i in range(3):
+                c = QColor(accent)
+                c.setAlphaF(.25 + .75*_ease_window(intro, 315. + 85*i, 420. + 85*i))
+                p.setBrush(c)
+                p.drawEllipse(QPointF(x + i*5., box.center().y()+3.), 1.25, 1.25)
+            p.restore()
+            ready = _ease_window(intro, 788., 946.)
+            if not ready:
+                p.restore()
+                return
+            p.setOpacity(p.opacity() * ready)
+            p.translate(0., 4.*(1. - ready))
+            title = ""
+        p.setClipRect(rect.adjusted(8, 3, -8, -3), Qt.ClipOperation.IntersectClip)
         if state.retry_seconds:
             cap = QRectF(right - 42, cy - 12, 42, 24)
             p.setBrush(QColor(255, 185, 85, 22))

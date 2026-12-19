@@ -758,6 +758,8 @@ class SoftLockOverlay(QWidget):
         self._opacity_value = 0.0
         self._allow_close = False
         self._lock_shown_at = None
+        self._manual_intro_at = None
+        self._backdrop_start = None
         self._windows_lock_retry_at = 0.0
         self._windows_lock_requested = False
         self._lock_generation = 0
@@ -941,6 +943,9 @@ class SoftLockOverlay(QWidget):
 
     def apply_state(self, state: IslandState) -> None:
         was_locked = self._state.name in _LOCK_NAMES
+        if (state.name != "locked_passive"
+                or state.detail not in ("manual_lock", "", "Press Space to verify")):
+            self._manual_intro_at = None
         if state.name not in _LOCK_NAMES:
             self._widget_keys.clear()
             self._windows_lock_requested = False
@@ -969,6 +974,8 @@ class SoftLockOverlay(QWidget):
             new_session = entering_lock or not was_locked
             self._resume_lock_state(new_lock=new_session)
             if entering_lock:
+                if state.detail == "manual_lock" and not self._reduce_motion and not self._signin_on_overlay:
+                    self._manual_intro_at = time.monotonic()
                 self._opacity_value = 0.0  # Reset opacity before showing to avoid one-frame flash
                 self._fit_virtual_screen()
                 # Show first, then render the synthetic glass field off-thread.
@@ -1024,7 +1031,7 @@ class SoftLockOverlay(QWidget):
         try:
             if _glass is not None and _glass.glass_available():
                 arr = _glass.build_ambient(w, h)
-                return QImage(arr.tobytes(), w, h, w * 3, QImage.Format.Format_BGR888).copy()
+                return QImage(arr.data, w, h, w * 3, QImage.Format.Format_BGR888).copy()
         except Exception:
             pass
         img = QImage(w, h, QImage.Format.Format_RGB32)
@@ -1032,6 +1039,7 @@ class SoftLockOverlay(QWidget):
         return img
 
     def _capture_background(self) -> None:
+        self._backdrop_start = None
         self._render_id += 1
         render_id = self._render_id
         results = self._backdrops
@@ -1121,6 +1129,12 @@ class SoftLockOverlay(QWidget):
         ):
             return
         self._background = QPixmap.fromImage(image)
+        if not self._reduce_motion:
+            ready = time.monotonic()
+            # Let the dot resolve first. Late renders still blend in instead
+            # of flashing from a flat surface to a full-strength backdrop.
+            self._backdrop_start = (max(ready, self._manual_intro_at + .22)
+                                    if self._manual_intro_at is not None else ready)
         self.update()
 
     def _on_lens_source_ready(self, src, capture_generation: int) -> None:
@@ -1229,6 +1243,8 @@ class SoftLockOverlay(QWidget):
         self._lens_src = None
         self._lens_cache.clear()
         self._lock_shown_at = None
+        self._manual_intro_at = None
+        self._backdrop_start = None
         self.setWindowOpacity(1.0)  # reset for next show
         self._set_capture_protection(False)
 
@@ -1270,7 +1286,11 @@ class SoftLockOverlay(QWidget):
             # at 30 fps was pure waste. A full repaint every second is a safety
             # net so nothing can stay stale.
             self._tick_count += 1
-            if self._tick_count % 30 == 0 or self._opacity_value < 1.0:
+            if self._backdrop_start is not None:
+                if now - self._backdrop_start >= .32:
+                    self._backdrop_start = None
+                self.update()
+            elif self._tick_count % 30 == 0 or self._opacity_value < 1.0:
                 self.update()
             else:
                 self.update(self._dynamic_region())
@@ -1341,7 +1361,15 @@ class SoftLockOverlay(QWidget):
     def paintEvent(self, _event) -> None:  # type: ignore[override]
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setOpacity(self._opacity_value)
+        # Entrance effects are paint-only. Never fade up through the user's
+        # desktop; the authenticated dissolve still uses true transparency.
+        mix = 1.
+        if self._backdrop_start is not None:
+            u = min(1., max(0., (time.monotonic() - self._backdrop_start) / .32))
+            mix = u*u*(3. - 2.*u)
+        if self._state.name in _LOCK_NAMES and (self._opacity_value < 1. or mix < 1.):
+            painter.fillRect(self.rect(), QColor("#E9EDF3"))
+        painter.setOpacity(self._opacity_value * mix)
 
         # Draw the fully pre-rasterized static background cache (instantaneous)
         if not self._background.isNull():
@@ -1349,6 +1377,13 @@ class SoftLockOverlay(QWidget):
         else:
             painter.fillRect(self.rect(), QColor("#E9EDF3"))
 
+        painter.setOpacity(self._opacity_value)
+        if self._manual_intro_at is not None:
+            age = time.monotonic() - self._manual_intro_at
+            t = min(1., max(0., (age - .52) / .32))
+            painter.setOpacity(painter.opacity() * t*t*(3. - 2.*t))
+            if t >= 1.:
+                self._manual_intro_at = None
         self._paint_clock(painter)
         self._paint_corner_status(painter)
         self._paint_brand_signature(painter)
@@ -1379,6 +1414,7 @@ class SoftLockOverlay(QWidget):
         return max(0.0, min(1.0, (time.monotonic() - self._state_changed_at) / 0.22))
 
     def _mark_key(self, key: str) -> None:
+        self._manual_intro_at = None
         self._key_flash[key] = time.monotonic()
         self.update()
 
@@ -1400,6 +1436,8 @@ class SoftLockOverlay(QWidget):
                 return "Lock not confirmed", "Privacy overlay only. Press TAB twice to retry."
             if self._state.multiple_faces:
                 return "Multiple faces", "Only you should be in view for the next check."
+            if self._state.models_unavailable:
+                return self._state.label, "Press Space to retry or TAB twice for Windows sign-in."
             if name == "verifying_lock" and self._state.progress is not None:
                 return "Checking one face", "Stay in view on your own until the check finishes."
             if (_overlay_locked and name in {"locked_passive", "soft_locked", "social_lock"}
@@ -1474,6 +1512,8 @@ class SoftLockOverlay(QWidget):
         space, tab = _layout.key_models(name, self._state.detail or "", self._tab_gate.armed)
         if self._state.windows_handoff_pending:
             space = _layout.KeyModel("SPACE", "Please wait", "Windows sign-in requested", "dim")
+        elif self._state.models_unavailable:
+            space = _layout.KeyModel("SPACE", "Retry face check", "Reload recognition", "idle")
         elif self._state.multiple_faces and name == "verify_failed":
             space = _layout.KeyModel("SPACE", self._state.detail, "Camera paused", "dim")
         self._paint_key(painter, QRectF(*lay.space_key), space, s)

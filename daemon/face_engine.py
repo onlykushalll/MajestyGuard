@@ -21,6 +21,8 @@ import logging
 import subprocess
 import hashlib
 import json
+from contextlib import contextmanager
+from pathlib import Path
 import numpy as np
 from dataclasses import dataclass
 from typing import Any, Optional
@@ -48,17 +50,6 @@ class _DummySACFinder(MetaPathFinder):
 
 if not any(isinstance(f, _DummySACFinder) for f in sys.meta_path):
     sys.meta_path.insert(0, _DummySACFinder())
-
-_ARCFACE_112_DST = np.array(
-    [
-        [38.2946, 51.6963],
-        [73.5318, 51.5014],
-        [56.0252, 71.7366],
-        [41.5493, 92.3655],
-        [70.7299, 92.2041],
-    ],
-    dtype=np.float32,
-)
 
 def _umeyama_similarity_2d(src: np.ndarray, dst: np.ndarray) -> np.ndarray:
     """Exact 2D Umeyama similarity transform (rotation + uniform scale + translation)."""
@@ -92,86 +83,6 @@ def _umeyama_similarity_2d(src: np.ndarray, dst: np.ndarray) -> np.ndarray:
     T[:2, :2] *= scale
     return T[:2, :].astype(np.float32)
 
-class _PureOnnxFace:
-    def __init__(self, bbox: np.ndarray, kps: np.ndarray, det_score: float, embedding: np.ndarray):
-        self.bbox = bbox
-        self.kps = kps
-        self.det_score = float(det_score)
-        self.embedding = embedding
-        self.normed_embedding = embedding / (np.linalg.norm(embedding) + 1e-8)
-
-class _PureOnnxBuffaloApp:
-    """Zero-SAC-Block Pure-ONNXRuntime Detector and ArcFace Recognizer fallback."""
-    def __init__(self, name: str = "buffalo_l", root: str = "", providers: list[str] | None = None, allowed_modules: list[str] | None = None):
-        self.name = name
-        self.root = root
-        self.providers = providers or ["CPUExecutionProvider"]
-        self.models: dict[str, Any] = {}
-        self._det_model = None
-        self._rec_model = None
-
-    def prepare(self, ctx_id: int = 0, det_size: tuple[int, int] = (320, 320)) -> None:
-        try:
-            from insightface.model_zoo import get_model
-            cand_roots = [
-                os.path.join(self.root, "models", self.name),
-                os.path.join(self.root, self.name),
-                self.root,
-            ]
-            det_path = None
-            rec_path = None
-            for cr in cand_roots:
-                dp = os.path.join(cr, "det_10g.onnx")
-                rp = os.path.join(cr, "w600k_r50.onnx")
-                if os.path.exists(dp) and det_path is None:
-                    det_path = dp
-                if os.path.exists(rp) and rec_path is None:
-                    rec_path = rp
-
-            if det_path and os.path.exists(det_path):
-                if not _verify_model_tofu(det_path):
-                    raise RuntimeError(f"Model integrity check failed for {det_path}")
-                self._det_model = get_model(det_path, providers=self.providers)
-                self._det_model.prepare(ctx_id=ctx_id, input_size=det_size)
-            if rec_path and os.path.exists(rec_path):
-                if not _verify_model_tofu(rec_path):
-                    raise RuntimeError(f"Model integrity check failed for {rec_path}")
-                self._rec_model = get_model(rec_path, providers=self.providers)
-                self._rec_model.prepare(ctx_id=ctx_id)
-                self.models["recognition"] = self._rec_model
-        except Exception as e:
-            logging.getLogger("MajestyGuard.CVEngine").warning("PureOnnxBuffaloApp prepare failed: %s", e)
-
-    def get(self, img: np.ndarray) -> list[Any]:
-        if self._det_model is None or img is None or img.size == 0:
-            return []
-        try:
-            bboxes, kpss = self._det_model.detect(img, max_num=0, metric="default")
-            if bboxes is None or len(bboxes) == 0:
-                return []
-            faces = []
-            for i in range(len(bboxes)):
-                bbox = bboxes[i, :4]
-                det_score = float(bboxes[i, 4])
-                kps = kpss[i] if kpss is not None and i < len(kpss) else None
-                emb = None
-                if len(bboxes) == 1 and self._rec_model is not None and kps is not None:
-                    M = _umeyama_similarity_2d(kps, _ARCFACE_112_DST)
-                    chip = cv2.warpAffine(img, M, (112, 112), borderValue=0.0)
-                    try:
-                        emb = self._rec_model.get_feat(chip).flatten()
-                    finally:
-                        if isinstance(chip, np.ndarray) and chip.flags.writeable:
-                            chip.fill(0)
-                elif self._rec_model is not None:
-                    emb = np.zeros(EMBEDDING_DIM, dtype=np.float32)
-                face = _PureOnnxFace(bbox, kps, det_score, emb if emb is not None else np.zeros(EMBEDDING_DIM, dtype=np.float32))
-                faces.append(face)
-            return faces
-        except Exception as exc:
-            logging.getLogger("MajestyGuard.CVEngine").debug("PureOnnxBuffaloApp get() error: %s", exc)
-            return []
-
 # InsightFace — install: pip install insightface onnxruntime
 import model_prehash
 from import_speedups import skip_unused_insightface_modules
@@ -179,9 +90,12 @@ from import_speedups import skip_unused_insightface_modules
 # Must run before insightface is imported: skips matplotlib/albumentations/skimage.
 skip_unused_insightface_modules()
 try:
-    from insightface.app import FaceAnalysis
+    from insightface.app.common import Face
+    from insightface.model_zoo.arcface_onnx import ArcFaceONNX
+    from insightface.model_zoo.retinaface import RetinaFace
     INSIGHTFACE_AVAILABLE = True
 except ImportError:
+    ArcFaceONNX = object
     INSIGHTFACE_AVAILABLE = False
     logging.warning("InsightFace not installed. Run: pip install insightface onnxruntime")
 
@@ -403,6 +317,105 @@ def _read_verified_onnx_bytes(
     return data
 
 
+@contextmanager
+def verified_model_input(path: str):
+    """Pin each new session, without retaining an extra serialized graph on Windows."""
+    if os.name != "nt":
+        data = _read_verified_onnx_bytes(path)
+        if data is None:
+            raise RuntimeError("Model integrity check failed")
+        yield data
+        return
+
+    import win32con
+    import win32file
+
+    # Keep a read-share-only handle through both hashing and ORT's synchronous
+    # open. No write or replacement is allowed while the graph is being loaded.
+    resolved = str(Path(path).resolve(strict=True))
+    guard = win32file.CreateFile(resolved, win32con.GENERIC_READ, win32con.FILE_SHARE_READ,
+                                 None, win32con.OPEN_EXISTING, win32con.FILE_ATTRIBUTE_NORMAL, None)
+    try:
+        with open(resolved, "rb") as source:
+            digest = hashlib.file_digest(source, "sha256").hexdigest()
+        if not _verify_model_digest(resolved, digest):
+            raise RuntimeError("Model integrity check failed")
+        yield resolved
+    finally:
+        guard.Close()
+
+
+def _use_model_arena() -> bool:
+    """Keep the faster allocator unless the host is already low on free memory."""
+    try:
+        import psutil
+        return psutil.virtual_memory().available >= 2 * 1024**3
+    except (ImportError, OSError, AttributeError):
+        return True
+
+
+class _BuffaloRecognition(ArcFaceONNX):
+    """Pinned w600k_r50 contract. Keep InsightFace's alignment and feature methods.
+
+    Its generic constructor reparses the entire 166 MiB protobuf just to infer
+    normalization. This graph is already identified by the shipped manifest.
+    """
+    def __init__(self, session):
+        inputs, outputs = session.get_inputs(), session.get_outputs()
+        if (len(inputs) != 1 or tuple(inputs[0].shape[1:]) != (3, 112, 112)
+                or len(outputs) != 1 or outputs[0].shape[-1] != EMBEDDING_DIM):
+            raise ValueError("Unexpected w600k_r50 tensor layout")
+        self.session = session
+        self.taskname = "recognition"
+        self.input_size = (112, 112)
+        self.input_mean = self.input_std = 127.5
+        self.input_name = inputs[0].name
+        self.output_names = [outputs[0].name]
+
+
+class BuffaloModels:
+    """Only the two required models. Count faces before extracting any identity."""
+    def __init__(self, root: str, providers: list[str]):
+        import onnxruntime as ort
+
+        base = Path(root)
+        for folder in (base / "models" / "buffalo_l", base / "buffalo_l", base):
+            detection, recognition = folder / "det_10g.onnx", folder / "w600k_r50.onnx"
+            if detection.is_file() and recognition.is_file():
+                break
+        else:
+            raise FileNotFoundError("Incomplete buffalo_l model pack")
+
+        options = ort.SessionOptions()
+        options.log_severity_level = 3  # detector has dynamic output sizes
+        options.enable_cpu_mem_arena = _use_model_arena()
+
+        def session(path):
+            with verified_model_input(str(path)) as model:
+                return ort.InferenceSession(model, sess_options=options, providers=providers)
+
+        self.det_model = RetinaFace(model_file=str(detection), session=session(detection))
+        self.models = {"detection": self.det_model, "recognition": _BuffaloRecognition(session(recognition))}
+
+    def prepare(self, ctx_id: int, det_size: tuple[int, int]):
+        self.det_model.prepare(ctx_id, input_size=det_size, det_thresh=0.5)
+        self.models["recognition"].prepare(ctx_id)
+
+    def detect(self, image):
+        boxes, points = self.det_model.detect(image, max_num=0, metric="default")
+        return [Face(bbox=b[:4], kps=None if points is None else points[i], det_score=b[4])
+                for i, b in enumerate(boxes)]
+
+    def get(self, image):
+        faces = self.detect(image)
+        if len(faces) == 1:
+            points = faces[0].kps
+            if np.shape(points) != (5, 2) or not np.isfinite(points).all():
+                raise ValueError("Invalid face landmarks")
+            self.models["recognition"].get(image, faces[0])
+        return faces
+
+
 def _verify_model_pack_tofu(model_dir: str, *, require_models: bool = False) -> bool:
     """Verify every *.onnx under model_dir (recursively)."""
     allow_download = (
@@ -579,7 +592,7 @@ class FaceEngine:
         self.recognition_threshold = recognition_threshold
         self.liveness_threshold = liveness_threshold
         self._open_camera_on_initialize = open_camera
-        self._app: Optional[FaceAnalysis] = None
+        self._app: Optional[BuffaloModels] = None
         self._aux_model_dir = liveness_model_dir or model_dir
         self._aux_models_verified = _verify_model_pack_tofu(self._aux_model_dir)
         if self._aux_models_verified:
@@ -692,48 +705,7 @@ class FaceEngine:
                     )
                     return False
 
-            # CPU-first by default: DirectML can hang on some laptop ONNX stacks.
-            # Set MG_ONNX_PROVIDERS=DmlExecutionProvider,CPUExecutionProvider to opt in.
-            provider_env = os.environ.get("MG_ONNX_PROVIDERS", "").strip()
-            providers = (
-                [p.strip() for p in provider_env.split(",") if p.strip()]
-                if provider_env else ["CPUExecutionProvider"]
-            )
-
-            try:
-                if INSIGHTFACE_AVAILABLE:
-                    self._app = FaceAnalysis(
-                        name="buffalo_l",
-                        root=self.model_dir,
-                        providers=providers,
-                        # Do NOT add landmark_2d_106 here — it causes det_10g.onnx to silently
-                        # stop returning faces in InsightFace 0.7.3 (pipeline conflict).
-                        # The 5-point kps from det_10g.onnx are sufficient for recognition alignment.
-                        allowed_modules=["detection", "recognition"],
-                    )
-                    self._app.prepare(ctx_id=0, det_size=self._det_size)
-                else:
-                    raise ImportError("InsightFace not available")
-            except Exception as app_exc:
-                logger.warning(
-                    "InsightFace FaceAnalysis failed (%s); falling back to Pure-ONNX Buffalo",
-                    app_exc,
-                )
-                self._app = _PureOnnxBuffaloApp(
-                    name="buffalo_l",
-                    root=self.model_dir,
-                    providers=providers,
-                )
-                self._app.prepare(ctx_id=0, det_size=self._det_size)
-
-            # MG-D-05: verify any models downloaded when MG_ALLOW_MODEL_DOWNLOAD=1.
-            if not _verify_model_pack_tofu(self.model_dir, require_models=True):
-                logger.error(
-                    "Model pack TOFU verification failed for %s - refusing to initialize",
-                    self.model_dir,
-                )
-                return False
-
+            self._app = self._new_face_models()
             logger.info("InsightFace loaded successfully")
 
             if self._open_camera_on_initialize:
@@ -753,22 +725,46 @@ class FaceEngine:
             logger.error("FaceEngine initialization failed: %s", e)
             return False
 
+    def _new_face_models(self):
+        opts = os.environ.get("MG_ONNX_PROVIDERS", "").split(",")
+        providers = [p.strip() for p in opts if p.strip()] or ["CPUExecutionProvider"]
+        app = BuffaloModels(self.model_dir, providers)
+        app.prepare(ctx_id=0, det_size=self._det_size)
+        return app
+
+    def release_idle_models(self) -> bool:
+        if self._open_camera_on_initialize or self._app is None or self._cap is not None:
+            return False
+        if not self._liveness.release_idle_depth():
+            return False
+        self._app = None
+        return True
+
+    def prepare_idle_models(self):
+        # Runs off-loop. Neither load nor synthetic warmup mutates live state.
+        app = self._new_face_models()
+        self._warm_face_models(app)
+        return app, self._liveness.prepare_idle_depth()
+
+    def install_idle_models(self, ready):
+        app, depth = ready
+        self._liveness.install_idle_depth(depth)
+        self._app = app
+
+    @staticmethod
+    def _warm_face_models(app):
+        app.get(np.full((480, 640, 3), 128, dtype=np.uint8))
+        app.models["recognition"].get_feat(np.full((112, 112, 3), 128, dtype=np.uint8))
+
     def warmup_fast(self) -> None:
         """Warm up Phase-1 ONNX sessions (RetinaFace det_10g, ArcFace w600k_r50, MiniFASNetV2)
         using a non-obstructed mid-gray synthetic frame so ONNX Runtime allocates its CPU
         arenas during startup instead of stalling on the first live camera frame."""
-        warm_frame = np.full((480, 640, 3), 128, dtype=np.uint8)
         if self._app is not None:
             try:
-                self._app.get(warm_frame)
+                self._warm_face_models(self._app)
             except Exception as exc:
-                logger.debug("Detector warmup skipped: %s", exc)
-            try:
-                rec_model = getattr(self._app, "models", {}).get("recognition")
-                if rec_model is not None and hasattr(rec_model, "get_feat"):
-                    rec_model.get_feat(np.full((112, 112, 3), 128, dtype=np.uint8))
-            except Exception as exc:
-                logger.debug("Recognition warmup skipped: %s", exc)
+                logger.debug("Face model warmup skipped: %s", exc)
         if hasattr(self._liveness, "_onnx_antispoof_score"):
             try:
                 self._liveness._onnx_antispoof_score(np.full((128, 128, 3), 128, dtype=np.uint8))
@@ -1904,6 +1900,8 @@ class FaceEngine:
 
     def shutdown(self) -> None:
         try:
+            self._app = None
+            self._adaface_session = None
             if getattr(self, "_cap", None):
                 self._cap.release()
                 self._cap = None

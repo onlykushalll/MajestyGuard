@@ -20,6 +20,16 @@ def _backdrop(h=240, w=320):
     return img
 
 
+def test_ambient_cache_keeps_small_fields_not_full_resolution_frames():
+    import weakref
+    image = glass.build_ambient(720, 480)
+    assert not image.flags.writeable
+    ref = weakref.ref(image)
+    del image
+    assert ref() is None
+    assert glass._ambient_cached(720, 480).shape == (160, 240, 3)
+
+
 def test_shape_dtype_and_premultiplied():
     out = glass.render_lens(_backdrop(), 60, 60, 160, 80, 24)
     assert out.shape == (80, 160, 4) and out.dtype == np.uint8

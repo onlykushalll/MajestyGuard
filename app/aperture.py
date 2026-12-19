@@ -60,7 +60,19 @@ class Aperture(QWidget):
 
     def _set_art_opacity(self, amount):
         self._art_opacity = amount
+        if amount <= 0. and self._mode is None:
+            self._release_art()
         self.update()
+
+    def _release_art(self):
+        # stop() alone leaves the WebP stream and its decoded frame resident.
+        if self._movie is not None:
+            self._movie.stop()
+            if self._movie.fileName():
+                self._movie.setFileName("")
+        self._closing = False
+        self._last_image = None
+        self._still = QImage()
 
     artOpacity = pyqtProperty(float, lambda self: self._art_opacity, _set_art_opacity)
 
@@ -75,6 +87,8 @@ class Aperture(QWidget):
         self._closing = mode is None and self._art_opacity > 0
         if self._closing and self._movie is not None:
             self._last_image = self._movie.currentPixmap()
+        elif not self._closing:
+            self._last_image = None
         self._mode = mode
         self._sync_art()
 
@@ -95,13 +109,14 @@ class Aperture(QWidget):
         if speed and visible and self._movie is None:
             self._movie = QMovie(self)
             self._movie.frameChanged.connect(self._frame_changed)
+        if speed and visible and self._still.isNull():
             self._still = QImageReader(str(_REEL_PATH)).read()
         use_art = bool(speed and not self._still.isNull())
         motion = visible and not reduced_motion(self)
         if not motion:
             self._intro = False
         if self._movie is not None:
-            if use_art:
+            if use_art and motion:
                 path = (_INTRO_PATH if self._intro else _REEL_PATH).as_posix()
                 if self._movie.fileName() != path:
                     self._movie.stop()
@@ -110,12 +125,12 @@ class Aperture(QWidget):
                         self._intro = False
                         self._movie.setFileName(str(_REEL_PATH))
                     self._intro_last_frame = self._movie.frameCount() - 1 if self._intro else -1
-            if use_art and motion:
                 self._movie.setSpeed(100 if self._intro else speed)
                 if self._movie.state() == QMovie.MovieState.NotRunning:
                     self._movie.start()
-            elif self._movie.state() != QMovie.MovieState.NotRunning:
+            elif self._movie.fileName():
                 self._movie.stop()
+                self._movie.setFileName("")
         target = float(use_art)
         if self._fade.state() == QPropertyAnimation.State.Running and motion and self._fade.endValue() == target:
             return
@@ -156,10 +171,9 @@ class Aperture(QWidget):
         self._settle()
         self._intro = self._closing = False
         self._handoff.stop()
-        if self._movie is not None:
-            self._movie.stop()
         self._fade.stop()
         self.artOpacity = float(self._mode in _REEL_SPEED and not self._still.isNull())
+        self._release_art()
         super().hideEvent(event)
 
     def showEvent(self, event):

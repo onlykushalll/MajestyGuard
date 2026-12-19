@@ -56,6 +56,113 @@ def _bare_daemon() -> MajestyGuardDaemon:
     return daemon
 
 
+def test_idle_prewarm_does_not_open_camera_show_ui_or_mark_verifying(monkeypatch, tmp_path):
+    monkeypatch.setattr(daemon_main, "_MG_STATE_DIR", tmp_path)
+    daemon = _bare_daemon()
+    daemon._persistent_idle_loop = True
+    daemon._standby = Mock()
+    daemon._loop_wake.wait = Mock(return_value=False)
+    daemon._current_idle_timeout = lambda: 60
+    daemon._parked_idle_seconds = lambda: 55
+    daemon._start_idle_probe = Mock()
+    daemon._open_camera = Mock()
+    assert daemon._handle_persistent_idle_park()
+    assert daemon._standby.idle.call_args.kwargs["remaining"] == 5
+    daemon._open_camera.assert_not_called()
+    daemon._start_idle_probe.assert_not_called()
+    assert not daemon.ipc.states and not (tmp_path / "lock_state.txt").exists()
+
+
+def test_manual_lock_prepares_then_parks_without_ever_opening_camera(monkeypatch, tmp_path):
+    monkeypatch.setattr(daemon_main, "_MG_STATE_DIR", tmp_path)
+    monkeypatch.setattr(daemon_main.audit_log, "record", Mock())
+    daemon = _bare_daemon()
+    daemon._standby = Mock()
+    daemon._standby.require.return_value = "ready"
+    daemon._open_camera = Mock()
+    daemon._launch_ui = Mock()
+    daemon._ensure_overlay_alive_if_needed = Mock()
+    daemon._loop_wake.wait = Mock()
+    daemon._set_vcam_keepwarm = Mock()
+    daemon._lock_from_shortcut()
+    daemon._handle_passive_soft_lock()
+    daemon._standby.require.assert_called_once()
+    daemon._warm_locked_until = 0
+    daemon._handle_passive_soft_lock()
+    daemon._standby.idle.assert_called_once()
+    daemon._open_camera.assert_not_called()
+    assert daemon.state == State.SOFT_LOCK
+
+
+@pytest.mark.parametrize("initial", [State.IDLE, State.SCANNING, State.SOFT_LOCK, State.SYSTEM_LOCKED,
+                                      State.SHUTTING_DOWN])
+def test_preparation_failure_keeps_protection_and_respects_windows(monkeypatch, tmp_path, initial):
+    monkeypatch.setattr(daemon_main, "_MG_STATE_DIR", tmp_path)
+    monkeypatch.setattr(daemon_main.audit_log, "record", Mock())
+    daemon = _bare_daemon()
+    daemon._standby = Mock()
+    daemon._standby.require.side_effect = ["warming", "unavailable", "ready"]
+    daemon.state = initial
+    daemon._soft_lock_verify_until = daemon_main.time.monotonic() + 15
+    daemon._idle_check_deadline = daemon_main.time.monotonic() + 10
+    daemon._open_camera = Mock()
+    assert not daemon._ensure_inference_ready()
+    assert initial == daemon.state
+    assert not daemon._ensure_inference_ready()
+    if initial in (State.SYSTEM_LOCKED, State.SHUTTING_DOWN):
+        assert initial == daemon.state and not daemon.ipc.states
+    else:
+        assert daemon.state == State.SOFT_LOCK and daemon._models_unavailable
+        assert not daemon._is_soft_lock_verifying()
+        assert daemon._ensure_inference_ready() and not daemon._models_unavailable
+        assert daemon.state == State.SOFT_LOCK
+    daemon._open_camera.assert_not_called()
+
+
+def test_requested_verify_opens_driver_while_models_load_but_discards_warmup_frames(monkeypatch):
+    import numpy as np
+
+    daemon = _bare_daemon()
+    daemon.state = State.SOFT_LOCK
+    daemon._soft_lock_verify_until = daemon_main.time.monotonic() + 15.
+    warmup = np.ones((7, 8, 3), dtype=np.uint8)
+    cap = Mock()
+    cap.read.return_value = (True, warmup)
+
+    def acquire(**kwargs):
+        assert kwargs["expected_epoch"] == daemon._state_gate().epoch
+        daemon._cap = cap
+        return True
+
+    daemon._open_camera = Mock(side_effect=acquire)
+    daemon._prime_requested_capture()
+    daemon._prime_requested_capture()
+    daemon._open_camera.assert_called_once()
+    assert cap.read.called and not warmup.any()
+    assert daemon.state == State.SOFT_LOCK and not daemon.ipc.states
+
+
+@pytest.mark.parametrize("case", ["passive", "pending", "urgent", "session", "shutdown", "handoff"])
+def test_warmup_never_opens_a_camera_after_a_superseding_decision(case):
+    daemon = _bare_daemon()
+    daemon._open_camera = Mock()
+    daemon.state = State.SOFT_LOCK
+    if case != "passive":
+        daemon._soft_lock_verify_until = daemon_main.time.monotonic() + 15.
+    if case == "pending":
+        daemon._session_events.put(object())
+    elif case == "urgent":
+        daemon._state_gate().note_urgent()
+    elif case == "session":
+        daemon.state = State.SYSTEM_LOCKED
+    elif case == "shutdown":
+        daemon._stop.set()
+    elif case == "handoff":
+        daemon._windows_lock_exit_pending = True
+    daemon._prime_requested_capture()
+    daemon._open_camera.assert_not_called()
+
+
 def test_idle_owner_probe_is_short_and_separate_from_locked_verification():
     assert daemon_main.IDLE_OWNER_PROBE_SECONDS == 14.0
     assert daemon_main.SOFT_LOCK_VERIFY_WINDOW_SECONDS == 15.0
@@ -308,7 +415,7 @@ def test_hotkey_during_real_loop_read_discards_frame_and_parks(monkeypatch, tmp_
     worker.start()
     try:
         assert read_started.wait(2)
-        monitor._wnd_proc(123, WM_HOTKEY, 1, (ord("L") << 16) | 6)
+        monitor._wnd_proc(123, WM_HOTKEY, 1, (ord("L") << 16) | 7)
         assert daemon.state == State.SOFT_LOCK
         cap.release.assert_not_called()
     finally:
@@ -459,11 +566,22 @@ def test_saved_idle_timeout_survives_transient_read_error(monkeypatch, tmp_path)
     assert daemon._current_idle_timeout() == 300
     daemon._settings_mtime = -1
     with monkeypatch.context() as m:
-        m.setattr(Path, "read_text", Mock(side_effect=PermissionError))
+        m.setattr(Path, "open", Mock(side_effect=PermissionError))
         assert daemon._current_idle_timeout() == 300
     assert daemon._settings_mtime == -1
     assert daemon._current_idle_timeout() == 300
     assert daemon._settings_mtime != -1
+
+
+def test_shortcut_preference_reloads_while_parked_without_creating_a_new_worker(monkeypatch, tmp_path):
+    daemon = _bare_daemon()
+    daemon.session_monitor = Mock()
+    monkeypatch.setattr(daemon_main, "_MG_STATE_DIR", tmp_path)
+    path = tmp_path / "settings.json"
+    path.write_text('{"idle_timeout_seconds":60,"lock_shortcut":"G"}')
+    assert daemon._current_idle_timeout() == daemon._current_idle_timeout() == 60
+    daemon.session_monitor.prefer_shortcut.assert_called_once_with("G")
+    daemon.session_monitor.start.assert_not_called()
 
 
 def test_presence_miss_gets_bounded_full_scan_only_during_probe(monkeypatch):

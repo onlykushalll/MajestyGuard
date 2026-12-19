@@ -39,8 +39,8 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Compile CV engine
-        run: python -m compileall -q .\src\MajestyGuard.CVEngine
+      - name: Compile application, worker, overlay, packaging and legacy engine
+        run: python -m compileall -q app daemon ui packaging .\src\MajestyGuard.CVEngine
 
   offline-release-checks:
     name: Windows installer and monitor checks
@@ -58,9 +58,13 @@ jobs:
         with:
           python-version: "3.11"
       - name: Install the minimal test dependencies
-        run: python -m pip install pytest==9.0.3 psutil==7.2.2
+        run: python -m pip install pytest==9.0.3 psutil==7.2.2 pywin32==311
       - name: Test without camera or models
         run: >-
           python -m pytest -q --tb=short tests/packaging
           tests/app/test_process_identity.py tests/app/test_runtime.py
           tests/daemon/test_monitor_daemon.py tests/daemon/test_session_monitor.py
+          tests/daemon/test_idle_monitor.py tests/daemon/test_loop_watchdog.py
+          tests/daemon/test_model_standby.py tests/daemon/test_verification_attempts.py
+          tests/daemon/test_cmd_pipe.py tests/daemon/test_pipe_security.py
+          tests/daemon/test_ipc_hardening.py

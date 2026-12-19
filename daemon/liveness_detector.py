@@ -175,6 +175,33 @@ class LivenessDetector:
                 round((t_end - t0) * 1000),
             )
 
+    def release_idle_depth(self) -> bool:
+        # Never contend with the first background load. In particular, retain
+        # the attention tracker, replay taint and all prior camera evidence.
+        if not self._heavy_models_lock.acquire(blocking=False):
+            return False
+        try:
+            if not self._heavy_models_loaded:
+                return False
+            self._restore_depth = self._depth_liveness is not None and self._depth_liveness.available
+            self._depth_liveness = None
+            return True
+        finally:
+            self._heavy_models_lock.release()
+
+    def prepare_idle_depth(self):
+        if not self._restore_depth:
+            return None
+        model = DepthLivenessDetector(self._model_dir)
+        if not model.available:
+            raise RuntimeError("Cannot restore the depth model")
+        return model
+
+    def install_idle_depth(self, model):
+        if self._restore_depth and (model is None or not model.available):
+            raise RuntimeError("Missing depth model after standby")
+        self._depth_liveness = model
+
     def start_background_heavy_load(self) -> None:
         """Kick off sequential Phase-2 loading of MiDaS + MediaPipe on a background thread."""
         if getattr(self, "_heavy_models_loaded", True):

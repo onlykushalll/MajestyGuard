@@ -6,6 +6,8 @@ import os
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from daemon.session_monitor import LOCK_KEYS
+
 
 DEFAULT_IDLE_TIMEOUT_SECONDS = 60
 MIN_IDLE_TIMEOUT_SECONDS = 15
@@ -20,6 +22,7 @@ class RuntimeSettings:
     enable_windows_lock: bool = False
     background_activity: str = "keep_running"
     windows_signin_on_overlay: bool = False
+    lock_shortcut: str = LOCK_KEYS[0]
 
 
 def _validated_settings(data: object) -> RuntimeSettings:
@@ -51,14 +54,16 @@ def _validated_settings(data: object) -> RuntimeSettings:
         enable_windows_lock=enable_windows_lock,
         background_activity=activity,
         windows_signin_on_overlay=data.get("windows_signin_on_overlay") is True,
+        lock_shortcut=data.get("lock_shortcut") if data.get("lock_shortcut") in LOCK_KEYS else LOCK_KEYS[0],
     )
 
 
 def load_settings(path: Path) -> RuntimeSettings:
     """Load valid settings, falling back to safe defaults for bad local data."""
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, json.JSONDecodeError):
+        with path.open("rb") as stream:
+            data = json.loads(stream.read(8192).decode("utf-8"))
+    except (OSError, ValueError, RecursionError):
         return RuntimeSettings()
     return _validated_settings(data)
 

@@ -1,8 +1,17 @@
 import pytest
+from contextlib import nullcontext
 import numpy as np
 import os
 from types import SimpleNamespace
 from depth_liveness import DepthLivenessDetector
+
+
+@pytest.fixture(autouse=True)
+def synthetic_graph(monkeypatch):
+    # The inference stub has no on-disk graph. Pin checks are covered by
+    # test_vision_models with a real temporary file, including sharing flags.
+    monkeypatch.setattr("face_engine.verified_model_input", nullcontext)
+
 
 class MockInput:
     def __init__(self, name):

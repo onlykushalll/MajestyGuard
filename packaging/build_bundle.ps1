@@ -188,7 +188,7 @@ foreach ($binary in @($ControlCenter, $Daemon, $Island)) { Set-ReleaseSignature 
 & $PythonPath (Join-Path $PSScriptRoot "verify_bundle_smoke.py") `
     --bundle-root $BundleRoot `
     --smoke-state (Join-Path $OutputDir "smoke-state") `
-    --enrollment-timeout $SmokeTimeoutSeconds
+    --check-standby --enrollment-timeout $SmokeTimeoutSeconds
 if ($LASTEXITCODE -ne 0) {
     throw "Packaged self-tests failed. See the check output and isolated smoke-state logs."
 }

@@ -63,17 +63,7 @@ class DepthLivenessDetector:
                         "Run download_models.py to fetch it.", model_path)
             return
         try:
-            model_input: Any = model_path
-            if os.path.isfile(model_path):
-                import face_engine
-
-                verified_bytes = face_engine._read_verified_onnx_bytes(model_path)
-                if verified_bytes is None:
-                    logger.critical("Refusing to load unverified MiDaS model: %s", model_path)
-                    self._session = None
-                    return
-                model_input = verified_bytes
-
+            from face_engine import verified_model_input
             import onnxruntime as ort
             sess_opts = ort.SessionOptions()
             sess_opts.inter_op_num_threads = 1
@@ -91,11 +81,10 @@ class DepthLivenessDetector:
                 [p.strip() for p in provider_env.split(",") if p.strip()]
                 if provider_env else ["CPUExecutionProvider"]
             )
-            self._session = ort.InferenceSession(
-                model_input,
-                sess_options=sess_opts,
-                providers=providers,
-            )
+            with verified_model_input(model_path) as model_input:
+                self._session = ort.InferenceSession(
+                    model_input, sess_options=sess_opts, providers=providers,
+                )
             self._input_name = self._session.get_inputs()[0].name
             logger.info("MiDaS depth model loaded: %s", os.path.basename(model_path))
         except Exception as e:

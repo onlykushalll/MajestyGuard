@@ -67,11 +67,22 @@ def run() -> int:
         supervisor.runtime_status = RuntimeStatus.RUNNING
         center.refresh()
         aperture = center._aperture
-        if (aperture._art_opacity != 1 or aperture._movie is None
-                or aperture._movie.frameCount() < 2 or not _has_content(aperture)):
+        if (aperture._art_opacity != 1 or aperture._still.isNull() or not _has_content(aperture)
+                or aperture._movie is None or aperture._movie.state() != QMovie.MovieState.NotRunning):
             return 8
+        os.environ["MG_UI_REDUCE_MOTION"] = "0"
+        try:
+            center._set_reduced_motion(False)
+            if (aperture._movie.state() != QMovie.MovieState.Running
+                    or aperture._movie.frameCount() != 72 or aperture._movie.currentPixmap().isNull()):
+                return 20
+        finally:
+            os.environ["MG_UI_REDUCE_MOTION"] = "1"
+            center._set_reduced_motion(True)
         center.show_page(5)
         app.processEvents()
+        if aperture._movie.fileName() or not aperture._still.isNull():
+            return 21
         if (center._health_values["Camera"].text() != "Not reported"
                 or center._startup_breakdown.text() != "--"
                 or not _has_content(center._stack.currentWidget())):

@@ -27,7 +27,7 @@ import audit_log
 import model_prehash
 
 # Start hashing the ONNX packs now so it overlaps with the heavy imports below.
-if __name__ == "__main__" and "--enroll" not in sys.argv and sys.argv[1:] != ["--self-test"]:
+if __name__ == "__main__" and "--enroll" not in sys.argv and "--self-test" not in sys.argv:
     model_prehash.start(resolve_resource_dir("models_insightface"), resolve_resource_dir("models"))
 
 import cv2
@@ -52,6 +52,7 @@ _ACTIVE_DAEMON: Optional[MajestyGuardDaemon] = None
 
 from companion_ipc import FaceState, start_companion_ipc_thread
 from face_engine import FaceEngine
+from model_standby import ModelStandby
 from camera_io import configure_capture, read_bgr_frame, release_capture
 from cmd_server import CMDServer
 from camera_health import (
@@ -352,6 +353,9 @@ class MajestyGuardDaemon:
         self._attempts = VerificationAttempts(audit_log.record)
         self._idle_probe_starting = False
         self._camera_busy = False
+        self._standby: ModelStandby | None = None
+        self._models_unavailable = False
+        self._warm_locked_until = 0.0
         self._stop = threading.Event()
         self._loop_wake = threading.Event()
         self._whcdf_stop = threading.Event()
@@ -452,6 +456,7 @@ class MajestyGuardDaemon:
             self.ipc.broadcast_state("locked_passive", detail="Force lock startup")
         else:
             self.ipc.broadcast_state("idle")
+        self._current_idle_timeout()  # seed the preferred shortcut before Windows registration
         self.session_monitor.start()
         self._start_overlay_watchdog()
         self._start_loop_stall_guard()
@@ -531,6 +536,9 @@ class MajestyGuardDaemon:
                 _atomic_write_file(_MG_STATE_DIR / "startup.status", f"{token} {result}")
             except OSError as exc:
                 log.warning("Could not report startup status: %s", exc)
+        if self._persistent_idle_loop and self.face_eng is not None:
+            self._standby = ModelStandby(self.face_eng, now=time.monotonic(),
+                                         report=lambda value: self._report_worker_status("models", value))
         self._control_ready = True
         self._run_loop()
 
@@ -1024,9 +1032,13 @@ class MajestyGuardDaemon:
 
     @staticmethod
     def _report_shortcut_status(status: str) -> None:
+        MajestyGuardDaemon._report_worker_status("shortcut", status)
+
+    @staticmethod
+    def _report_worker_status(name: str, status: str) -> None:
         token = os.environ.get("MG_STARTUP_TOKEN", "")
         if len(token) == 32 and all(c in "0123456789abcdef" for c in token):
-            _atomic_write_file(_MG_STATE_DIR / "shortcut.status", f"{token} {status}")
+            _atomic_write_file(_MG_STATE_DIR / f"{name}.status", f"{token} {status}")
 
     def _queue_session_event(self, event: SessionEvent) -> None:
         with self._state_gate().lock:
@@ -1203,7 +1215,7 @@ class MajestyGuardDaemon:
             try:
                 self._launch_ui()
             except OSError:
-                log.exception("Could not show the privacy overlay for Ctrl+Shift+L")
+                log.exception("Could not show the privacy overlay for the manual shortcut")
                 return
             gate.bump()
             self._enter_soft_lock_locked("manual_lock")
@@ -1535,6 +1547,8 @@ class MajestyGuardDaemon:
                 continue
             if self.state == State.SYSTEM_LOCKED:
                 self._release_camera()
+                if standby := getattr(self, "_standby", None):
+                    standby.idle(remaining=float("inf"), now=time.monotonic())
                 self._loop_wake.wait(0.5)
                 continue
             if self.state == State.CAMERA_UNAVAILABLE:
@@ -1551,6 +1565,10 @@ class MajestyGuardDaemon:
                 continue
             if self._is_soft_lock_passive():
                 self._handle_passive_soft_lock()
+                continue
+            if not self._ensure_inference_ready():
+                self._prime_requested_capture()
+                self._loop_wake.wait(0.05)
                 continue
             if self._cap is None:
                 if not self._open_camera(max_attempts=1, retry_delay_s=0):
@@ -1626,6 +1644,60 @@ class MajestyGuardDaemon:
             elapsed = min(elapsed, max(0.0, time.monotonic() - verified_at))
         return elapsed
 
+    def _prime_requested_capture(self) -> None:
+        """Overlap a requested camera start with a parked model reload.
+
+        The loop remains the sole camera owner. No frame captured before
+        readiness contributes to face matching or the liveness window.
+        """
+        gate = self._state_gate()
+        with gate.lock:
+            epoch = gate.epoch
+            if (self._stop.is_set() or gate.is_stale(epoch, self._pending_session_count())
+                    or getattr(self, "_windows_lock_exit_pending", False)):
+                return
+            requested = self._is_soft_lock_verifying()
+            probing = (self.state in (State.IDLE, State.SCANNING)
+                       and getattr(self, "_idle_check_deadline", 0.) > time.monotonic())
+            if not requested and not probing:
+                return
+        if self._cap is None:
+            if requested and self._open_camera(max_attempts=1, retry_delay_s=0, expected_epoch=epoch):
+                self._mark_verification_phase("camera_ready")
+            return
+        # A driver can queue frames while the native sessions initialize.
+        # Drain without feeding them to the detector or recording them.
+        frame = self._camera_call(read_bgr_frame, self._cap, epoch=epoch)
+        if frame is not None:
+            frame.fill(0)
+
+    def _ensure_inference_ready(self) -> bool:
+        standby = getattr(self, "_standby", None)
+        if standby is None:
+            return True
+        status = standby.require(now=time.monotonic())
+        if status == "ready":
+            self._models_unavailable = False
+            self._mark_verification_phase("models_ready")
+            return True
+        if status == "warming":
+            return False
+        with self._state_gate().lock:
+            if (self._stop.is_set() or self._pending_session_count()
+                    or getattr(self, "_windows_lock_exit_pending", False)
+                    or self.state in (State.SYSTEM_LOCKED, State.SHUTTING_DOWN, State.HOSTILE_LOCK)):
+                return False
+            self._models_unavailable = True
+            if self.state in (State.SOFT_LOCK, State.SOCIAL_LOCK):
+                self._finish_verification_timing("models_unavailable")
+                self._soft_lock_verify_until = 0.0
+                self._break_owner_consensus()
+                self._on_verify_inconclusive()
+            else:
+                self._enter_soft_lock("models_unavailable")
+        self._release_camera()
+        return False
+
     def _handle_persistent_idle_park(self) -> bool:
         """When MG_PERSISTENT_IDLE_LOOP=1 and state is IDLE with no active probe,
         keep the camera released and Dynamic Island hidden until input idle hits threshold."""
@@ -1637,6 +1709,13 @@ class MajestyGuardDaemon:
         self._release_camera()
         idle_seconds = self._parked_idle_seconds()
         target_idle = self._current_idle_timeout()
+        if standby := getattr(self, "_standby", None):
+            now = time.monotonic()
+            # A quietly watching owner can get another probe soon. Avoid
+            # repeatedly unloading and reloading while no input has resumed.
+            last = getattr(self, "_quiet_owner_at", None)
+            quiet = last is not None and target_idle <= 65 and now - last <= idle_seconds + .5
+            standby.idle(remaining=target_idle - idle_seconds, now=now, quiet_owner=quiet)
         if idle_seconds < target_idle:
             self._loop_wake.wait(0.2)
             return True
@@ -1723,7 +1802,9 @@ class MajestyGuardDaemon:
                 detail=self._camera_health_tracker().diagnosis().overlay_text(manual_retry=True),
             )
         elif not self._broadcast_retry_wait():
-            if getattr(self, "_multiple_faces_hold", False):
+            if getattr(self, "_models_unavailable", False):
+                self.ipc.broadcast_state(self._lock_overlay_state_name(), detail="models_unavailable")
+            elif getattr(self, "_multiple_faces_hold", False):
                 self.ipc.broadcast_state("locked_passive", detail="multiple_faces")
             else:
                 self.ipc.broadcast_state(self._lock_overlay_state_name(), detail="Press Space to verify")
@@ -1732,6 +1813,14 @@ class MajestyGuardDaemon:
         # Passive lock must be camera-cold: only a deliberate UI request can
         # open the device and begin a bounded verification burst.
         self._release_camera()
+        if standby := getattr(self, "_standby", None):
+            now = time.monotonic()
+            if (now < getattr(self, "_warm_locked_until", 0.0)
+                    and not getattr(self, "_windows_lock_exit_pending", False)
+                    and not getattr(self, "_models_unavailable", False)):
+                self._models_unavailable = standby.require(now=now) == "unavailable"
+            else:
+                standby.idle(remaining=float("inf"), now=now)
         self._loop_wake.wait(PASSIVE_LOOP_SLEEP_S)
 
     def _start_overlay_watchdog(self) -> None:
@@ -1907,13 +1996,16 @@ class MajestyGuardDaemon:
         try:
             mtime = settings_file.stat().st_mtime_ns
             if mtime != getattr(self, "_settings_mtime", None):
-                data = json.loads(settings_file.read_text(encoding="utf-8"))
+                with settings_file.open("rb") as stream:
+                    data = json.loads(stream.read(8192).decode("utf-8"))
                 val = data.get("idle_timeout_seconds") if isinstance(data, dict) else None
                 if isinstance(val, int) and not isinstance(val, bool) and 15 <= val <= 1800:
                     self._dynamic_idle_timeout = float(val)
+                    if monitor := getattr(self, "session_monitor", None):
+                        monitor.prefer_shortcut(data.get("lock_shortcut", "L"))
                     self._settings_mtime = mtime
                     log.info("Hot-reloaded idle timeout from settings.json: %.0fs", self._dynamic_idle_timeout)
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             # Keep the last known setting and retry the same revision next poll.
             pass
         return float(getattr(self, "_dynamic_idle_timeout", SOFT_LOCK_IDLE_SECONDS))
@@ -2525,6 +2617,8 @@ class MajestyGuardDaemon:
 
     def _enter_soft_lock_locked(self, reason: str) -> None:
         old = self.state
+        # Start preparing for a quick return only after the lock is committed.
+        self._warm_locked_until = time.monotonic() + 45.0 if reason == "manual_lock" else 0.0
         self._multiple_faces_hold = reason == "multiple_faces"
         self._end_attempt("ambiguous", "lock_transition")
         self._publish_lock_marker()
@@ -2609,6 +2703,7 @@ class MajestyGuardDaemon:
                 self._write_idle_check_result("OWNER_VERIFIED")
             if persistent:
                 self._defer_input_idle_soft_lock()
+                self._quiet_owner_at = None if from_overlay else self._idle_reset_at
                 gate.bump()
                 self.state = State.IDLE
                 log.info("Owner verified; camera parked for next idle cycle")
@@ -3020,6 +3115,9 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    if "--self-test" in sys.argv and sys.argv[1:] not in (["--self-test"], ["--enroll", "--self-test"]):
+        # A mistyped diagnostic must never fall through to live protection.
+        raise SystemExit(2)
     if sys.argv[1:] == ["--self-test"]:
         from import_speedups import skip_unused_insightface_modules
         skip_unused_insightface_modules()
@@ -3029,6 +3127,13 @@ if __name__ == "__main__":
         sys.path.insert(0, str(resolve_resource_dir("ui")))
         import coverage_enrollment_window
         import enroll_continuous
+        if os.environ.get("MG_TEST_MODEL_STANDBY") == "1":
+            from model_smoke import check_models
+            measurements = check_models(INSIGHTFACE_MODEL_DIR, _MODELS_DIR)
+            # Windowed applications have no reliable stdout. The release
+            # verifier supplies a fresh temporary profile for each check.
+            with (Path(os.environ["LOCALAPPDATA"]) / "standby-test.json").open("x", encoding="utf-8") as stream:
+                json.dump(measurements, stream)
         raise SystemExit(0 if "CPUExecutionProvider" in get_available_providers() else 1)
     if "--enroll" in sys.argv:
         sys.argv.remove("--enroll")

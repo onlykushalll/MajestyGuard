@@ -46,7 +46,7 @@ def glass_enabled() -> bool:
     return glass_available() and os.environ.get("MG_UI_GLASS", "1") != "0"
 
 
-@functools.lru_cache(maxsize=64)
+@functools.lru_cache(maxsize=12)
 def lens_maps(w: int, h: int, radius: float, bezel: float, strength: float, bulge: float = 0.0):
     """Size-only maps for a lens: (grid_x, grid_y, dx, dy, edge, spec, coverage).
 
@@ -197,12 +197,13 @@ def _smoothstep(edge0: float, edge1: float, x):
     return t * t * (3.0 - 2.0 * t)
 
 
-@functools.lru_cache(maxsize=4)
+@functools.lru_cache(maxsize=2)
 def _ambient_cached(w: int, h: int) -> np.ndarray:
+    """Keep only the small field. The full-resolution buffer belongs to the lock."""
     sw, sh = max(16, w // 3), max(16, h // 3)
-    ys, xs = np.mgrid[0:sh, 0:sw].astype(np.float32)
-    u = xs / max(1, sw - 1)
-    v = ys / max(1, sh - 1)
+    # Compute each ribbon's curve and gradient once per column, not per pixel.
+    u = np.arange(sw, dtype=np.float32)[None, :] / (sw - 1)
+    v = np.arange(sh, dtype=np.float32)[:, None] / (sh - 1)
     aspect = w / float(h)
     top = np.array((248.0, 249.0, 255.0), np.float32)
     bottom = np.array((218.0, 226.0, 246.0), np.float32)
@@ -223,7 +224,6 @@ def _ambient_cached(w: int, h: int) -> np.ndarray:
         img = img + (255.0 - img) * core[:, :, None]
     vig = 1.0 - 0.09 * (((u - 0.5) * 1.7) ** 2 + ((v - 0.5) * 1.7) ** 2)
     img = np.clip(img * vig[:, :, None], 0.0, 255.0).astype(np.uint8)
-    img = cv2.resize(img, (w, h), interpolation=cv2.INTER_CUBIC)
     out = np.ascontiguousarray(img[:, :, ::-1])            # RGB -> BGR
     out.setflags(write=False)
     return out
@@ -238,7 +238,10 @@ def build_ambient(w: int, h: int) -> np.ndarray:
     """
     if cv2 is None:
         raise RuntimeError("cv2 unavailable")
-    return _ambient_cached(max(16, int(w)), max(16, int(h)))
+    w, h = max(16, int(w)), max(16, int(h))
+    out = cv2.resize(_ambient_cached(w, h), (w, h), interpolation=cv2.INTER_CUBIC)
+    out.setflags(write=False)
+    return out
 
 
 def bgra_to_qimage(arr: np.ndarray):

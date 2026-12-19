@@ -164,19 +164,14 @@ class CMDServer:
                 try:
                     if handle is None:
                         handle = self._create_pipe(sa)
+                    if self._stop.is_set():
+                        break
                     try:
                         win32pipe.ConnectNamedPipe(handle, None)
                     except pywintypes.error as exc:
-                        winerr = getattr(exc, "winerror", None)
-                        if winerr == _ERROR_PIPE_CONNECTED:
-                            pass
-                        elif winerr == _ERROR_NO_DATA:
-                            try:
-                                win32pipe.DisconnectNamedPipe(handle)
-                            except pywintypes.error:
-                                pass
-                            continue
-                        else:
+                        # A fast writer can connect, write and close before ConnectNamedPipe.
+                        # ERROR_NO_DATA can still have a buffered message and a valid peer PID.
+                        if exc.winerror not in (_ERROR_PIPE_CONNECTED, _ERROR_NO_DATA):
                             raise
                     if self._stop.is_set():
                         break
@@ -189,16 +184,23 @@ class CMDServer:
                         log.warning("CMDServer rejected unowned client PID %d", client_pid)
                         continue
                     try:
-                        _flags, avail, _message = win32pipe.PeekNamedPipe(handle, 0)
-                        if avail == 0:
-                            time.sleep(0.05)
+                        # The UI verifies the server before writing. Give it a bounded
+                        # window on a busy machine, not a single fixed 50 ms sample.
+                        deadline = time.monotonic() + 0.25
+                        while True:
                             _flags, avail, _message = win32pipe.PeekNamedPipe(handle, 0)
-                            if avail == 0:
-                                log.warning("CMDServer client PID %d connected without sending data", client_pid)
-                                continue
+                            if avail or time.monotonic() >= deadline or self._stop.wait(0.01):
+                                break
+                        if self._stop.is_set():
+                            break
+                        if not avail:
+                            log.warning("CMDServer client PID %d connected without sending data", client_pid)
+                            continue
                     except pywintypes.error:
                         continue
-                    _hr, raw = win32file.ReadFile(handle, 4096)
+                    hr, raw = win32file.ReadFile(handle, 4096)
+                    if hr or self._stop.is_set():
+                        continue
 
                     parsed = parse_cmd(raw.decode("utf-8", errors="replace"))
                     if parsed is None:

@@ -1,0 +1,100 @@
+"""Single-owner model residency for the long-lived idle worker.
+
+Only the daemon loop calls idle/require. A loader can construct a fresh pair
+of sessions but never touches the camera, current state or enrolled gallery.
+"""
+from __future__ import annotations
+
+import logging
+import threading
+
+log = logging.getLogger("MajestyGuard.Standby")
+
+PREPARE_AHEAD_S = 6.0
+MIN_PARK_S = 5.0
+WARM_GRACE_S = 12.0
+LOAD_TIMEOUT_S = 10.0
+RETRY_S = 15.0
+
+
+class ModelStandby:
+    def __init__(self, engine, *, now: float, report=None):
+        self._engine = engine
+        self._report = report
+        self._last_report = None
+        self.parked = False
+        self._keep_until = now + WARM_GRACE_S
+        self._retry_at = 0.0
+        self._started = 0.0
+        self._thread: threading.Thread | None = None
+        self._prepared = None
+        self._status("ready")
+
+    def _status(self, status):
+        if self._report is not None and status != self._last_report:
+            try:
+                self._report(status)
+            except OSError:
+                log.warning("Could not publish model status")
+            self._last_report = status
+        return status
+
+    def _load(self):
+        try:
+            self._prepared = self._engine.prepare_idle_models()
+        except Exception:
+            log.exception("Could not prepare recognition models")
+
+    def _collect(self, now):
+        if self._thread is None or self._thread.is_alive():
+            return
+        self._thread.join()
+        self._thread = None
+        prepared, self._prepared = self._prepared, None
+        if prepared is not None:
+            try:
+                self._engine.install_idle_models(prepared)
+            except Exception:
+                log.exception("Prepared recognition models could not be activated")
+                prepared = None
+        if prepared is None:
+            self._retry_at = now + RETRY_S
+            self._status("unavailable")
+            return
+        self.parked = False
+        self._keep_until = now + WARM_GRACE_S
+        self._status("ready")
+        log.info("Recognition models ready after %.0f ms", (now - self._started) * 1000)
+
+    def require(self, *, now: float) -> str:
+        self._collect(now)
+        if not self.parked:
+            self._keep_until = now + WARM_GRACE_S
+            return "ready"
+        if now < self._retry_at:
+            return "unavailable"
+        if self._thread is None:
+            self._started = now
+            self._thread = threading.Thread(target=self._load, name="mg-prewarm", daemon=True)
+            try:
+                self._thread.start()
+            except RuntimeError:
+                self._thread = None
+                self._retry_at = now + RETRY_S
+                log.exception("Could not start model preparation")
+                return self._status("unavailable")
+        # A timed-out loader still owns its slot. Never start a second copy.
+        return self._status("warming" if now - self._started < LOAD_TIMEOUT_S else "unavailable")
+
+    def idle(self, *, remaining: float, now: float, quiet_owner: bool = False) -> None:
+        if remaining <= PREPARE_AHEAD_S:
+            self.require(now=now)
+            return
+        self._collect(now)
+        if (self.parked or now < self._keep_until or quiet_owner
+                or remaining < PREPARE_AHEAD_S + MIN_PARK_S):
+            return
+        if self._engine.release_idle_models():
+            self.parked = True
+            self._status("parked")
+            log.info("Released recognition and depth sessions while parked")

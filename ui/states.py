@@ -36,6 +36,10 @@ class IslandState:
     retry_seconds: int = 0
 
     @property
+    def models_unavailable(self) -> bool:
+        return self.detail == "models_unavailable" and self.name in ("locked_passive", "social_lock")
+
+    @property
     def windows_handoff_pending(self) -> bool:
         # A display hint only. The daemon still authorizes every request.
         return self.detail == "Waiting for Windows sign-in"
@@ -275,6 +279,13 @@ def get_state(
     state.quality = _clamp_optional(quality)
     state.face_position = _clamp_optional(face_position)
     state.detail = detail or ""
+
+    if state.models_unavailable:
+        state.label = "Face check unavailable"
+        state.accent_color = "#FFBC61"
+        state.border_color = "#553919"
+        state.label_color = "#FFE3B0"
+        return state
 
     # Keep the existing locked states on the wire, including for older overlays.
     if ((name == "locked_passive" and detail == "multiple_faces")

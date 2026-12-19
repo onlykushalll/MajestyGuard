@@ -4,6 +4,7 @@ import json
 import os
 import uuid
 
+import pytest
 import pywintypes
 import win32file
 import win32pipe
@@ -38,6 +39,68 @@ def test_ipc_and_cmd_servers_use_first_pipe_instance_and_handle_error_535():
     assert "_ERROR_PIPE_CONNECTED" in cmd_src
 
 
+@pytest.mark.parametrize("owned", [True, False])
+def test_cmd_server_reads_buffered_message_after_fast_client_close(monkeypatch, owned):
+    """Deterministically close the client before the server starts its connect."""
+    pipe_name = rf"\\.\pipe\MajestyGuard_CMD_test_{uuid.uuid4().hex}"
+    commands = []
+    server = CMDServer(
+        lambda cmd, src: commands.append((cmd, src)), pipe_name=pipe_name,
+        expected_client_pid=os.getpid if owned else None,
+    )
+    connect = win32pipe.ConnectNamedPipe
+    disconnect = win32pipe.DisconnectNamedPipe
+
+    def connect_after_write(handle, overlapped):
+        client = win32file.CreateFile(
+            pipe_name, FILE_WRITE_DATA, 0, None, win32file.OPEN_EXISTING, 0, None,
+        )
+        try:
+            win32file.WriteFile(client, b'{"cmd":"verify_requested","source":"test"}\n')
+        finally:
+            win32file.CloseHandle(client)
+        return connect(handle, overlapped)
+
+    def end_after_connection(handle):
+        server._stop.set()
+        return disconnect(handle)
+
+    monkeypatch.setattr(win32pipe, "ConnectNamedPipe", connect_after_write)
+    monkeypatch.setattr(win32pipe, "DisconnectNamedPipe", end_after_connection)
+    server._loop()
+    assert commands == ([("verify_requested", "test")] if owned else [])
+
+
+@pytest.mark.parametrize("ready_at", [0.09, None])
+def test_cmd_server_bounds_wait_for_client_identity_check(monkeypatch, ready_at):
+    commands = []
+    server = CMDServer(lambda cmd, src: commands.append((cmd, src)))
+    elapsed = 0.0
+
+    def wait(interval):
+        nonlocal elapsed
+        elapsed += interval
+        return False
+
+    monkeypatch.setattr(server._stop, "wait", wait)
+    monkeypatch.setattr("cmd_server.time.monotonic", lambda: elapsed)
+    monkeypatch.setattr(server, "_create_pipe", lambda _: object())
+    monkeypatch.setattr(server, "_close_handle", lambda _: None)
+    monkeypatch.setattr(server, "_is_expected_client", lambda pid: True)
+    monkeypatch.setattr(win32pipe, "GetNamedPipeClientProcessId", lambda _: 10)
+    monkeypatch.setattr(win32pipe, "ConnectNamedPipe", lambda *_: None)
+    monkeypatch.setattr(win32pipe, "DisconnectNamedPipe", lambda _: server._stop.set())
+    monkeypatch.setattr(
+        win32pipe, "PeekNamedPipe",
+        lambda *_: (b"", int(ready_at is not None and elapsed >= ready_at), 0),
+    )
+    monkeypatch.setattr(win32file, "ReadFile", lambda *_: (0, b'{"cmd":"verify_requested"}'))
+
+    server._loop(object())
+    assert commands == ([("verify_requested", "")] if ready_at else [])
+    assert (ready_at or 0.25) <= elapsed < 0.27
+
+
 def test_cmd_server_reuses_persistent_handle_across_connections(monkeypatch):
     pipe_name = rf"\\.\pipe\MajestyGuard_CMD_test_{uuid.uuid4().hex}"
     commands = []
@@ -67,6 +130,8 @@ def test_cmd_server_reuses_persistent_handle_across_connections(monkeypatch):
                 except pywintypes.error:
                     import time
                     time.sleep(0.05)
+            else:
+                pytest.fail(f"could not send command {_idx + 1} to test pipe")
         import time
         deadline = time.monotonic() + 2.0
         while len(commands) < 2 and time.monotonic() < deadline:

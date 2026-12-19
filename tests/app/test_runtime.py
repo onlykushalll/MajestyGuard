@@ -874,11 +874,19 @@ def test_shortcut_status_belongs_to_current_protection_run(tmp_path):
     assert sup.shortcut_reading() is None
     marker.write_text("x" * 32 + " ready")
     assert sup.shortcut_reading() is None
-    for state in ("unavailable", "ready", "restarting"):
+    for state in ("unavailable", "ready:L", "ready:G", "ready:M", "restarting"):
         marker.write_text(sup._startup_token + " " + state)
         assert sup.shortcut_reading() == state
+    marker.write_text(sup._startup_token + " ready:N")
+    assert sup.shortcut_reading() is None
+    model = marker.with_name("models.status")
+    model.write_text("a" * 32 + " parked")
+    assert sup.model_reading() is None
+    model.write_text(sup._startup_token + " parked")
+    assert sup.model_reading() == "parked"
     sup._process.returncode = 0
     assert sup.shortcut_reading() is None
+    assert sup.model_reading() is None
 
 
 def test_missing_record_never_releases_a_locked_marker(tmp_path):

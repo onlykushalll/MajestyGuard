@@ -17,6 +17,7 @@ import psutil
 from app import process_identity
 from app.shutdown_channel import request_shutdown
 from daemon.audit_log import AuditLog
+from daemon.session_monitor import LOCK_COMBOS, LOCK_KEYS
 from app.config import (
     BACKGROUND_ACTIVITY_MODES,
     MAX_IDLE_TIMEOUT_SECONDS,
@@ -166,15 +167,21 @@ class Supervisor:
 
     def shortcut_reading(self) -> Optional[str]:
         """Display registration for this worker only. It may change while running."""
+        return self._worker_report("shortcut", (*LOCK_COMBOS, "unavailable", "restarting"))
+
+    def model_reading(self) -> Optional[str]:
+        return self._worker_report("models", ("ready", "parked", "warming", "unavailable"))
+
+    def _worker_report(self, name, accepted):
         if not self._startup_token or self._process is None or self._process.poll() is not None:
             return None
-        marker = self._local_app_data / "MajestyGuard" / "shortcut.status"
+        marker = self._local_app_data / "MajestyGuard" / f"{name}.status"
         try:
             with marker.open("rb") as stream:
                 raw = stream.read(128)
         except OSError:
             return None
-        for status in ("ready", "unavailable", "restarting"):
+        for status in accepted:
             if raw == f"{self._startup_token} {status}".encode("ascii"):
                 return status
         return None
@@ -577,6 +584,11 @@ class Supervisor:
             return False
         settings = load_settings(self._settings_path)
         return self._save_settings(replace(settings, idle_timeout_seconds=seconds))
+
+    def set_lock_shortcut(self, key: str) -> bool:
+        if key not in LOCK_KEYS or self.controls_locked():
+            return False
+        return self._save_settings(replace(load_settings(self._settings_path), lock_shortcut=key))
 
     def set_background_activity(self, mode: str) -> bool:
         if mode not in BACKGROUND_ACTIVITY_MODES or self.controls_locked():

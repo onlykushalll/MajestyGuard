@@ -20,9 +20,11 @@ log = logging.getLogger("majestyguard.session")
 WM_WTSSESSION_CHANGE = 0x02B1
 WM_HOTKEY = 0x0312
 _MANUAL_LOCK_HOTKEY_ID = 1
-_MANUAL_LOCK_MODIFIERS = 0x0002 | 0x0004  # Ctrl + Shift
+_MANUAL_LOCK_MODIFIERS = 0x0001 | 0x0002 | 0x0004  # Alt + Ctrl + Shift
 _MOD_NOREPEAT = 0x4000
-_MANUAL_LOCK_KEY = ord("L")
+LOCK_KEYS = ("L", "G", "M")
+LOCK_COMBOS = {f"ready:{key}": f"Ctrl+Alt+Shift+{key}" for key in LOCK_KEYS}
+_ERROR_HOTKEY_ALREADY_REGISTERED = 1409
 _SHORTCUT_RETRY_SECONDS = 15.0
 WTS_SESSION_LOGON = 0x5
 WTS_SESSION_LOGOFF = 0x6
@@ -106,6 +108,9 @@ class SessionMonitor:
         self._hwnd: Optional[int] = None
         self._manual_lock_hotkey = manual_lock_hotkey
         self._manual_lock_registered = False
+        self._preferred_key = LOCK_KEYS[0]
+        self._applied_preference = None
+        self._active_key = None
         self._on_shortcut_status = on_shortcut_status
         self._shortcut_status = None
         self._shortcut_retry_at = 0.0
@@ -199,7 +204,8 @@ class SessionMonitor:
                     break
                 if not win32gui.IsWindow(self._hwnd):
                     raise RuntimeError("session monitor window was destroyed")
-                if self._manual_lock_hotkey and not self._manual_lock_registered:
+                if self._manual_lock_hotkey and (not self._manual_lock_registered
+                                                 or self._preferred_key != self._applied_preference):
                     self._register_manual_lock_hotkey(win32gui)
                 if self._lock_inferred and time.monotonic() - self._last_recheck >= 3.0:
                     self._last_recheck = time.monotonic()
@@ -242,31 +248,61 @@ class SessionMonitor:
             except OSError:
                 log.debug("Could not report the shortcut status", exc_info=True)
 
+    def prefer_shortcut(self, key: str) -> None:
+        # The message thread owns both Windows calls. A settings refresh only
+        # publishes the preference; it never changes registration itself.
+        if key in LOCK_KEYS:
+            self._preferred_key = key
+
     def _register_manual_lock_hotkey(self, win32gui) -> None:
-        if (not self._manual_lock_hotkey or self._manual_lock_registered
-                or self._stop.is_set() or time.monotonic() < self._shortcut_retry_at):
+        if not self._manual_lock_hotkey or self._stop.is_set():
             return
-        try:
-            win32gui.RegisterHotKey(self._hwnd, _MANUAL_LOCK_HOTKEY_ID,
-                                    _MANUAL_LOCK_MODIFIERS | _MOD_NOREPEAT, _MANUAL_LOCK_KEY)
-        except Exception as exc:
-            self._shortcut_retry_at = time.monotonic() + _SHORTCUT_RETRY_SECONDS
-            if self._shortcut_status != "unavailable":
-                log.warning("Privacy lock shortcut Ctrl+Shift+L unavailable: %s", exc)
-            self._report_shortcut("unavailable")
-        else:
+        preferred = self._preferred_key
+        changed = preferred != self._applied_preference
+        if not changed and (self._manual_lock_registered or time.monotonic() < self._shortcut_retry_at):
+            return
+        if self._manual_lock_registered:
+            if self._active_key == preferred:
+                self._applied_preference = preferred
+                return
+            if not self._unregister_manual_lock_hotkey(win32gui):
+                # Restart the listener rather than claim a second binding on
+                # a window whose previous registration may still be live.
+                raise RuntimeError("Shortcut release not confirmed")
+        self._applied_preference = preferred
+        # On pump restart keep the last working key if possible. Do not
+        # silently migrate a running binding when another application exits.
+        first = preferred if changed or self._active_key is None else self._active_key
+        for key in dict.fromkeys((first, preferred, *LOCK_KEYS)):
+            try:
+                result = win32gui.RegisterHotKey(self._hwnd, _MANUAL_LOCK_HOTKEY_ID,
+                                                 _MANUAL_LOCK_MODIFIERS | _MOD_NOREPEAT, ord(key))
+                if result == 0:  # pywin32 normally returns None or raises
+                    break
+            except Exception as exc:
+                code = getattr(exc, "winerror", None) or (exc.args[0] if exc.args else None)
+                if code == _ERROR_HOTKEY_ALREADY_REGISTERED:
+                    continue
+                if self._shortcut_status != "unavailable":
+                    log.warning("Cannot register privacy shortcut: %s", exc)
+                break
             self._shortcut_retry_at = 0.0
             self._manual_lock_registered = True
-            self._report_shortcut("ready")
-
-    def _unregister_manual_lock_hotkey(self, win32gui) -> None:
-        if not self._manual_lock_registered:
+            self._active_key = key
+            self._report_shortcut(f"ready:{key}")
             return
+        self._shortcut_retry_at = time.monotonic() + _SHORTCUT_RETRY_SECONDS
+        self._report_shortcut("unavailable")
+
+    def _unregister_manual_lock_hotkey(self, win32gui) -> bool:
+        if not self._manual_lock_registered:
+            return True
         self._manual_lock_registered = False
         try:
-            win32gui.UnregisterHotKey(self._hwnd, _MANUAL_LOCK_HOTKEY_ID)
+            return win32gui.UnregisterHotKey(self._hwnd, _MANUAL_LOCK_HOTKEY_ID) != 0
         except Exception as exc:
             log.debug("Could not release the privacy lock shortcut: %s", exc)
+            return False
 
     def reconcile(self) -> Optional[SessionEvent]:
         """Emit the event we missed, if any, by comparing what we last reported with reality.
@@ -325,7 +361,7 @@ class SessionMonitor:
             if (self._manual_lock_registered and not self._stop.is_set()
                     and not self._last_locked and hwnd == self._hwnd
                     and (lparam & 0xFFFF & ~_MOD_NOREPEAT) == _MANUAL_LOCK_MODIFIERS
-                    and (lparam >> 16) == _MANUAL_LOCK_KEY):
+                    and self._active_key is not None and (lparam >> 16) == ord(self._active_key)):
                 self._callback(SessionEvent.MANUAL_PRIVACY_LOCK)
             return 0
         if msg == WM_WTSSESSION_CHANGE:

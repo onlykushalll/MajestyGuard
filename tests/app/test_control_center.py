@@ -371,6 +371,11 @@ def test_tray_plays_running_art_only_while_visible(qapp, tmp_path, monkeypatch):
     assert not art._intro
     view._quick.hide()
     assert art._movie.state() == QMovie.MovieState.NotRunning
+    assert not art._movie.fileName() and art._still.isNull()
+    view._quick.show()
+    assert art._movie.state() == QMovie.MovieState.Running
+    assert not art._movie.currentPixmap().isNull() and not art._intro
+    view._quick.hide()
 
 
 def test_async_pause_keeps_the_open_control_center_unlocked(qapp, tmp_path, monkeypatch):
@@ -1241,6 +1246,39 @@ def test_tray_health_reason_is_not_repeated_on_every_refresh(qapp, tmp_path, mon
     assert len(messages) == 2
 
 
+def test_active_shortcut_is_reported_consistently_and_fallback_does_not_change_preference(qapp, tmp_path):
+    sup = FakeSupervisor(RuntimeStatus.RUNNING)
+    sup.shortcut_reading = lambda: "ready:G"
+    sup.startup_reading = lambda: "ready"
+    sup.model_reading = lambda: "parked"
+    sup.set_lock_shortcut = lambda key: key == "M"
+    view = ControlCenter(sup, tmp_path / "settings.json")
+    view._nav[-1].click()
+    view.refresh()
+    view.show_about()
+    combo = "Ctrl+Alt+Shift+G"
+    assert combo in view._tray.toolTip() and combo in view._shortcut_note.text()
+    assert view._health_values["Lock shortcut"].text() == combo
+    assert view._health_values["Engine"].text() == "Models parked"
+    assert view._about_lock_key.text() == combo
+    assert view._shortcut_keys.checkedButton().text() == "L"
+    sup.shortcut_reading = lambda: "unavailable"
+    view.refresh()
+    assert view._about_lock_key.text() == "Not registered"
+    assert "15 seconds" in view._shortcut_note.text()
+    view._about_dialog.reject()
+    view._shortcut_keys.button(1).click()
+    assert view._shortcut_keys.checkedId() == 0 and "Could not" in view._shortcut_note.text()
+    view._shortcut_keys.button(2).click()
+    assert view._preferred_key == "M" and "Waiting" in view._shortcut_note.text()
+    sup.shortcut_reading = lambda: "ready:M"
+    view.refresh()
+    assert view._shortcut_note.text() == "Active: Ctrl+Alt+Shift+M"
+    view._apply_lock_state(True)
+    assert not any(key.isEnabled() for key in view._shortcut_keys.buttons())
+    view.close()
+
+
 def test_diagnostics_distinguishes_worker_ram_from_control_center(qapp, tmp_path):
     from app.diagnostics import ProcessReading
 
@@ -1249,16 +1287,18 @@ def test_diagnostics_distinguishes_worker_ram_from_control_center(qapp, tmp_path
     view = ControlCenter(sup, tmp_path / "settings.json")
     mib = 1024 ** 2
     ui = ProcessReading("Control Center", 42, 24 * mib, 0.1, 60)
-    worker = ProcessReading("Protection", 84, 64 * mib, 1.5, 12)
+    worker = ProcessReading("Protection", 84, 64 * mib, 1.5, 12, private_bytes=320 * mib)
     view._resource_sampler.sample = lambda _groups: (ui, worker)
     view._nav[-1].click()
     assert view._worker_ram.text() == "64.0 MiB"
+    assert view._private_commit.text() == "Private commit: 320.0 MiB"
     assert view._center_ram.text() == "24.0 MiB"
     assert "84" in view._process_detail.text()
     view._resource_sampler.sample = lambda _groups: (ui,)
     view._primary_button.click()
     assert sup.stop_calls == 1
     assert view._worker_ram.text() == "0 MiB"
+    assert not view._private_commit.text()
     assert "84" not in view._process_detail.text()
     view.close()
 
@@ -1534,6 +1574,8 @@ def test_overview_plays_supplied_reel_only_while_visible_and_active(qapp, tmp_pa
         assert art._closing and not art._last_image.isNull()
         art._fade.setCurrentTime(art._fade.duration())
         assert art._art_opacity == 0
+        assert art._last_image is None and art._still.isNull()
+        assert not art._movie.fileName() and not art._closing
     finally:
         view.hide()
 

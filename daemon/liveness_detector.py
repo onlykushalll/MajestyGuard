@@ -23,6 +23,7 @@ import cv2
 import numpy as np
 import hashlib
 import logging
+import math
 import os
 import time
 from collections import deque
@@ -85,9 +86,8 @@ class LivenessDetector:
         # the soft-lock verify-retry path, clickable by anyone physically
         # at the device with no authentication) or on the SCANNING/ACTIVE
         # absence-triggered reset_liveness() calls (stepping briefly out of
-        # frame and back in) - a real face essentially never trips the
-        # duplicate-frame gate, so persisting this costs a legitimate user
-        # nothing while denying an attacker a free reset via either path.
+        # frame and back in). Similar-looking crops can occur during live
+        # capture too. The hold is a precaution, not a finding of intent.
         # It DOES decay after MG_REPLAY_TAINT_DECAY_SECONDS of no further
         # detections, since there is no live-path caller of the full
         # reset_session() at all - without a decay, one false-positive
@@ -99,9 +99,11 @@ class LivenessDetector:
         # nowhere close to resetting it) but short relative to "this
         # daemon process might run for days".
         self._replay_flagged_at: Optional[float] = None
-        self._replay_taint_decay_seconds = float(
-            os.environ.get("MG_REPLAY_TAINT_DECAY_SECONDS", "300")
-        )
+        try:
+            decay = float(os.environ.get("MG_REPLAY_TAINT_DECAY_SECONDS", "300"))
+        except ValueError:
+            decay = 300.0
+        self._replay_taint_decay_seconds = decay if math.isfinite(decay) and decay > 0 else 300.0
         # SNR below this is treated as a confidently-flat CHROM spectrum
         # (no periodic pulse signal at all, not just a noisy real one) and
         # gets weighted far more heavily than a merely-inconclusive
@@ -303,13 +305,16 @@ class LivenessDetector:
         spoof rarely produces duplicate frames on every frame, only
         intermittently (e.g. at a video loop boundary), so one clean frame
         is not reliable evidence the earlier detection was a false alarm."""
+        return self.replay_hold_seconds() > 0
+
+    def replay_hold_seconds(self) -> int:
+        """Round up for display, keeping the original inclusive expiry boundary."""
         flagged_at = getattr(self, "_replay_flagged_at", None)
         if flagged_at is None:
-            return False
+            return 0
         decay_s = getattr(self, "_replay_taint_decay_seconds", 300.0)
-        if (time.monotonic() - flagged_at) > decay_s:
-            return False
-        return True
+        remaining = decay_s - (time.monotonic() - flagged_at)
+        return 0 if remaining < 0 else max(1, math.ceil(remaining))
 
     def close(self) -> None:
         """Release optional detector resources. Non-blocking — never hangs."""
@@ -424,8 +429,7 @@ class LivenessDetector:
         self._frame_index += 1
         replay_penalty = self._replay_detection(roi)
         if replay_penalty < 0.3:
-            logger.warning("Replay attack detected during fast liveness")
-            self._replay_flagged_at = time.monotonic()
+            self._flag_repeated_frames("fast")
             return 0.1
 
         lbp_score = self._lbp_texture_score(roi)
@@ -511,8 +515,7 @@ class LivenessDetector:
         # Anti-replay gate: detect video loops / identical frames
         replay_penalty = self._replay_detection(roi)
         if replay_penalty < 0.3:
-            logger.warning("Replay attack detected (duplicate frames)")
-            self._replay_flagged_at = time.monotonic()
+            self._flag_repeated_frames("full")
             return 0.1
 
         # Layer 1: LBP texture
@@ -1278,13 +1281,22 @@ class LivenessDetector:
     # ── Anti-Replay: Frame Fingerprint Deduplication ──────────────────
     # Detects video loop attacks by comparing frame hashes.
 
+    def _flag_repeated_frames(self, mode: str) -> None:
+        self._replay_flagged_at = time.monotonic()
+        logger.warning(
+            "Repeated face crops: mode=%s previous_crop=%s hold_s=%d",
+            mode, getattr(self, "_previous_crop_comparison", "unknown"), self.replay_hold_seconds(),
+        )
+
     def _replay_detection(self, roi: np.ndarray) -> float:
         frame_hash = self._dhash(roi)
 
         # Check raw sensor noise floor between consecutive frames
         cmos_noise = False
+        self._previous_crop_comparison = "not_comparable"
         if hasattr(self, "_last_raw_roi") and self._last_raw_roi is not None and self._last_raw_roi.shape == roi.shape:
             diff_val = float(np.mean(np.abs(roi.astype(np.int16) - self._last_raw_roi.astype(np.int16))))
+            self._previous_crop_comparison = "identical" if diff_val == 0 else "different"
             if 0.8 <= diff_val <= 12.0:
                 # Characteristic microscopic CMOS shot/thermal noise of live sensor
                 cmos_noise = True

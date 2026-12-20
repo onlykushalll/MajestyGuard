@@ -956,6 +956,7 @@ class SoftLockOverlay(QWidget):
             self._tab_gate.reset()
             self._state_changed_at = time.monotonic()
         if state.name == self._state.name and self.isVisible():
+            changed = self._state != state
             self._state = state
             # Only a lock-family repeat re-asserts lock ownership. The daemon
             # broadcasts "active" on every ACTIVE frame, and those repeats land
@@ -967,6 +968,8 @@ class SoftLockOverlay(QWidget):
                 self._set_capture_protection(True)
                 self._force_topmost()
                 self.raise_()
+                if changed:
+                    self.update()
             return
         self._state = state
         if state.name in _LOCK_NAMES:
@@ -1400,7 +1403,7 @@ class SoftLockOverlay(QWidget):
         return cached[1]
 
     def _accent(self, alpha: int = 255) -> QColor:
-        r, g, b = _tok.accent_for("social_lock" if self._state.multiple_faces else self._state.name)
+        r, g, b = _tok.accent_for("social_lock" if self._state.multiple_faces or self._state.repeated_frames else self._state.name)
         return QColor(r, g, b, alpha)
 
     def _ink(self, alpha: int = 255, soft: int = 0) -> QColor:
@@ -1436,13 +1439,16 @@ class SoftLockOverlay(QWidget):
                 return "Lock not confirmed", "Privacy overlay only. Press TAB twice to retry."
             if self._state.multiple_faces:
                 return "Multiple faces", "Only you should be in view for the next check."
+            if self._state.repeated_frames:
+                return "Repeated frames", "Face check paused. Press TAB twice for Windows sign-in."
             if self._state.models_unavailable:
                 return self._state.label, "Press Space to retry or TAB twice for Windows sign-in."
             if name == "verifying_lock" and self._state.progress is not None:
                 return "Checking one face", "Stay in view on your own until the check finishes."
             if (_overlay_locked and name in {"locked_passive", "soft_locked", "social_lock"}
                     and (_gesture_guard is None or _gesture_guard.unconfirmed)):
-                return "Privacy overlay", "Gestures may expose apps. TAB twice locks Windows."
+                title = "Face not recognized" if name == "social_lock" else "Privacy overlay"
+                return title, "Gestures may expose apps. TAB twice locks Windows."
         return _layout.message_for(name, self._state.detail or "", self._tab_gate.armed)
 
     def _paint_clock(self, painter: QPainter) -> None:
@@ -1473,7 +1479,7 @@ class SoftLockOverlay(QWidget):
         radius = 38.0 * s
         tint = (255, 255, 255)
         if name not in {"locked_passive", "soft_locked"}:
-            ar, ag, ab = _tok.accent_for("social_lock" if self._state.multiple_faces else name)
+            ar, ag, ab = _tok.accent_for("social_lock" if self._state.multiple_faces or self._state.repeated_frames else name)
             tint = (255 - int((255 - ar) * 0.22), 255 - int((255 - ag) * 0.22), 255 - int((255 - ab) * 0.22))
         if not self._draw_lens(painter, card, radius, tint=tint, tint_alpha=0.40, saturation=1.10, bulge=0.06):
             path = QPainterPath()
@@ -1514,7 +1520,7 @@ class SoftLockOverlay(QWidget):
             space = _layout.KeyModel("SPACE", "Please wait", "Windows sign-in requested", "dim")
         elif self._state.models_unavailable:
             space = _layout.KeyModel("SPACE", "Retry face check", "Reload recognition", "idle")
-        elif self._state.multiple_faces and name == "verify_failed":
+        elif (self._state.multiple_faces or self._state.repeated_frames) and name == "verify_failed":
             space = _layout.KeyModel("SPACE", self._state.detail, "Camera paused", "dim")
         self._paint_key(painter, QRectF(*lay.space_key), space, s)
         self._paint_key(painter, QRectF(*lay.tab_key), tab, s)
@@ -1681,7 +1687,9 @@ class SoftLockOverlay(QWidget):
                 and (_gesture_guard is None or _gesture_guard.unconfirmed)):
             return "OVERLAY ONLY"
         if self._state.multiple_faces:
-            return "PRIVACY LOCK"
+            return "MULTIPLE FACES"
+        if self._state.repeated_frames:
+            return "CHECK PAUSED"
         return _layout.status_label(self._state.name)
 
 

@@ -141,7 +141,7 @@ def test_group_countdown_never_requests_a_check_until_rearmed(qapp):
     overlay = soft_lock.SoftLockOverlay(on_verify_requested=requests.append)
     overlay._state = get_state("verify_failed", detail="multiple_faces:5")
     assert overlay._lock_message()[0] == "Multiple faces"
-    assert overlay._status_label() == "PRIVACY LOCK"
+    assert overlay._status_label() == "MULTIPLE FACES"
     overlay._on_space_pressed()
     assert not requests
     overlay._state = get_state("locked_passive", detail="multiple_faces")

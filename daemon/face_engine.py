@@ -1439,6 +1439,10 @@ class FaceEngine:
         check = getattr(self._liveness, "replay_flagged_this_session", None)
         return bool(check()) if check is not None else False
 
+    def replay_hold_seconds(self) -> int:
+        read = getattr(self._liveness, "replay_hold_seconds", None)
+        return read() if callable(read) else 0
+
     def _reset_adaptive_streak(self) -> None:
         store = getattr(self, "_adaptive_store", None)
         if store is not None:

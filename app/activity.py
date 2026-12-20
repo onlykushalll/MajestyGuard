@@ -75,7 +75,8 @@ _EVENTS = {
     "unlock_face": ("Unlocked with your face", "ok"),
     "soft_lock": ("Screen locked", "info"),
     "verify_requested": ("Face check requested", "info"),
-    "verify_failed": ("Face not recognized", "warn"),
+    "verify_failed": ("Face check incomplete", "warn"),
+    "face_mismatch": ("Face not recognized", "warn"),
     "camera_fault": ("Camera problem", "warn"),
     "windows_lock": ("Handed over to the Windows lock", "info"),
     "enroll_completed": ("Face profile saved", "ok"),
@@ -92,6 +93,9 @@ _REASONS = {
     "idle": "no activity",
     "manual": "locked on request",
     "manual_lock": "locked on request",
+    "multiple_faces": "multiple faces detected",
+    "idle_check_timeout": "presence check timed out",
+    "models_unavailable": "face check unavailable",
     "away": "you stepped away",
     "social": "someone else in view",
 }
@@ -156,13 +160,19 @@ def _describe(event: str, detail: dict) -> tuple[str, str, str]:
     if event == "soft_lock":
         note = _REASONS.get(str(detail.get("reason", "")), str(detail.get("reason", "")))
     elif event == "verify_failed":
+        title = {
+            "repeated_frames": "Face check paused: repeated frames",
+            "multiple_faces": "Multiple faces detected",
+            "timeout": "Face check timed out",
+            "models_unavailable": "Face check unavailable",
+        }.get(str(detail.get("reason", "")), title)
         streak = detail.get("streak")
         cooldown = detail.get("cooldown_s")
         parts = []
         if isinstance(streak, int) and streak > 1:
             parts.append(f"{streak} in a row")
         if isinstance(cooldown, (int, float)) and 0 < cooldown <= 86400:
-            parts.append(f"retry in {int(cooldown)} s")
+            parts.append(f"{int(cooldown)} s wait")
         note = ", ".join(parts)
         tone = "bad" if isinstance(streak, int) and streak >= 4 else tone
     elif event == "camera_fault":

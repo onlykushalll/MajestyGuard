@@ -321,7 +321,7 @@ class IslandWidget(QWidget):
         # Resolve priority before same-name and shake coalescing: a heartbeat
         # can carry a new handoff or another detected face.
         immediate = (manual_lock or state.name in _IMMEDIATE_STATES or state.multiple_faces or state.models_unavailable
-                     or state.windows_handoff_pending
+                     or state.repeated_frames or state.windows_handoff_pending
                      or (self._in_exit_sequence and state.name in _OVERLAY_STATES))
         if state.name == self._state.name not in ("active", "welcome"):
             self._state = state
@@ -402,7 +402,12 @@ class IslandWidget(QWidget):
 
         previous_mode = self._state.mode
 
-        content_changed = (
+        # Entering the search from a hidden pill has no previous text to
+        # dissolve. A change of probe phase must not blank the orb either.
+        continuous_search = state.mode == "dot_scan" and (
+            previous_mode == "dot_scan" or self._state.name == "idle"
+        )
+        content_changed = not continuous_search and (
             state.label != self._visible_state.label
             or state.mode != self._visible_state.mode
             or state.detail != self._visible_state.detail
@@ -1246,11 +1251,7 @@ class IslandWidget(QWidget):
         )
 
     def _paint_dot_scan(self, painter: QPainter, rect: QRect, state: IslandState) -> None:
-        """Orb badge, searching style — looking for the owner. Also
-        fixes the label never actually rendering in this mode before:
-        idle_detected/scanning both define a state.label in states.py
-        ("System Idle Detected" / "Verifying...") that this mode never
-        drew."""
+        """Keep one continuous search animation through the idle probe."""
         self._paint_orb_badge(painter, rect, state, "searching")
 
     def _paint_verified(self, painter: QPainter, rect: QRect, state: IslandState) -> None:
@@ -1426,30 +1427,16 @@ class IslandWidget(QWidget):
         icon_cy = rect.center().y()
         self._paint_orb(painter, icon_cx, icon_cy, icon_size / 2, "working")
 
-        live_metric = state.confidence if state.confidence is not None else state.liveness
-        if live_metric is not None and live_metric > 0.05:
-            arc_box = QRectF(
-                icon_cx - icon_size / 2 - 2.5,
-                icon_cy - icon_size / 2 - 2.5,
-                icon_size + 5.0,
-                icon_size + 5.0,
-            )
-            arc_color = QColor(state.accent_color)
-            arc_color.setAlpha(int(self._alpha * self._content_alpha * 195))
-            arc_pen = QPen(arc_color, 1.8)
-            arc_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-            painter.setPen(arc_pen)
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawArc(arc_box, 90 * 16, int(-360 * 16 * max(0.08, min(1.0, float(live_metric)))))
-
         text_left = int(icon_cx + icon_size / 2 + 14)
         text_right = rect.right() - 16
         title = state.label or ("Verifying" if state.name == "verifying_lock" else "Scanning")
         detail = state.detail or ("Hold steady" if state.name == "verifying_lock" else "Face check")
+        if detail == "Face verification":
+            detail = "Starting camera"
         self._draw_text(painter, QRect(text_left, rect.top() + 13, text_right - text_left, 20),
-                        title, state.label_color, 10)
+                        title, state.label_color, 12)
         self._draw_text(painter, QRect(text_left, rect.top() + 31, text_right - text_left, 16),
-                        detail, "#8E8E93", 7)
+                        detail, "#B8C3C8", 10)
         self._paint_scan_rail(painter, QRectF(text_left, rect.bottom() - 16, text_right - text_left, 5), state)
 
     def _paint_scan_rail(self, painter: QPainter, rect: QRectF, state: IslandState) -> None:
@@ -1471,28 +1458,20 @@ class IslandWidget(QWidget):
                 painter.drawRoundedRect(QRectF(rect.left() + i * (width + 4), rect.top(),
                                                 width, rect.height()), 2.5, 2.5)
             return
-        painter.setBrush(track)
-        painter.drawRoundedRect(rect, 2.5, 2.5)
-
-        phase = self._scan_phase if not self._reduce_motion else 0.72
-        segment_width = max(24.0, rect.width() * 0.34)
-        travel = max(1.0, rect.width() - segment_width)
-        x = rect.left() + travel * (.5 - .5 * math.cos(math.tau * phase))
+        # A symmetric pulse signals activity, never a percentage or verdict.
+        if rect.width() < 24:
+            return
+        pitch = min(7.0, (rect.width() - 4) / 12)
+        phase = 0.0 if self._reduce_motion else self._scan_phase
         accent = QColor(state.accent_color)
-        accent.setAlpha(int(self._alpha * self._content_alpha * 190))
-        highlight = QLinearGradient(QPointF(x, rect.center().y()), QPointF(x + segment_width, rect.center().y()))
-        highlight.setColorAt(0.0, QColor(accent.red(), accent.green(), accent.blue(), 0))
-        highlight.setColorAt(0.42, accent)
-        highlight.setColorAt(1.0, QColor(accent.red(), accent.green(), accent.blue(), 0))
-        painter.setBrush(highlight)
-        painter.drawRoundedRect(QRectF(x, rect.top(), segment_width, rect.height()), 2.5, 2.5)
-
-        for idx in range(4):
-            beat = 0.5 + 0.5 * math.sin((phase + idx * 0.19) * math.tau)
-            dot = QColor(state.accent_color)
-            dot.setAlpha(int(self._alpha * self._content_alpha * (58 + 88 * beat)))
-            painter.setBrush(dot)
-            painter.drawEllipse(QPointF(rect.left() + 7 + idx * 13, rect.center().y()), 1.8, 1.8)
+        for idx in range(-6, 7):
+            beat = .5 + .5 * math.cos(math.tau * (phase - abs(idx) * .11))
+            strength = (1 - abs(idx) / 8) * (.25 + .75 * beat)
+            height = 2 + 7 * strength
+            accent.setAlpha(int(self._alpha * self._content_alpha * (55 + 175 * strength)))
+            painter.setBrush(accent)
+            x = rect.center().x() + idx * pitch
+            painter.drawRoundedRect(QRectF(x - 1.25, rect.center().y() - height / 2, 2.5, height), 1.25, 1.25)
 
     def _paint_face_id_glyph(self, painter: QPainter, box: QRectF, *, verifying: bool = False) -> None:
         pulse = 0.5 + 0.5 * math.sin(self._pulse_phase * 2.0 * math.pi)
@@ -1630,6 +1609,9 @@ class IslandWidget(QWidget):
         if state.windows_handoff_pending:
             self._paint_lock_line(painter, rect, state, "shield", "Requesting lock", state.detail, "")
             return
+        if state.repeated_frames:
+            self._paint_lock_line(painter, rect, state, "camera", state.label, "Face check paused", "")
+            return
         if state.multiple_faces:
             key = "Space" if state.name == "locked_passive" else ""
             hint = "Only you should be in view" if state.retry_seconds else state.detail
@@ -1644,7 +1626,7 @@ class IslandWidget(QWidget):
             "camera_fault": ("camera", "Retry camera check", "Space"),
         }.get(state.name, ("latch", "Verify to resume", "Space"))
         # Passive entry carries a machine-readable reason, not display text.
-        display_hint = hint if state.name == "locked_passive" else state.detail or hint
+        display_hint = hint if state.name in {"locked_passive", "social_lock"} else state.detail or hint
         self._paint_lock_line(painter, rect, state, symbol, state.label, display_hint, key)
 
     def _paint_lock_line(self, p, rect, state, symbol, title, hint, key, *, intro=None):
@@ -1773,13 +1755,14 @@ class IslandWidget(QWidget):
             title = ""
         p.setClipRect(rect.adjusted(8, 3, -8, -3), Qt.ClipOperation.IntersectClip)
         if state.retry_seconds:
-            cap = QRectF(right - 42, cy - 12, 42, 24)
+            p.setFont(_font_px(10, QFont.Weight.DemiBold))
+            width = max(42, p.fontMetrics().horizontalAdvance(state.retry_label) + 14)
+            cap = QRectF(right - width, cy - 12, width, 24)
             p.setBrush(QColor(255, 185, 85, 22))
             p.setPen(QPen(QColor(255, 185, 85, 90), 1))
             p.drawRoundedRect(cap, 12, 12)
-            p.setFont(_font_px(10, QFont.Weight.DemiBold))
             p.setPen(accent)
-            p.drawText(cap.toRect(), Qt.AlignmentFlag.AlignCenter, f"{state.retry_seconds}s")
+            p.drawText(cap.toRect(), Qt.AlignmentFlag.AlignCenter, state.retry_label)
             right = int(cap.left()) - 8
         elif key:
             p.setFont(_font_px(9, QFont.Weight.DemiBold))

@@ -395,6 +395,8 @@ class MajestyGuardDaemon:
         self._soft_lock_fast_pass_frames = 0
         self._verify_cooldown_until = 0.0
         self._multiple_faces_hold = False
+        self._last_check_reason = ""
+        self._verify_hint = self._pending_hint = ""
         self._solo_confirmed_frames = 0
         self._soft_lock_stranger_strikes = 0
         self._idle_check_mode = IDLE_CHECK_MODE
@@ -1692,7 +1694,7 @@ class MajestyGuardDaemon:
                 self._finish_verification_timing("models_unavailable")
                 self._soft_lock_verify_until = 0.0
                 self._break_owner_consensus()
-                self._on_verify_inconclusive()
+                self._on_verify_inconclusive("models_unavailable")
             else:
                 self._enter_soft_lock("models_unavailable")
         self._release_camera()
@@ -1780,12 +1782,23 @@ class MajestyGuardDaemon:
             return (gate.epoch == epoch and self.state in (State.IDLE, State.SCANNING)
                     and not self._stop.is_set())
 
+    def _replay_hold_seconds(self) -> int:
+        read = getattr(getattr(self, "face_eng", None), "replay_hold_seconds", None)
+        seconds = read() if callable(read) else 0
+        return seconds if isinstance(seconds, int) and seconds > 0 else 0
+
     def _broadcast_retry_wait(self) -> bool:
         remaining = getattr(self, "_verify_cooldown_until", 0.0) - time.monotonic()
+        # The replay guard outlives an individual burst. Do not invite a retry
+        # that cannot succeed or keep refreshing the hold with more frames.
+        hold = self._replay_hold_seconds()
+        if hold > 0:
+            self.ipc.broadcast_state("verify_failed", detail=f"repeated_frames:{max(hold, math.ceil(remaining))}")
+            return True
         if remaining <= 0:
             return False
         seconds = math.ceil(remaining)
-        detail = (f"multiple_faces:{seconds}" if getattr(self, "_multiple_faces_hold", False)
+        detail = (f"multiple_faces:{seconds}" if getattr(self, "_last_check_reason", "") == "multiple_faces"
                   else f"Retry cooldown ({seconds}s)")
         self.ipc.broadcast_state("verify_failed", detail=detail)
         return True
@@ -1804,7 +1817,7 @@ class MajestyGuardDaemon:
         elif not self._broadcast_retry_wait():
             if getattr(self, "_models_unavailable", False):
                 self.ipc.broadcast_state(self._lock_overlay_state_name(), detail="models_unavailable")
-            elif getattr(self, "_multiple_faces_hold", False):
+            elif getattr(self, "_last_check_reason", "") == "multiple_faces":
                 self.ipc.broadcast_state("locked_passive", detail="multiple_faces")
             else:
                 self.ipc.broadcast_state(self._lock_overlay_state_name(), detail="Press Space to verify")
@@ -2028,6 +2041,7 @@ class MajestyGuardDaemon:
 
     def _break_owner_consensus(self) -> None:
         """A gap cannot bridge two runs of supposedly consecutive evidence."""
+        self._stranger_frames = 0
         self._scanning_owner_candidate_frames = 0
         self._soft_lock_owner_candidate_frames = 0
         self._soft_lock_fast_pass_frames = 0
@@ -2108,8 +2122,7 @@ class MajestyGuardDaemon:
                 FaceState.clear()
                 self._finish_verification_timing("multiple_faces")
                 self._soft_lock_verify_until = self._soft_lock_verification_started_at = 0.0
-                self._stranger_frames = 0
-                self._on_verify_inconclusive()
+                self._on_verify_inconclusive("multiple_faces")
         return True
 
     def _tick_scanning(self, frame: np.ndarray, frame_no: int) -> None:
@@ -2157,6 +2170,7 @@ class MajestyGuardDaemon:
             return
 
         if self._is_scanning_fast_owner_candidate(result, liveness_ok):
+            self._stranger_frames = 0
             self._scanning_owner_candidate_frames += 1
             log.info(
                 "Scanning: fast owner candidate (score=%.3f, presence=%.3f, "
@@ -2248,6 +2262,7 @@ class MajestyGuardDaemon:
 
         if result.face_count != 1 or getattr(result, "raw_face_count", 0) != 1:
             self._absent_frames += 1
+            self._stranger_frames = 0
             self._active_reacquire_grace_frames = max(
                 self._active_reacquire_grace_frames,
                 ACTIVE_REACQUIRE_GRACE_FRAMES,
@@ -2274,9 +2289,7 @@ class MajestyGuardDaemon:
         self._absent_frames = 0
         score       = result.recognition_score
         liveness_ok = result.liveness_score >= LIVENESS_THRESHOLD
-        if not liveness_ok:
-            FaceState.clear()
-        elif score < RECOGNITION_THRESHOLD:
+        if not liveness_ok or score < RECOGNITION_THRESHOLD or getattr(result, "replay_suspected", False):
             FaceState.clear()
 
         if score >= ACTIVE_RECOGNITION_THRESHOLD and liveness_ok and not getattr(result, "replay_suspected", False):
@@ -2322,7 +2335,9 @@ class MajestyGuardDaemon:
                 log.warning("STATE: ACTIVE -> SOCIAL_LOCK (stranger while active)")
                 self._soft_lock_stranger()
             else:
-                self.ipc.broadcast_state("stranger")
+                # A single low score is not a verdict. Keep the search visible
+                # until the same evidence threshold that commits the lock.
+                self.ipc.broadcast_state("scanning")
             self._decay_active_reacquire_grace()
             self._decay_owner_continuity_grace()
         else:
@@ -2399,7 +2414,8 @@ class MajestyGuardDaemon:
         if self._expire_soft_lock_verification_if_needed():
             return
         if not self._is_soft_lock_verifying():
-            self.ipc.broadcast_state(self._lock_overlay_state_name(), detail="Press Space to verify")
+            # The passive loop owns the lock reason, retry countdown and handoff.
+            # A late frame must not overwrite any of them with a generic prompt.
             return
 
         liveness_mode = self._soft_lock_liveness_mode()
@@ -2414,10 +2430,17 @@ class MajestyGuardDaemon:
         self._broadcast_detection_result(result)
         self._log_frame_result("SoftLock", frame_no, result)
 
+        if getattr(result, "replay_suspected", False) and self._replay_hold_seconds() > 0:
+            self._finish_verification_timing("repeated_frames")
+            self._soft_lock_verify_until = self._soft_lock_verification_started_at = 0.0
+            self._break_owner_consensus()
+            self._on_verify_inconclusive("repeated_frames")
+            return
+
         if result.face_count != 1 or getattr(result, "raw_face_count", 0) != 1:
             self._absent_frames += 1
             self._break_owner_consensus()
-            self.ipc.broadcast_state("verifying_lock", detail="Look at camera")
+            self._show_verify_hint("Look at camera")
             return
 
         self._absent_frames = 0
@@ -2432,17 +2455,20 @@ class MajestyGuardDaemon:
         if solo_required:
             # One missed bystander detection must not immediately undo the hold.
             self._solo_confirmed_frames = self._solo_confirmed_frames + 1 if matched else 0
-
-        if solo_required:
+            self._verify_hint = self._pending_hint = ""
             self.ipc.broadcast_state("verifying_lock", detail="Checking one face",
                                      progress=self._solo_confirmed_frames / SOLO_RECOVERY_FRAMES)
         else:
-            self.ipc.broadcast_state(
-                "verifying_lock",
-                confidence=self._presence_confidence(result),
-                liveness=result.liveness_score,
-                detail="Face verification",
-            )
+            # Similarity is not completion. Offer actionable framing guidance
+            # without exposing identity scores or predicting the verdict.
+            hint = "Hold steady"
+            if result.face_height_frac < STRANGER_MIN_FACE_HEIGHT:
+                hint = "Move closer"
+            elif result.face_center_offset > STRANGER_MAX_CENTER_OFFSET:
+                hint = "Center your face"
+            elif result.frame_quality < STRANGER_MIN_FRAME_QUALITY:
+                hint = "Check lighting"
+            self._show_verify_hint(hint)
 
         if solo_required:
             if matched:
@@ -2453,6 +2479,7 @@ class MajestyGuardDaemon:
                 return
         elif liveness_mode == "fast":
             if matched:
+                self._stranger_frames = 0
                 self._soft_lock_owner_candidate_frames = 0
                 self._soft_lock_fast_pass_frames += 1
                 if self._soft_lock_fast_pass_frames >= BURST_FAST_CONFIRM_FRAMES:
@@ -2470,6 +2497,7 @@ class MajestyGuardDaemon:
             return
 
         if not solo_required and self._is_soft_lock_fast_owner_candidate(result, liveness_ok):
+            self._stranger_frames = 0
             self._soft_lock_owner_candidate_frames += 1
             log.info(
                 "SoftLock: fast owner candidate (score=%.3f, presence=%.3f, "
@@ -2499,6 +2527,18 @@ class MajestyGuardDaemon:
             return
 
         self._stranger_frames = 0
+
+    def _show_verify_hint(self, hint: str) -> None:
+        # Only guidance is debounced. A decision, a group, or a safety hold
+        # always replaces it immediately, without waiting for another frame.
+        current = getattr(self, "_verify_hint", "")
+        if current and hint != current and hint != getattr(self, "_pending_hint", ""):
+            self._pending_hint = hint
+        else:
+            self._pending_hint = ""
+            self._verify_hint = hint
+        # Preserve the overlay heartbeat even when its caption is unchanged.
+        self.ipc.broadcast_state("verifying_lock", detail=self._verify_hint)
 
     def _soft_lock_liveness_mode(self) -> str:
         if getattr(self, "_multiple_faces_hold", False):
@@ -2540,24 +2580,30 @@ class MajestyGuardDaemon:
         self._soft_lock_owner_candidate_frames = 0
         self._soft_lock_fast_pass_frames = 0
         self._stranger_frames = 0
-        self._on_verify_inconclusive()
+        self._on_verify_inconclusive("timeout")
         return True
 
-    def _on_verify_inconclusive(self) -> None:
+    def _on_verify_inconclusive(self, reason: str = "inconclusive") -> None:
         now = time.monotonic()
+        self._last_check_reason = reason
         self._verify_fail_streak = getattr(self, "_verify_fail_streak", 0) + 1
         cooldown = verify_cooldown_for(self._verify_fail_streak)
-        audit_log.record("verify_failed", streak=self._verify_fail_streak, cooldown_s=cooldown)
         self._verify_cooldown_until = now + cooldown
+        wait = max(cooldown, self._replay_hold_seconds())
+        audit_log.record("verify_failed", streak=self._verify_fail_streak, cooldown_s=wait, reason=reason)
         self._broadcast_retry_wait()
         log.info(
-            "[Verify] Inconclusive (streak %d) — cooldown until +%.1fs",
+            "[Verify] Inconclusive: %s (streak %d), retry in %.1fs",
+            reason,
             self._verify_fail_streak,
-            cooldown,
+            wait,
         )
 
     def _start_soft_lock_verification(self, detail: str) -> None:
         now = time.monotonic()
+        # Retain the stronger solo recovery rule, not the last attempt's diagnosis.
+        self._last_check_reason = ""
+        self._verify_hint = self._pending_hint = ""
         self._break_owner_consensus()
         self._start_attempt("soft_lock_verify")
         self._soft_lock_verify_until = now + SOFT_LOCK_VERIFY_WINDOW_SECONDS
@@ -2601,7 +2647,7 @@ class MajestyGuardDaemon:
             attempts.note_fusion()
 
     def _lock_overlay_state_name(self) -> str:
-        if self.state == State.SOCIAL_LOCK:
+        if self.state == State.SOCIAL_LOCK and getattr(self, "_last_check_reason", "stranger") == "stranger":
             return "social_lock"
         if self.state == State.HOSTILE_LOCK:
             return "hostile_lock"
@@ -2620,6 +2666,7 @@ class MajestyGuardDaemon:
         # Start preparing for a quick return only after the lock is committed.
         self._warm_locked_until = time.monotonic() + 45.0 if reason == "manual_lock" else 0.0
         self._multiple_faces_hold = reason == "multiple_faces"
+        self._last_check_reason = reason
         self._end_attempt("ambiguous", "lock_transition")
         self._publish_lock_marker()
         self.state = State.SOFT_LOCK
@@ -2636,7 +2683,8 @@ class MajestyGuardDaemon:
         self._soft_lock_stranger_strikes = 0
         self._background_processes_restricted = False
         FaceState.clear()
-        self.ipc.broadcast_state("locked_passive", detail=reason)
+        if not self._broadcast_retry_wait():
+            self.ipc.broadcast_state("locked_passive", detail=reason)
         log.info("STATE: %s -> SOFT_LOCK (%s)", old.name, reason)
         if getattr(self, "_idle_check_mode", False):
             self._idle_check_deadline = 0.0
@@ -2728,6 +2776,7 @@ class MajestyGuardDaemon:
 
     def _soft_lock_stranger(self) -> None:
         was_locked = self.state in (State.SOFT_LOCK, State.SOCIAL_LOCK)
+        self._last_check_reason = "stranger"
         self._finish_verification_timing("stranger")
         self._soft_lock_verify_until = 0.0
         self._soft_lock_verification_started_at = 0.0
@@ -2743,10 +2792,12 @@ class MajestyGuardDaemon:
                     strikes,
                 )
                 self._transition(State.HOSTILE_LOCK)
+                audit_log.record("face_mismatch")
                 return
         else:
             self._soft_lock_stranger_strikes = 1
         self._transition(State.SOCIAL_LOCK)
+        audit_log.record("face_mismatch")
 
     def _is_foreground_face(self, result) -> bool:
         return (
@@ -2755,6 +2806,8 @@ class MajestyGuardDaemon:
         )
 
     def _stranger_evidence_reason(self, result, liveness_ok: bool) -> str:
+        if getattr(result, "replay_suspected", False):
+            return "repeated_frames"
         if not liveness_ok:
             return "low_liveness"
         if not self._is_foreground_face(result):
@@ -2970,7 +3023,11 @@ class MajestyGuardDaemon:
             self._active_reacquire_grace_frames = 0
             self._owner_continuity_grace_frames = 0
             self.motion.reset()
-            self.ipc.broadcast_state("idle")
+            # Prefilter retries alternate IDLE and SCANNING inside one probe.
+            # Only a real park should hide the Island and reset its animation.
+            probing = (old == State.SCANNING and getattr(self, "_idle_check_mode", False)
+                       and getattr(self, "_idle_check_deadline", 0.0) > 0.0)
+            self.ipc.broadcast_state("scanning" if probing else "idle")
         elif new_state == State.SCANNING:
             self._absent_frames = 0
             self._stranger_frames = 0

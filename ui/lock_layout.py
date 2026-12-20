@@ -132,8 +132,8 @@ class KeyModel:
 def status_label(state_name: str) -> str:
     return {
         "verifying_lock": "VERIFYING",
-        "verify_failed": "NOT RECOGNIZED",
-        "social_lock": "PRIVACY LOCK",
+        "verify_failed": "NOT VERIFIED",
+        "social_lock": "NO MATCH",
         "hostile_lock": "SECURITY HOLD",
         "camera_fault": "CAMERA FAULT",
     }.get(state_name, "LOCKED")
@@ -147,13 +147,22 @@ def message_for(state_name: str, detail: str = "", tab_armed: bool = False) -> t
         # Applies in every lock state: handing over to Windows is never a single stray press.
         return "Lock Windows?", "Press TAB again to lock this PC and sign in with your Windows password"
     if state_name == "verifying_lock":
+        guide = {
+            "Face verification": "Starting the camera",
+            "Look at camera": "Move into view and look at the camera",
+            "Move closer": "Move a little closer to the camera",
+            "Center your face": "Center your face in front of the camera",
+            "Check lighting": "Try more even light on your face",
+        }
+        if detail in guide:
+            return "Verifying", guide[detail]
         return "Verifying", "Hold steady and look at the camera"
     if state_name == "verify_failed":
         if "cooldown" in detail.lower():
             return "Try again shortly", detail
-        return "Face not recognized", "Press SPACE to try again"
+        return "Not verified", "Wait for the next face check"
     if state_name == "social_lock":
-        return "Privacy lock", "Someone else is in view. SPACE runs an owner check"
+        return "Face not recognized", "Press SPACE for a new owner check"
     if state_name == "hostile_lock":
         return "Security hold", "Face verification is paused. Use the Windows password"
     if state_name == "camera_fault":

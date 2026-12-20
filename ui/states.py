@@ -34,6 +34,12 @@ class IslandState:
     detail: str = ""
     multiple_faces: bool = False
     retry_seconds: int = 0
+    repeated_frames: bool = False
+
+    @property
+    def retry_label(self) -> str:
+        minutes, seconds = divmod(self.retry_seconds, 60)
+        return f"{minutes}:{seconds:02d}" if minutes else f"{seconds}s"
 
     @property
     def models_unavailable(self) -> bool:
@@ -58,13 +64,13 @@ STATES: dict[str, IslandState] = {
     ),
     "idle_detected": IslandState(
         name="idle_detected",
-        width=204,
+        width=160,
         height=34,
         bg_color="#0A0A0A",
-        border_color="#3A3A3C",
-        accent_color="#FF9F0A",
-        label="System Idle Detected",
-        label_color="#FFD60A",
+        border_color="#3A2F1F",
+        accent_color="#FFB340",
+        label="Checking presence",
+        label_color="#E7FFEC",
         mode="dot_scan",
         pulse=True,
     ),
@@ -165,7 +171,7 @@ STATES: dict[str, IslandState] = {
         bg_color="#050303",
         border_color="#473015",
         accent_color="#FFB340",
-        label="Privacy lock",
+        label="Face not recognized",
         label_color="#FFE3B0",
         mode="shield",
     ),
@@ -187,7 +193,7 @@ STATES: dict[str, IslandState] = {
         bg_color="#050202",
         border_color="#4A1515",
         accent_color="#FF453A",
-        label="Unknown face",
+        label="Not verified",
         label_color="#FFD0CC",
         mode="failure",
         pulse=False,
@@ -245,7 +251,7 @@ _STATIC_LABEL_OVERRIDES: dict[str, str] = {
     "locked_passive": "Locked",
     "camera_fault": "Camera unavailable",
     "verifying_lock": "Verifying",
-    "social_lock": "Privacy lock",
+    "social_lock": "Face not recognized",
     "hostile_lock": "Security lock",
     "calibrating": "Face quality",
 }
@@ -278,7 +284,7 @@ def get_state(
     state.progress = _clamp_optional(progress)
     state.quality = _clamp_optional(quality)
     state.face_position = _clamp_optional(face_position)
-    state.detail = detail or ""
+    state.detail = detail if isinstance(detail, str) else ""
 
     if state.models_unavailable:
         state.label = "Face check unavailable"
@@ -288,10 +294,12 @@ def get_state(
         return state
 
     # Keep the existing locked states on the wire, including for older overlays.
+    reason, sep, seconds = state.detail.partition(":")
     if ((name == "locked_passive" and detail == "multiple_faces")
-            or (name == "verify_failed" and isinstance(detail, str) and detail.startswith("multiple_faces:"))):
-        state.multiple_faces = True
-        state.label = "Multiple faces"
+            or (name == "verify_failed" and sep and reason in {"multiple_faces", "repeated_frames"})):
+        state.multiple_faces = reason == "multiple_faces"
+        state.repeated_frames = reason == "repeated_frames"
+        state.label = "Multiple faces" if state.multiple_faces else "Repeated frames"
         state.mode = "shield"
         state.bg_color = "#080603"
         state.border_color = "#553919"
@@ -299,10 +307,9 @@ def get_state(
         state.label_color = "#FFE3B0"
         state.detail = "Only you should be in view"
         if name == "verify_failed":
-            seconds = detail.partition(":")[2]
-            if 1 <= len(seconds) <= 3 and seconds.isdecimal():
+            if 1 <= len(seconds) <= 7 and seconds.isascii() and seconds.isdecimal():
                 state.retry_seconds = int(seconds)
-            state.detail = f"Try again in {state.retry_seconds}s" if state.retry_seconds else "Please wait to retry"
+            state.detail = f"Try again in {state.retry_label}" if state.retry_seconds else "Please wait to retry"
         return state
 
     if name in _STATIC_LABEL_OVERRIDES:

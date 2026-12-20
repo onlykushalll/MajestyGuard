@@ -109,9 +109,9 @@ def test_recent_activity_is_newest_first_friendly_and_skips_internal_noise(tmp_p
         ("camera_fault", {"fault": "privacy_blocked"}),
     ])
     items = activity.read_recent(path)
-    assert [i.title for i in items] == ["Camera problem", "Face not recognized", "Screen locked", "Protection started"]
+    assert [i.title for i in items] == ["Camera problem", "Face check incomplete", "Screen locked", "Protection started"]
     assert items[0].detail == "blocked by Windows privacy settings"
-    assert items[1].detail == "2 in a row, retry in 5 s"
+    assert items[1].detail == "2 in a row, 5 s wait"
     assert items[2].detail == "no activity"
     assert all(i.title != "State" for i in items)
 

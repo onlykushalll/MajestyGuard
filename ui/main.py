@@ -735,6 +735,7 @@ def main() -> None:
         on_verify_requested=_request_verification,
         on_windows_lock_used=commands.windows_lock_used,
         signin_on_overlay=(os.environ.get("MG_SIGNIN_ON_OVERLAY") == "1" and app.platformName() == "windows"),
+        guarded_overlay=(os.environ.get("MG_GUARDED_OVERLAY") == "1" and app.platformName() == "windows"),
     )
     prefs_dir = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
     prefs = QSettings(str(prefs_dir / "MajestyGuard" / "appearance.ini"), QSettings.Format.IniFormat)

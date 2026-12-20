@@ -356,13 +356,13 @@ _FAIL_COPY = {
 }
 
 
-def _check_owner_continuity(result: Any, gallery_path: Path) -> "FinishResult | None":
+def _check_owner_continuity(result: Any, gallery_path: Path, *, final: bool = True) -> "FinishResult | None":
     """None when the new face may replace the stored one, else the refusal to show."""
     import enrollment_gate as gate
 
     emb = result.embeddings()
     try:
-        verdict = gate.check_continuity(emb, gallery_path)
+        verdict = gate.check_continuity(emb, gallery_path, final=final)
     finally:
         emb.fill(0)
     if verdict.allowed:
@@ -389,7 +389,7 @@ def finish(
             return FinishResult(True, f"Dry run: {len(result.selected)} templates validated; nothing was saved.",
                                 len(result.selected))
         if review is not None:
-            refusal = _check_owner_continuity(result, gallery_path)
+            refusal = _check_owner_continuity(result, gallery_path, final=False)
             if refusal is not None:
                 return refusal
             if not review(result):

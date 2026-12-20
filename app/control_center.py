@@ -865,6 +865,7 @@ class ControlCenter(QMainWindow):
         for index, (title, note) in enumerate((
             ("Privacy overlay", "Use face verification to return. Touchpad gestures may expose apps."),
             ("Windows sign-in", "Lock the Windows session. Return with your usual Windows sign-in method."),
+            ("Guarded overlay", "Request Windows sign-in on a desktop switch or after 2 seconds without confirmed input protection."),
         )):
             choice = QPushButton(title, boundary)
             choice.setObjectName("filter")
@@ -875,7 +876,7 @@ class ControlCenter(QMainWindow):
             choices.addWidget(choice, 0, index)
             choices.addWidget(_label(note, "detail", boundary, True), 1, index, Qt.AlignmentFlag.AlignTop)
             choices.setColumnStretch(index, 1)
-        selected = int(load_settings(self._settings_path).windows_signin_on_overlay)
+        selected = self._saved_destination()
         self._lock_destination.button(selected).setChecked(True)
         boundary_box.addLayout(choices)
         self._destination_note = _label("Changes apply the next time protection starts.", "detail", boundary, True)
@@ -2288,10 +2289,15 @@ class ControlCenter(QMainWindow):
             self._media_note.setText("The playback preference could not be changed.")
         self._media_note.show()
 
+    def _saved_destination(self):
+        settings = load_settings(self._settings_path)
+        return 2 if settings.guarded_overlay else int(settings.windows_signin_on_overlay)
+
     def _save_destination(self, index):
-        save = getattr(self._supervisor, "set_signin_on_overlay", None)
-        if self._refuse_while_locked() or not callable(save) or not save(index == 1):
-            saved = int(load_settings(self._settings_path).windows_signin_on_overlay)
+        save = getattr(self._supervisor, "set_guarded_overlay" if index == 2 else "set_signin_on_overlay", None)
+        if (index not in (0, 1, 2) or self._refuse_while_locked() or not callable(save)
+                or not (save() if index == 2 else save(index == 1))):
+            saved = self._saved_destination()
             self._lock_destination.button(saved).setChecked(True)
             self._destination_note.setText("Lock destination was not changed.")
         else:

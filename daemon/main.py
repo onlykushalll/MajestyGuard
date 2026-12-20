@@ -1749,6 +1749,9 @@ class MajestyGuardDaemon:
                     now = time.perf_counter()
                     return now, now
                 self._start_attempt("idle_probe")
+                self._probe_started_at = time.perf_counter()
+                self._probe_camera_ms = None
+                self._probe_first_frame_ms = None
                 self._publish_lock_marker("VERIFYING")
                 self._set_idle_check_phase("STARTING_UI")
                 self._launch_ui()
@@ -1759,6 +1762,7 @@ class MajestyGuardDaemon:
             opened = self._open_camera(max_attempts=min(2, CAMERA_RETRY_ATTEMPTS),
                                        retry_delay_s=min(0.5, CAMERA_RETRY_DELAY_S), expected_epoch=epoch)
             ended = time.perf_counter()
+            self._probe_camera_ms = round((ended - started) * 1000)
             if ready is not None:
                 ready()
             if opened:
@@ -2068,6 +2072,9 @@ class MajestyGuardDaemon:
         self._enter_camera_fault()
 
     def _tick_idle(self, frame: np.ndarray) -> None:
+        start = getattr(self, "_probe_started_at", None)
+        if start is not None and self._probe_first_frame_ms is None:
+            self._probe_first_frame_ms = round((time.perf_counter() - start) * 1000)
         detected = self._camera_call(self.presence.has_face, frame)
         with self._state_gate().lock:
             if self.state != State.IDLE or self._discard_stale_result():
@@ -2153,6 +2160,10 @@ class MajestyGuardDaemon:
 
         self._absent_frames = 0
 
+        if not self._fresh_comparison(result):
+            self._break_owner_consensus()
+            self.ipc.broadcast_state("scanning")
+            return
         self.ipc.broadcast_state("scanning")
 
         # Use recognition_score directly — bypass face_engine's internal 3-frame
@@ -2289,6 +2300,12 @@ class MajestyGuardDaemon:
         self._absent_frames = 0
         score       = result.recognition_score
         liveness_ok = result.liveness_score >= LIVENESS_THRESHOLD
+        if not self._fresh_comparison(result):
+            self._break_owner_consensus()
+            FaceState.clear()
+            if not self._unconfirmed_face_expired():
+                self.ipc.broadcast_state("scanning")
+            return
         if not liveness_ok or score < RECOGNITION_THRESHOLD or getattr(result, "replay_suspected", False):
             FaceState.clear()
 
@@ -2425,7 +2442,8 @@ class MajestyGuardDaemon:
             return
         self._note_attempt_frame(result)
         self._mark_verification_phase("first_result")
-        if self._expire_soft_lock_verification_if_needed() or self._deny_shared_frame(result):
+        # A second face on the last frame still requires solo recovery.
+        if self._deny_shared_frame(result) or self._expire_soft_lock_verification_if_needed():
             return
         self._broadcast_detection_result(result)
         self._log_frame_result("SoftLock", frame_no, result)
@@ -2444,6 +2462,11 @@ class MajestyGuardDaemon:
             return
 
         self._absent_frames = 0
+        if not self._fresh_comparison(result):
+            self._break_owner_consensus()
+            hint = "Waiting for video" if getattr(result, "identical_crop", False) else "Look at camera"
+            self._show_verify_hint(hint)
+            return
         score = result.recognition_score
         liveness_threshold = (
             BURST_FAST_LIVENESS_THRESHOLD
@@ -2468,6 +2491,8 @@ class MajestyGuardDaemon:
                 hint = "Center your face"
             elif result.frame_quality < STRANGER_MIN_FRAME_QUALITY:
                 hint = "Check lighting"
+            elif getattr(result, "similar_crops", False):
+                hint = "Turn slightly"
             self._show_verify_hint(hint)
 
         if solo_required:
@@ -2638,6 +2663,12 @@ class MajestyGuardDaemon:
             attempts.start(kind)
 
     def _end_attempt(self, outcome: str, reason: str) -> None:
+        start = getattr(self, "_probe_started_at", None)
+        if start is not None:
+            self._probe_started_at = None
+            log.info("[IdleTiming] outcome=%s reason=%s camera_open_ms=%s first_frame_ms=%s decision_ms=%d",
+                     outcome, reason, self._probe_camera_ms, self._probe_first_frame_ms,
+                     round((time.perf_counter() - start) * 1000))
         if isinstance(attempts := getattr(self, "_attempts", None), VerificationAttempts):
             attempts.end(outcome, reason)
 
@@ -2776,6 +2807,8 @@ class MajestyGuardDaemon:
 
     def _soft_lock_stranger(self) -> None:
         was_locked = self.state in (State.SOFT_LOCK, State.SOCIAL_LOCK)
+        if not was_locked:
+            self._end_attempt("rejected", "stranger")
         self._last_check_reason = "stranger"
         self._finish_verification_timing("stranger")
         self._soft_lock_verify_until = 0.0
@@ -2805,7 +2838,15 @@ class MajestyGuardDaemon:
             result.face_center_offset <= STRANGER_MAX_CENTER_OFFSET
         )
 
+    @staticmethod
+    def _fresh_comparison(result) -> bool:
+        # The liveness detector still processes every crop for replay history.
+        # A missing comparison or an exact repeat is evidence of neither identity.
+        return not (getattr(result, "comparison_missing", False) or getattr(result, "identical_crop", False))
+
     def _stranger_evidence_reason(self, result, liveness_ok: bool) -> str:
+        if not self._fresh_comparison(result):
+            return "no_comparison"
         if getattr(result, "replay_suspected", False):
             return "repeated_frames"
         if not liveness_ok:

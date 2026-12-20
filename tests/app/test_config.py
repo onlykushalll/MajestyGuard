@@ -24,6 +24,16 @@ def test_load_settings_rejects_invalid_pause_value(tmp_path):
     assert load_settings(path) == RuntimeSettings(idle_timeout_seconds=300, paused=False)
 
 
+def test_guarded_overlay_only_accepts_explicit_opt_in(tmp_path):
+    path = tmp_path / "settings.json"
+    path.write_text('{"guarded_overlay":"true"}', encoding="utf-8")
+    assert not load_settings(path).guarded_overlay
+    save_settings(path, RuntimeSettings(guarded_overlay=True))
+    assert load_settings(path).guarded_overlay
+    save_settings(path, RuntimeSettings(guarded_overlay=True, windows_signin_on_overlay=True))
+    assert load_settings(path).windows_signin_on_overlay and not load_settings(path).guarded_overlay
+
+
 def test_system_lock_destination_requires_literal_opt_in(tmp_path):
     path = tmp_path / "settings.json"
     for invalid in (1, "true", False, None):

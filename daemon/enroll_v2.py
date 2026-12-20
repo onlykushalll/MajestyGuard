@@ -1175,69 +1175,71 @@ def main() -> int:
 
     tmp_out = OUT_FILE.with_name(f"{OUT_FILE.name}.{os.getpid()}.tmp")
     try:
-        verdict = _gate.check_continuity(arr, OUT_FILE)
-        if not verdict.allowed:
-            outcome, message = _gate.refusal(verdict.reason)
-            print(message)
-            _gate.write_result(OUT_DIR, outcome, message)
-            _audit_event("enroll_rejected", reason=verdict.reason)
-            return 1
-        if verdict.reason == "continuity_waived":
-            print("Starting over: the previous profile will be replaced (identity check waived after Windows re-authentication).")
-
-        backups = _backup_existing_artifacts()
-        for original, backup in backups.items():
-            print(f"Backed up {original.name} to {backup}")
-        buf = io.BytesIO()
-        np.save(buf, arr, allow_pickle=False)
-        try:
-            import win32crypt
-            encrypted = win32crypt.CryptProtectData(
-                buf.getvalue(), "MajestyGuard biometric embeddings", None, None, None, 0
-            )
-            tmp_out.write_bytes(encrypted)
-            os.replace(tmp_out, OUT_FILE)
-            print(f"Wrote DPAPI-encrypted embeddings to {OUT_FILE}")
-        except Exception as e:
-            if os.environ.get("MG_ALLOW_PLAINTEXT_EMBEDDINGS", "0") == "1":
-                print(f"WARNING: DPAPI encryption failed ({e}); writing plaintext (MG_ALLOW_PLAINTEXT_EMBEDDINGS=1)")
-                tmp_out.write_bytes(buf.getvalue())
-                os.replace(tmp_out, OUT_FILE)
-            else:
-                print(f"ERROR: DPAPI encryption failed ({e}) — refusing to write plaintext biometric gallery.")
+        from enrollment_commit import _enrollment_write_mutex
+        with _enrollment_write_mutex():
+            verdict = _gate.check_continuity(arr, OUT_FILE)
+            if not verdict.allowed:
+                outcome, message = _gate.refusal(verdict.reason)
+                print(message)
+                _gate.write_result(OUT_DIR, outcome, message)
+                _audit_event("enroll_rejected", reason=verdict.reason)
                 return 1
-        try:
-            _write_metadata(
-                profile=args.profile,
-                angles=angles,
-                samples_per_angle=samples_per_angle,
-                all_samples=samples,
-                selected=selected,
-                max_templates=max_templates,
-                min_cohesion=min_cohesion,
-                duplicate_similarity=duplicate_similarity,
-                min_quality=min_quality,
-                min_selected_per_angle=min_selected_per_angle,
-            )
-        except Exception as exc:
-            print(f"ERROR: Could not write enrollment metadata ({exc}); rolling artifacts back.")
-            rollback_errors = _rollback_enrollment_artifacts(backups)
-            if rollback_errors:
-                print("ERROR: Enrollment rollback was incomplete:")
-                for error in rollback_errors:
-                    print(f"  - {error}")
-            else:
-                print("Enrollment artifacts restored to their prior state.")
-            return 1
-        _gate.prune_backups([OUT_FILE, OUT_META_FILE])
-        _gate.write_result(OUT_DIR, "ok", f"{len(arr)} templates")
-        _audit_event("enroll_completed", templates=len(arr), identity=verdict.reason)
-        print("Enrollment complete.")
-        print(f"Captured {len(samples)} embeddings; selected {len(arr)} gallery templates.")
-        print(f"Saved gallery to {OUT_FILE}")
-        print(f"Saved metadata to {OUT_META_FILE}")
-        print("Next: python daemon/mg_recog_diag.py --seconds 30")
-        return 0
+            if verdict.reason == "continuity_waived":
+                print("Starting over: the previous profile will be replaced (identity check waived after Windows re-authentication).")
+
+            backups = _backup_existing_artifacts()
+            for original, backup in backups.items():
+                print(f"Backed up {original.name} to {backup}")
+            buf = io.BytesIO()
+            np.save(buf, arr, allow_pickle=False)
+            try:
+                import win32crypt
+                encrypted = win32crypt.CryptProtectData(
+                    buf.getvalue(), "MajestyGuard biometric embeddings", None, None, None, 0
+                )
+                tmp_out.write_bytes(encrypted)
+                os.replace(tmp_out, OUT_FILE)
+                print(f"Wrote DPAPI-encrypted embeddings to {OUT_FILE}")
+            except Exception as e:
+                if os.environ.get("MG_ALLOW_PLAINTEXT_EMBEDDINGS", "0") == "1":
+                    print(f"WARNING: DPAPI encryption failed ({e}); writing plaintext (MG_ALLOW_PLAINTEXT_EMBEDDINGS=1)")
+                    tmp_out.write_bytes(buf.getvalue())
+                    os.replace(tmp_out, OUT_FILE)
+                else:
+                    print(f"ERROR: DPAPI encryption failed ({e}) — refusing to write plaintext biometric gallery.")
+                    return 1
+            try:
+                _write_metadata(
+                    profile=args.profile,
+                    angles=angles,
+                    samples_per_angle=samples_per_angle,
+                    all_samples=samples,
+                    selected=selected,
+                    max_templates=max_templates,
+                    min_cohesion=min_cohesion,
+                    duplicate_similarity=duplicate_similarity,
+                    min_quality=min_quality,
+                    min_selected_per_angle=min_selected_per_angle,
+                )
+            except Exception as exc:
+                print(f"ERROR: Could not write enrollment metadata ({exc}); rolling artifacts back.")
+                rollback_errors = _rollback_enrollment_artifacts(backups)
+                if rollback_errors:
+                    print("ERROR: Enrollment rollback was incomplete:")
+                    for error in rollback_errors:
+                        print(f"  - {error}")
+                else:
+                    print("Enrollment artifacts restored to their prior state.")
+                return 1
+            _gate.prune_backups([OUT_FILE, OUT_META_FILE])
+            _gate.write_result(OUT_DIR, "ok", f"{len(arr)} templates")
+            _audit_event("enroll_completed", templates=len(arr), identity=verdict.reason)
+            print("Enrollment complete.")
+            print(f"Captured {len(samples)} embeddings; selected {len(arr)} gallery templates.")
+            print(f"Saved gallery to {OUT_FILE}")
+            print(f"Saved metadata to {OUT_META_FILE}")
+            print("Next: python daemon/mg_recog_diag.py --seconds 30")
+            return 0
     finally:
         tmp_out.unlink(missing_ok=True)
         arr.fill(0)

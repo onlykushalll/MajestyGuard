@@ -17,6 +17,23 @@ def _unit(v):
     return v / np.linalg.norm(v, axis=-1, keepdims=True)
 
 
+def test_reset_approval_bound_to_exact_profile_and_consumed(tmp_path, monkeypatch):
+    path = tmp_path / "old.npy"
+    path.write_bytes(b"unreadable")
+    monkeypatch.setenv(gate.CONTINUITY_ENV, "0")
+    monkeypatch.setattr(gate, "_RESET_TARGET", None)
+    monkeypatch.setattr(gate, "_RESET_DECISION", True)
+    monkeypatch.setattr(gate, "_RESET_STARTED", gate.time.monotonic())
+    assert gate.prepare_enrollment(path)
+    candidate = _person(3)
+    assert gate.check_continuity(candidate, path, final=False).allowed
+    assert not gate.check_continuity(candidate, tmp_path / "other.npy").allowed
+    assert gate.check_continuity(candidate, path).allowed
+    assert not gate.check_continuity(candidate, path).allowed
+    path.write_bytes(b"newly replaced data")
+    assert gate.check_continuity(candidate, path).reason == "profile_changed"
+
+
 def _person(seed, n=8, spread=0.35):
     rng = np.random.default_rng(seed)
     base = rng.normal(size=512)

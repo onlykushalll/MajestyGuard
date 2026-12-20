@@ -5,8 +5,8 @@ Pure logic (numpy + stdlib; DPAPI is injected) so it is testable without Windows
 * Owner continuity: a new enrollment may only replace an existing gallery when the new
   face is recognisably the enrolled one. Without this, anyone at an unlocked desktop could
   press "Re-enroll" and make their own face the owner. Someone whose look changed a lot
-  starts over through an explicit reset instead (``MG_ENROLL_CONTINUITY=0``, set only by the
-  Control Center after Windows re-authentication).
+  starts over through an explicit reset instead. The environment requests a
+  reset; it cannot authorize one. The writer checks the Windows account.
 * Backups: every enrollment keeps a DPAPI-protected copy of what it replaced. They are
   pruned (old faces must not pile up on disk) and the newest *valid* one can bring back a
   gallery that has become unreadable.
@@ -42,6 +42,10 @@ def refusal(reason: str) -> tuple[str, str]:
         return "rejected_different_person", "The new face did not match the stored profile. Nothing was replaced."
     if reason == "reset_not_authorized":
         return "reset_not_authorized", "Windows did not confirm this account. Nothing was replaced."
+    if reason == "profile_changed":
+        return "failed", "The saved profile changed during setup. Close setup and start again."
+    if reason == "approval_expired":
+        return "failed", "Reset approval expired. Start over again to confirm your account."
     if reason == "existing_unreadable":
         return "existing_unreadable", "The previous profile could not be read. Use Start over to recover it."
     return "failed", "The new profile could not be validated. Nothing was replaced."
@@ -50,6 +54,7 @@ Unprotect = Callable[[bytes], bytes]
 
 _RESET_DECISION: Optional[bool] = None
 _RESET_STARTED = 0.0
+_RESET_TARGET = None
 # One guided scan (240s), model startup, fresh views and the final review.
 RESET_WINDOW_SECONDS = 360
 
@@ -97,10 +102,30 @@ def continuity_required(env: Optional[Mapping[str, str]] = None) -> bool:
     return str(env.get(CONTINUITY_ENV, "1")).strip() != "0"
 
 
+def _profile_revision(path: Path) -> tuple:
+    """Detect concurrent replacement, including deletion before the final check."""
+    path = Path(path).absolute()
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return path, None, leftovers_exist(path)
+    return path, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
 def prepare_enrollment(path: Path) -> bool:
     """Prompt before opening the camera for a replacement. The final writer still checks."""
+    global _RESET_TARGET
     if continuity_required():
         return True
+    try:
+        revision = _profile_revision(path)
+    except OSError:
+        write_result(path.parent, *refusal("existing_unreadable"))
+        return False
+    if _RESET_TARGET is not None and _RESET_TARGET != revision:
+        write_result(path.parent, *refusal("profile_changed"))
+        return False
+    _RESET_TARGET = revision
     status, gallery = read_gallery(path)
     if gallery is not None:
         gallery.fill(0)
@@ -160,22 +185,37 @@ def check_continuity(
     required: Optional[bool] = None,
     unprotect: Optional[Unprotect] = None,
     authorize_reset: Optional[Callable[[], bool]] = None,
+    final: bool = True,
 ) -> Verdict:
     """May ``new_gallery`` replace whatever is stored at ``existing_path``?"""
+    global _RESET_DECISION
     new = _normalised(new_gallery)
     if new is None:
         return Verdict(False, "invalid_new_gallery")
     status, old = read_gallery(existing_path, unprotect)
     try:
         existing_path = Path(existing_path)
+        resetting = not (continuity_required() if required is None else required)
+        if resetting and authorize_reset is None and _RESET_TARGET is not None:
+            try:
+                if _RESET_TARGET != _profile_revision(existing_path):
+                    return Verdict(False, "profile_changed")
+            except OSError:
+                return Verdict(False, "existing_unreadable")
         if status == "none" and not leftovers_exist(existing_path):
             return Verdict(True, "first_enrollment")
-        if not (continuity_required() if required is None else required):
+        if resetting:
             # The environment requests recovery. Only the writer's own challenge authorizes it.
+            cached = _RESET_DECISION is True
             try:
                 approved = (authorize_reset or authorize_reset_once)()
             except Exception:
                 approved = False
+            if authorize_reset is None:
+                if not approved and cached:
+                    return Verdict(False, "approval_expired")
+                if final:
+                    _RESET_DECISION = False
             return Verdict(bool(approved), "continuity_waived" if approved else "reset_not_authorized")
         if status != "ok" or old is None or old.shape[1] != new.shape[1]:
             return Verdict(False, "existing_unreadable")

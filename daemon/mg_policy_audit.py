@@ -155,7 +155,7 @@ def audit_policy(
         ),
         _check(
             "automatic_windows_signin_disabled",
-            allow_lock_enabled or not _env_bool(env, "MG_SIGNIN_ON_OVERLAY"),
+            allow_lock_enabled or not (_env_bool(env, "MG_SIGNIN_ON_OVERLAY") or _env_bool(env, "MG_GUARDED_OVERLAY")),
             "Automatic Windows sign-in handoff must stay off outside a supervised lock test.",
         ),
         _check(

@@ -2,9 +2,8 @@
 # Core computer vision pipeline.
 # Handles: face detection, recognition, embedding generation, liveness check.
 #
-# RECOGNITION MODEL PRIORITY:
-#   1. AdaFace R100 (adaface_r100.onnx) — quality-adaptive margin, best on webcam
-#   2. ArcFace R100 via InsightFace buffalo_l — fallback if AdaFace not present
+# The production gallery uses buffalo_l. AdaFace is for isolated experiments
+# only: equal embedding widths do not imply compatible feature spaces.
 #
 # DETECTION: RetinaFace (bundled in buffalo_l)
 # LIVENESS:  12-layer passive anti-spoof stack (liveness_detector.py)
@@ -484,6 +483,9 @@ class FrameResult:
     presence_confidence: float = 0.0   # Bounded UI/presence confidence, never unlock evidence by itself
     replay_suspected: bool = False     # True if a replay/duplicate-frame gate fired this tracking session
     fusion_used: bool = False          # Attempt telemetry only; does not participate in matching
+    comparison_missing: bool = False
+    similar_crops: bool = False
+    identical_crop: bool = False
 
 
 class _OwnerBoxKalman:
@@ -586,12 +588,14 @@ class FaceEngine:
         open_camera: bool = True,
         liveness_model_dir: Optional[str] = None,
         defer_heavy_liveness: bool = False,
+        experimental_adaface: bool = False,
     ):
         self.model_dir  = model_dir
         self.camera_idx = camera_idx
         self.recognition_threshold = recognition_threshold
         self.liveness_threshold = liveness_threshold
         self._open_camera_on_initialize = open_camera
+        self._experimental_adaface = experimental_adaface
         self._app: Optional[BuffaloModels] = None
         self._aux_model_dir = liveness_model_dir or model_dir
         self._aux_models_verified = _verify_model_pack_tofu(self._aux_model_dir)
@@ -716,8 +720,8 @@ class FaceEngine:
                 # Validate camera is real hardware (not virtual)
                 self._expected_device_path = self._get_camera_device_path(self.camera_idx)
 
-            # Load AdaFace if available
-            self._load_adaface()
+            if self._experimental_adaface:
+                self._load_adaface()
 
             return True
 
@@ -1019,7 +1023,9 @@ class FaceEngine:
             liveness_started = time.perf_counter() if profile else 0.0
             liveness_score = self._score_liveness(frame, primary_face, liveness_mode=liveness_mode)
             match_started = time.perf_counter() if profile else 0.0
-            liveness_passed = liveness_score >= self.liveness_threshold
+            replay = self._replay_suspected()
+            identical = getattr(self._liveness, "identical_crop", False) is True
+            liveness_passed = liveness_score >= self.liveness_threshold and not (replay or identical)
 
             # Track consecutive liveness passes for consensus
             if liveness_passed:
@@ -1180,8 +1186,11 @@ class FaceEngine:
                 predicted_iou=selection_meta["predicted_iou"],
                 smoothed_recognition_score=smoothed_score,
                 presence_confidence=presence_confidence,
-                replay_suspected=self._replay_suspected(),
+                replay_suspected=replay,
                 fusion_used=fusion_used,
+                comparison_missing=best_template_index < 0,
+                similar_crops=getattr(self._liveness, "similar_crops", False) is True,
+                identical_crop=identical,
             )
         except Exception:
             self._break_match_streak()
@@ -1808,7 +1817,7 @@ class FaceEngine:
 
     # ── FIX-021: AdaFace optional recognition model ────────────────────────
     # AdaFace (CVPR 2022) adapts margin to image quality → better on low-quality webcam.
-    # Drop adaface_r100.onnx into models/ folder to activate automatically.
+    # Only used when experimental_adaface is explicitly selected.
     def _find_adaface_model_path(self) -> Optional[str]:
         search_dirs = []
         for model_dir in (getattr(self, "_aux_model_dir", None), self.model_dir):

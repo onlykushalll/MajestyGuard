@@ -136,6 +136,38 @@ def test_lock_destination_only_requests_on_entry(monkeypatch, qapp, strict):
         overlay.hide()
 
 
+@pytest.mark.parametrize("enabled", [True, False])
+def test_guarded_handoff_requires_opt_in_and_sustained_failure(qapp, monkeypatch, enabled):
+    overlay = soft_lock.SoftLockOverlay(guarded_overlay=enabled)
+    calls = []
+    monkeypatch.setattr(overlay, "_use_windows_lock", lambda: calls.append("requested"))
+    warning = ["unconfirmed"]
+    monkeypatch.setattr(overlay, "_input_warning", lambda: warning[0])
+    overlay._state = get_state("locked_passive")
+    overlay._check_guarded_handoff(0.)
+    warning[0] = ""
+    overlay._check_guarded_handoff(1.)
+    warning[0] = "unconfirmed"
+    overlay._check_guarded_handoff(2.)
+    assert not calls
+    overlay._check_guarded_handoff(4.)
+    overlay._check_guarded_handoff(10.)
+    assert calls == (["requested"] if enabled else [])
+
+
+def test_guarded_desktop_change_never_locks_after_unlock(qapp, monkeypatch):
+    overlay = soft_lock.SoftLockOverlay(guarded_overlay=True)
+    calls = []
+    monkeypatch.setattr(overlay, "_use_windows_lock", lambda: calls.append("requested"))
+    overlay._desktop_changed_while_locked = True
+    overlay._state = get_state("active")
+    overlay._check_guarded_handoff(1.)
+    assert not calls
+    overlay._state = get_state("locked_passive")
+    overlay._check_guarded_handoff(2.)
+    assert calls == ["requested"]
+
+
 def test_group_countdown_never_requests_a_check_until_rearmed(qapp):
     requests = []
     overlay = soft_lock.SoftLockOverlay(on_verify_requested=requests.append)

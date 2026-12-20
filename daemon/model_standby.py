@@ -7,10 +7,13 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 
 log = logging.getLogger("MajestyGuard.Standby")
 
 PREPARE_AHEAD_S = 6.0
+MIN_PREPARE_S = 3.0
+MAX_PREPARE_S = 8.0
 MIN_PARK_S = 5.0
 WARM_GRACE_S = 12.0
 LOAD_TIMEOUT_S = 10.0
@@ -26,6 +29,8 @@ class ModelStandby:
         self._keep_until = now + WARM_GRACE_S
         self._retry_at = 0.0
         self._started = 0.0
+        self._prepare_ahead = PREPARE_AHEAD_S
+        self._load_seconds = 0.0
         self._thread: threading.Thread | None = None
         self._prepared = None
         self._status("ready")
@@ -40,10 +45,14 @@ class ModelStandby:
         return status
 
     def _load(self):
+        started = time.monotonic()
         try:
             self._prepared = self._engine.prepare_idle_models()
         except Exception:
             log.exception("Could not prepare recognition models")
+        finally:
+            # Measure the loader itself, not how long the main loop took to poll it.
+            self._load_seconds = time.monotonic() - started
 
     def _collect(self, now):
         if self._thread is None or self._thread.is_alive():
@@ -64,7 +73,12 @@ class ModelStandby:
         self.parked = False
         self._keep_until = now + WARM_GRACE_S
         self._status("ready")
-        log.info("Recognition models ready after %.0f ms", (now - self._started) * 1000)
+        # Respond immediately to a slow restore. Shorten the lead gradually
+        # so a single warm disk-cache hit cannot cause a string of late loads.
+        target = min(MAX_PREPARE_S, max(MIN_PREPARE_S, self._load_seconds + 1.0))
+        self._prepare_ahead = max(target, self._prepare_ahead - .5)
+        log.info("Recognition models ready after %.0f ms (loader %.0f ms, next lead %.1fs)",
+                 (now - self._started) * 1000, self._load_seconds * 1000, self._prepare_ahead)
 
     def require(self, *, now: float) -> str:
         self._collect(now)
@@ -87,12 +101,12 @@ class ModelStandby:
         return self._status("warming" if now - self._started < LOAD_TIMEOUT_S else "unavailable")
 
     def idle(self, *, remaining: float, now: float, quiet_owner: bool = False) -> None:
-        if remaining <= PREPARE_AHEAD_S:
+        if remaining <= self._prepare_ahead:
             self.require(now=now)
             return
         self._collect(now)
         if (self.parked or now < self._keep_until or quiet_owner
-                or remaining < PREPARE_AHEAD_S + MIN_PARK_S):
+                or remaining < self._prepare_ahead + MIN_PARK_S):
             return
         if self._engine.release_idle_models():
             self.parked = True

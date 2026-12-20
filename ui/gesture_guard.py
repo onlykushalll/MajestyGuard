@@ -130,7 +130,8 @@ class WinRegistry:
 
     @property
     def unconfirmed(self):
-        return _refresh_queue.unconfirmed
+        # A queued registry update is not an acknowledgement from Explorer.
+        return not _refresh_queue.wait(0) or _refresh_queue.unconfirmed
 
 
 def default_restore_path() -> Path:
@@ -159,6 +160,11 @@ class GestureGuard:
     @property
     def unconfirmed(self) -> bool:
         return not self._applied or bool(getattr(self._reg, "unconfirmed", False))
+
+    def recheck(self) -> None:
+        """Reconcile the shell cache after a desktop change, never rewrite the backup."""
+        if self._applied and _refresh_queue.wait(0):
+            self._notify_settings_changed(dict.fromkeys(NAMES, _NOTHING))
 
     # ------------------------------------------------------------------ engage
     def engage(self) -> bool:

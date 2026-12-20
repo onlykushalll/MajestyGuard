@@ -178,8 +178,8 @@ class LivenessDetector:
             )
 
     def release_idle_depth(self) -> bool:
-        # Never contend with the first background load. In particular, retain
-        # the attention tracker, replay taint and all prior camera evidence.
+        # Keep the replay fingerprints, hold and counters across parking.
+        # Raw pixels for comparing consecutive crops need not survive it.
         if not self._heavy_models_lock.acquire(blocking=False):
             return False
         try:
@@ -187,6 +187,7 @@ class LivenessDetector:
                 return False
             self._restore_depth = self._depth_liveness is not None and self._depth_liveness.available
             self._depth_liveness = None
+            self._clear_last_raw_roi()
             return True
         finally:
             self._heavy_models_lock.release()
@@ -217,6 +218,7 @@ class LivenessDetector:
         ).start()
 
     def _clear_last_raw_roi(self) -> None:
+        self._previous_crop_comparison = "not_comparable"
         roi = getattr(self, "_last_raw_roi", None)
         if isinstance(roi, np.ndarray) and roi.flags.writeable:
             roi.fill(0)
@@ -410,6 +412,7 @@ class LivenessDetector:
         MiDaS, and histogram temporal consistency. The daemon applies a
         stricter threshold to this score before clearing the soft lock.
         """
+        self._previous_crop_comparison = "not_comparable"
         quality = getattr(face, '_cached_face_quality', None) or measure_face_quality(frame, face)
         if quality.score < self._MIN_USABLE_FACE_QUALITY:
             logger.debug(
@@ -481,6 +484,7 @@ class LivenessDetector:
         return float(np.clip(combined, 0.0, 1.0))
 
     def score_full(self, frame: np.ndarray, face: Any) -> float:
+        self._previous_crop_comparison = "not_comparable"
         quality = getattr(face, '_cached_face_quality', None) or measure_face_quality(frame, face)
         if quality.score < self._MIN_USABLE_FACE_QUALITY:
             logger.debug(
@@ -1276,7 +1280,16 @@ class LivenessDetector:
         return bytes(hash_bytes)
 
     def _hamming_distance(self, h1: bytes, h2: bytes) -> int:
-        return sum(bin(b1 ^ b2).count("1") for b1, b2 in zip(h1, h2))
+        return (int.from_bytes(h1, "little") ^ int.from_bytes(h2, "little")).bit_count()
+
+    @property
+    def similar_crops(self) -> bool:
+        """A framing cue only. Never changes the replay decision."""
+        return 3 <= self._duplicate_frame_count <= 5
+
+    @property
+    def identical_crop(self) -> bool:
+        return getattr(self, "_previous_crop_comparison", "") == "identical"
 
     # ── Anti-Replay: Frame Fingerprint Deduplication ──────────────────
     # Detects video loop attacks by comparing frame hashes.
@@ -1293,14 +1306,15 @@ class LivenessDetector:
 
         # Check raw sensor noise floor between consecutive frames
         cmos_noise = False
-        self._previous_crop_comparison = "not_comparable"
+        comparison = "not_comparable"
         if hasattr(self, "_last_raw_roi") and self._last_raw_roi is not None and self._last_raw_roi.shape == roi.shape:
             diff_val = float(np.mean(np.abs(roi.astype(np.int16) - self._last_raw_roi.astype(np.int16))))
-            self._previous_crop_comparison = "identical" if diff_val == 0 else "different"
+            comparison = "identical" if diff_val == 0 else "different"
             if 0.8 <= diff_val <= 12.0:
                 # Characteristic microscopic CMOS shot/thermal noise of live sensor
                 cmos_noise = True
         self._clear_last_raw_roi()
+        self._previous_crop_comparison = comparison
         self._last_raw_roi = roi.copy()
 
         # Count how many recent frames have very low hamming distance (perceptually identical)

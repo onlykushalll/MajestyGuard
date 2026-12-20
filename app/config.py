@@ -23,6 +23,7 @@ class RuntimeSettings:
     background_activity: str = "keep_running"
     windows_signin_on_overlay: bool = False
     lock_shortcut: str = LOCK_KEYS[0]
+    guarded_overlay: bool = False
 
 
 def _validated_settings(data: object) -> RuntimeSettings:
@@ -54,6 +55,7 @@ def _validated_settings(data: object) -> RuntimeSettings:
         enable_windows_lock=enable_windows_lock,
         background_activity=activity,
         windows_signin_on_overlay=data.get("windows_signin_on_overlay") is True,
+        guarded_overlay=(data.get("guarded_overlay") is True and data.get("windows_signin_on_overlay") is not True),
         lock_shortcut=data.get("lock_shortcut") if data.get("lock_shortcut") in LOCK_KEYS else LOCK_KEYS[0],
     )
 

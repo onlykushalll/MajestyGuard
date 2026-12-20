@@ -153,6 +153,8 @@ def message_for(state_name: str, detail: str = "", tab_armed: bool = False) -> t
             "Move closer": "Move a little closer to the camera",
             "Center your face": "Center your face in front of the camera",
             "Check lighting": "Try more even light on your face",
+            "Turn slightly": "Turn your head slightly while staying in view",
+            "Waiting for video": "Waiting for a fresh camera image",
         }
         if detail in guide:
             return "Verifying", guide[detail]

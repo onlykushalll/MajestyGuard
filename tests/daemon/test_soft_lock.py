@@ -202,6 +202,29 @@ def _result(
     )
 
 
+@pytest.mark.parametrize("field", ["comparison_missing", "identical_crop"])
+@pytest.mark.parametrize("score", [.02, .99])
+def test_no_fresh_comparison_is_neither_owner_nor_stranger(field, score):
+    frame = _result(score=score, liveness=.99, quality=.96, height=.5)
+    setattr(frame, field, True)
+    d = _bare_daemon(State.SOFT_LOCK, FakeFaceEngine([frame]))
+    d._soft_lock_verify_until = float("inf")
+    d._stranger_frames = daemon_main.STRANGER_CONFIRM_FRAMES_SCANNING - 1
+    d._soft_lock_fast_pass_frames = daemon_main.BURST_FAST_CONFIRM_FRAMES - 1
+    d._tick_soft_lock(object(), 1)
+    assert d.state is State.SOFT_LOCK
+    assert d._stranger_frames == d._soft_lock_fast_pass_frames == 0
+    assert d.ipc.states[-1][0] == "verifying_lock"
+
+
+def test_replay_hold_outlasts_ordinary_retry_delay(monkeypatch):
+    d = _bare_daemon(State.SOFT_LOCK)
+    monkeypatch.setattr(d.face_eng, "replay_hold_seconds", lambda: 217, raising=False)
+    d._handle_ui_command("verify_requested", "space")
+    assert d.ipc.states[-1] == ("verify_failed", {"detail": "repeated_frames:217"})
+    assert not d._is_soft_lock_verifying()
+
+
 def test_idle_timeout_enters_soft_lock_without_calling_windows_lock(monkeypatch):
     called = []
     monkeypatch.setattr(daemon_main, "lock_workstation", lambda: called.append("lock"))

@@ -491,7 +491,10 @@ def _hook_thread_func():
     global _kb_hook_id, _kb_callback_ref, _mouse_hook_id, _mouse_callback_ref, _hook_thread_stop
     import time as _time
     log = logging.getLogger("MajestyGuard.UI")
+    owner = threading.current_thread()
     with _hook_lock:
+        if owner is not _hook_thread:
+            return
         if _hook_thread_stop:
             if _hooks_ready is not None:
                 _hooks_ready.set()
@@ -528,7 +531,7 @@ def _hook_thread_func():
     msg = ctypes.wintypes.MSG()
     _last_hook_refresh = _time.monotonic()
     try:
-        while not _hook_thread_stop:
+        while not _hook_thread_stop and owner is _hook_thread:
             if ctypes.windll.user32.PeekMessageW(
                 ctypes.byref(msg), None, 0, 0, 1
             ):
@@ -540,7 +543,7 @@ def _hook_thread_func():
             if _overlay_locked and not _hook_thread_stop and (now - _last_hook_refresh) >= 5.0:
                 _last_hook_refresh = now
                 with _hook_lock:
-                    if _hook_thread_stop or not _overlay_locked:
+                    if owner is not _hook_thread or _hook_thread_stop or not _overlay_locked:
                         continue
                     try:
                         kb_cb = _kb_callback_ref
@@ -567,7 +570,7 @@ def _hook_thread_func():
                         pass
     finally:
         with _hook_lock:
-            if _hook_thread_stop:
+            if owner is _hook_thread:
                 if _kb_hook_id:
                     try:
                         ctypes.windll.user32.UnhookWindowsHookEx(_kb_hook_id)
@@ -637,7 +640,9 @@ def _install_hooks(overlay=None) -> None:
     _active_overlay = overlay
     ready = None
     with _hook_lock:
-        if not (_kb_hook_id is not None and _hook_thread is not None and _hook_thread.is_alive()):
+        # The pump owns both handles and retries partial installation itself.
+        # A missing handle must not cause a second pump on every heartbeat.
+        if _hook_thread_stop or _hook_thread is None or not _hook_thread.is_alive():
             _hook_thread_stop = False
             ready = _hooks_ready = threading.Event()
             _hook_thread = threading.Thread(target=_hook_thread_func, name="mg-input-hook", daemon=True)
@@ -733,7 +738,8 @@ class SoftLockOverlay(QWidget):
     hook_space_pressed = pyqtSignal()
     hook_tab_pressed = pyqtSignal()
 
-    def __init__(self, on_verify_requested=None, on_windows_lock_used=None, *, signin_on_overlay=False):
+    def __init__(self, on_verify_requested=None, on_windows_lock_used=None, *, signin_on_overlay=False,
+                 guarded_overlay=False):
         super().__init__()
         self._backdrops = _BackdropResults()
         self._backdrops.ready.connect(self._apply_backdrop)
@@ -750,6 +756,9 @@ class SoftLockOverlay(QWidget):
         self._on_verify_requested = on_verify_requested
         self._on_windows_lock_used = on_windows_lock_used
         self._signin_on_overlay = signin_on_overlay
+        self._guarded_overlay = guarded_overlay and not signin_on_overlay
+        self._guard_warning_since = None
+        self._guard_handoff_sent = False
         self._background = QPixmap()
         self._noise_image = self._build_noise_texture()
         self._noise = QPixmap.fromImage(self._noise_image)
@@ -774,6 +783,7 @@ class SoftLockOverlay(QWidget):
         self._desktop_follower = None
         self._desktop_follower_init_attempted = False
         self._last_desktop_check = 0.0
+        self._desktop_changed_while_locked = False
         self._last_reduced_paint_sec = -1
         self._connected_screens = {}
 
@@ -937,7 +947,15 @@ class SoftLockOverlay(QWidget):
                 self._desktop_follower = None
         if self._desktop_follower is not None:
             try:
-                self._desktop_follower.follow(int(self.winId()))
+                if self._desktop_follower.follow(int(self.winId())):
+                    if not self._desktop_changed_while_locked:
+                        logging.getLogger("MajestyGuard.UI").warning(
+                            "Virtual desktop changed while covered; gesture isolation not confirmed"
+                        )
+                    self._desktop_changed_while_locked = True
+                    self.update()
+                    if _gesture_guard is not None:
+                        _gesture_guard.recheck()
             except Exception:
                 pass
 
@@ -1014,6 +1032,9 @@ class SoftLockOverlay(QWidget):
         relocking = self._dissolve_anim.state() != QAbstractAnimation.State.Stopped
         if new_lock or relocking:
             self._lock_generation += 1
+            self._desktop_changed_while_locked = False
+            self._guard_warning_since = None
+            self._guard_handoff_sent = False
         if relocking:
             self._dissolve_anim.stop()
             self._animate_opacity(self._opacity_value, 1.0)
@@ -1277,6 +1298,9 @@ class SoftLockOverlay(QWidget):
             self._last_desktop_check = now
             self._follow_current_virtual_desktop()
 
+        if self._guarded_overlay and _overlay_locked and self.isVisible():
+            self._check_guarded_handoff(now)
+
         if self.isVisible():
             if self._reduce_motion:
                 sec = int(time.time())
@@ -1297,6 +1321,24 @@ class SoftLockOverlay(QWidget):
                 self.update()
             else:
                 self.update(self._dynamic_region())
+
+    def _check_guarded_handoff(self, now: float) -> None:
+        # Never lock from a stale timer during the unlock dissolve. A failed
+        # request keeps the overlay and manual Tab recovery, not a retry loop.
+        if (not self._guarded_overlay or self._guard_handoff_sent or self._windows_lock_requested
+                or self._state.name not in _LOCK_NAMES or self._state.windows_handoff_pending):
+            return
+        if not self._input_warning():
+            self._guard_warning_since = None
+            return
+        if self._guard_warning_since is None:
+            self._guard_warning_since = now
+        # Allow the asynchronous Explorer readback and retries to finish.
+        if not self._desktop_changed_while_locked and now - self._guard_warning_since < 2.0:
+            return
+        self._guard_handoff_sent = True
+        logging.getLogger("MajestyGuard.UI").warning("Guarded overlay requesting Windows sign-in")
+        self._use_windows_lock()
 
     def _dynamic_region(self) -> QRegion:
         region = QRegion()
@@ -1446,9 +1488,9 @@ class SoftLockOverlay(QWidget):
             if name == "verifying_lock" and self._state.progress is not None:
                 return "Checking one face", "Stay in view on your own until the check finishes."
             if (_overlay_locked and name in {"locked_passive", "soft_locked", "social_lock"}
-                    and (_gesture_guard is None or _gesture_guard.unconfirmed)):
+                    and (warning := self._input_warning())):
                 title = "Face not recognized" if name == "social_lock" else "Privacy overlay"
-                return title, "Gestures may expose apps. TAB twice locks Windows."
+                return title, warning
         return _layout.message_for(name, self._state.detail or "", self._tab_gate.armed)
 
     def _paint_clock(self, painter: QPainter) -> None:
@@ -1678,13 +1720,21 @@ class SoftLockOverlay(QWidget):
             paint_mark(painter, QRectF(left, rect.center().y() - size / 2, size, size), ink)
         painter.restore()
 
+    def _input_warning(self) -> str:
+        if self._desktop_changed_while_locked:
+            return "Desktop switched. Press TAB twice to lock Windows."
+        if _active_overlay is self and (not _kb_hook_id or not _mouse_hook_id):
+            return "Input may reach other apps. TAB twice locks Windows."
+        if _gesture_guard is None or _gesture_guard.unconfirmed:
+            return "Gestures may expose apps. TAB twice locks Windows."
+        return ""
+
     def _status_label(self) -> str:
         if self._state.windows_handoff_pending:
             return "REQUEST SENT"
         if self._windows_lock_requested:
             return "REQUEST SENT" if time.monotonic() < self._windows_lock_retry_at else "OVERLAY ONLY"
-        if (_overlay_locked and self._state.name in {"locked_passive", "soft_locked", "social_lock"}
-                and (_gesture_guard is None or _gesture_guard.unconfirmed)):
+        if _overlay_locked and self._input_warning():
             return "OVERLAY ONLY"
         if self._state.multiple_faces:
             return "MULTIPLE FACES"

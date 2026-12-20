@@ -1749,7 +1749,7 @@ class MajestyGuardDaemon:
                     now = time.perf_counter()
                     return now, now
                 self._start_attempt("idle_probe")
-                self._probe_started_at = time.perf_counter()
+                self._probe_started_at = time.monotonic()
                 self._probe_camera_ms = None
                 self._probe_first_frame_ms = None
                 self._publish_lock_marker("VERIFYING")
@@ -2074,7 +2074,7 @@ class MajestyGuardDaemon:
     def _tick_idle(self, frame: np.ndarray) -> None:
         start = getattr(self, "_probe_started_at", None)
         if start is not None and self._probe_first_frame_ms is None:
-            self._probe_first_frame_ms = round((time.perf_counter() - start) * 1000)
+            self._probe_first_frame_ms = round((time.monotonic() - start) * 1000)
         detected = self._camera_call(self.presence.has_face, frame)
         with self._state_gate().lock:
             if self.state != State.IDLE or self._discard_stale_result():
@@ -2431,8 +2431,15 @@ class MajestyGuardDaemon:
         if self._expire_soft_lock_verification_if_needed():
             return
         if not self._is_soft_lock_verifying():
-            # The passive loop owns the lock reason, retry countdown and handoff.
-            # A late frame must not overwrite any of them with a generic prompt.
+            if (not getattr(self, "_windows_lock_exit_pending", False)
+                    and not getattr(self, "_camera_fault_active", False)
+                    and not getattr(self, "_models_unavailable", False)
+                    and self.state in (State.SOFT_LOCK, State.SOCIAL_LOCK)
+                    and not self._broadcast_retry_wait()):
+                if getattr(self, "_last_check_reason", "") == "multiple_faces":
+                    self.ipc.broadcast_state("locked_passive", detail="multiple_faces")
+                else:
+                    self.ipc.broadcast_state(self._lock_overlay_state_name(), detail="Press Space to verify")
             return
 
         liveness_mode = self._soft_lock_liveness_mode()
@@ -2668,7 +2675,7 @@ class MajestyGuardDaemon:
             self._probe_started_at = None
             log.info("[IdleTiming] outcome=%s reason=%s camera_open_ms=%s first_frame_ms=%s decision_ms=%d",
                      outcome, reason, self._probe_camera_ms, self._probe_first_frame_ms,
-                     round((time.perf_counter() - start) * 1000))
+                     round((time.monotonic() - start) * 1000))
         if isinstance(attempts := getattr(self, "_attempts", None), VerificationAttempts):
             attempts.end(outcome, reason)
 

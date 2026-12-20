@@ -860,8 +860,9 @@ class ControlCenter(QMainWindow):
         boundary_box.addWidget(_label("When protection locks", "cardTitle", boundary))
         self._lock_destination = QButtonGroup(boundary)
         choices = QGridLayout()
-        choices.setHorizontalSpacing(16)
-        choices.setVerticalSpacing(8)
+        choices.setHorizontalSpacing(12)
+        choices.setVerticalSpacing(10)
+        choices.setColumnStretch(1, 1)
         for index, (title, note) in enumerate((
             ("Privacy overlay", "Use face verification to return. Touchpad gestures may expose apps."),
             ("Windows sign-in", "Lock the Windows session. Return with your usual Windows sign-in method."),
@@ -873,9 +874,8 @@ class ControlCenter(QMainWindow):
             choice.setAccessibleDescription(note)
             choice.setCursor(Qt.CursorShape.PointingHandCursor)
             self._lock_destination.addButton(choice, index)
-            choices.addWidget(choice, 0, index)
-            choices.addWidget(_label(note, "detail", boundary, True), 1, index, Qt.AlignmentFlag.AlignTop)
-            choices.setColumnStretch(index, 1)
+            choices.addWidget(choice, index, 0)
+            choices.addWidget(_label(note, "detail", boundary, True), index, 1)
         selected = self._saved_destination()
         self._lock_destination.button(selected).setChecked(True)
         boundary_box.addLayout(choices)

@@ -19,6 +19,9 @@ from typing import Callable, Optional
 log = logging.getLogger("majestyguard.session")
 
 WM_WTSSESSION_CHANGE = 0x02B1
+WM_POWERBROADCAST = 0x0218
+PBT_APMSUSPEND = 0x0004
+PBT_APMRESUMEAUTOMATIC = 0x0012
 WM_HOTKEY = 0x0312
 _MANUAL_LOCK_HOTKEY_ID = 1
 _MANUAL_LOCK_MODIFIERS = 0x0001 | 0x0002 | 0x0004  # Alt + Ctrl + Shift
@@ -34,6 +37,8 @@ WTS_SESSION_UNLOCK = 0x8
 
 
 class SessionEvent(Enum):
+    SYSTEM_SUSPEND = "system_suspend"
+    SYSTEM_RESUME = "system_resume"
     SESSION_LOGON = "session_logon"
     SESSION_LOGOFF = "session_logoff"
     SESSION_LOCK = "session_lock"
@@ -411,6 +416,10 @@ class SessionMonitor:
             self._last_locked = False
 
     def _wnd_proc(self, hwnd, msg, wparam, lparam):
+        if msg == WM_POWERBROADCAST and wparam in (PBT_APMSUSPEND, PBT_APMRESUMEAUTOMATIC):
+            self.desktop_interruptions += 1
+            self._callback(SessionEvent.SYSTEM_SUSPEND if wparam == PBT_APMSUSPEND else SessionEvent.SYSTEM_RESUME)
+            return 1
         if msg == WM_HOTKEY and wparam == _MANUAL_LOCK_HOTKEY_ID:
             if (self._manual_lock_registered and not self._stop.is_set()
                     and not self._last_locked and hwnd == self._hwnd

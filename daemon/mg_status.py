@@ -130,6 +130,8 @@ def _schtasks_tool() -> str:
 
 
 def _task_state() -> str:
+    startup = _startup_fallback_path()
+    shortcut = startup.with_name("MajestyGuard.lnk").is_file()
     try:
         proc = subprocess.run(
             [_schtasks_tool(), "/Query", "/TN", TASK_NAME, "/FO", "LIST"],
@@ -140,12 +142,18 @@ def _task_state() -> str:
             shell=False,
         )
     except Exception as exc:
+        if shortcut:
+            return "Startup shortcut present; legacy task status unknown"
         return f"unknown ({exc})"
     if proc.returncode != 0:
-        startup = _startup_fallback_path()
+        if shortcut:
+            return ("Multiple startup entries: shortcut and legacy command"
+                    if startup.is_file() else "Startup shortcut present (current user)")
         if startup.exists():
             return f"installed (Startup folder fallback: {startup})"
         return "not installed"
+    if shortcut:
+        return "Multiple startup entries: shortcut and legacy task"
     for line in proc.stdout.splitlines():
         if line.strip().lower().startswith("status:"):
             return line.split(":", 1)[1].strip() or "installed"

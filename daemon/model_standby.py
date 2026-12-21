@@ -42,6 +42,11 @@ def _free_mib() -> int | None:
         return None
 
 
+def critical_memory_pressure() -> bool:
+    free = _free_mib()
+    return free is not None and free < CRITICAL_RAM_MIB
+
+
 class ModelStandby:
     def __init__(self, engine, *, now: float, report=None):
         self._engine = engine
@@ -93,6 +98,12 @@ class ModelStandby:
                 log.warning("Could not publish model status")
             self._last_report = status
         return status
+
+    def resumed(self, now: float) -> None:
+        """Invalidate budget samples and don't charge sleep to a pending load."""
+        self._next_power_check = self._next_memory_check = 0.
+        if self._thread is not None and self._thread.is_alive():
+            self._started = now
 
     def _load(self):
         started = time.monotonic()

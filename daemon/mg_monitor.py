@@ -181,6 +181,9 @@ def _read_lock_state() -> str:
         return "MISSING"
     except (OSError, UnicodeError):
         return "UNKNOWN"
+    if state == "VERIFYING":
+        # A crashed probe was never a successful verification.
+        return "LOCKED"
     return state if state in {"LOCKED", "UNLOCKED"} else "UNKNOWN"
 
 

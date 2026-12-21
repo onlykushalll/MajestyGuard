@@ -816,6 +816,7 @@ class SoftLockOverlay(QWidget):
         self._backdrop_start = None
         self._windows_lock_retry_at = 0.0
         self._windows_lock_requested = False
+        self._windows_failure_until = 0.0
         self._worker_gone = False
         self._lock_generation = 0
         self._dissolve_generation = -1
@@ -859,7 +860,13 @@ class SoftLockOverlay(QWidget):
 
     def _on_screen_changed(self, *args) -> None:
         self._connect_screen_signals()
+        screen = QGuiApplication.primaryScreen()
+        if self.isFullScreen() and screen and screen.virtualGeometry() != screen.geometry():
+            self.setWindowState(self.windowState() & ~Qt.WindowState.WindowFullScreen)
         self._fit_virtual_screen()
+        height = max(1, min(1152, 288 * self.height() // max(1, self.width())))
+        if self._preview.height() != height:
+            self._preview = QPixmap.fromImage(self._ambient_image(288, height))
         self._layout_cache = None
         self._lens_cache.clear()
         if self.isVisible() and self._state.name in _LOCK_NAMES:
@@ -1021,9 +1028,11 @@ class SoftLockOverlay(QWidget):
             self._manual_intro_at = None
         if state.name not in _LOCK_NAMES:
             self._widget_keys.clear()
+            self._windows_failure_until = 0.0
             self._windows_lock_requested = False
             self._windows_lock_retry_at = 0.0
         elif state.name == "verifying_lock" and time.monotonic() >= self._windows_lock_retry_at:
+            self._windows_failure_until = 0.0
             self._windows_lock_requested = False
         if state.name != self._state.name:
             self._tab_gate.reset()
@@ -1484,6 +1493,7 @@ class SoftLockOverlay(QWidget):
         if now < self._windows_lock_retry_at:
             return
         self._windows_lock_retry_at = now + 4.0
+        self._windows_failure_until = 0.0
         self._windows_lock_requested = True
         try:
             requested = bool(ctypes.windll.user32.LockWorkStation())
@@ -1491,6 +1501,8 @@ class SoftLockOverlay(QWidget):
             requested = False
         self._tab_gate.reset()
         if not requested:
+            self._windows_lock_requested = False
+            self._windows_failure_until = now + 4.0
             self._windows_lock_retry_at = 0.0
             logging.getLogger("MajestyGuard.UI").error(
                 "Windows declined the lock request; keeping the privacy overlay up",
@@ -1594,6 +1606,8 @@ class SoftLockOverlay(QWidget):
         if not self._tab_gate.armed:
             if self._state.windows_handoff_pending:
                 return "Requesting lock", self._state.detail
+            if time.monotonic() < self._windows_failure_until:
+                return "Lock not confirmed", "Privacy overlay only. Press TAB twice to retry."
             if self._windows_lock_requested:
                 if time.monotonic() < self._windows_lock_retry_at:
                     return "Requesting lock", "Waiting for Windows sign-in."

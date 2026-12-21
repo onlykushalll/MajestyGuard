@@ -243,6 +243,41 @@ def _bare_daemon(state=State.ACTIVE, face_engine=None):
     return daemon
 
 
+def test_session_transition_releases_camera_outside_gate(monkeypatch):
+    daemon = _bare_daemon(State.ACTIVE)
+    free = []
+
+    def probe():
+        gate = daemon._state_gate()
+        if gate.lock.acquire(timeout=.3):
+            free.append(daemon.state)
+            gate.lock.release()
+
+    def release():
+        other = threading.Thread(target=probe)
+        other.start()
+        other.join(1)
+
+    monkeypatch.setattr(daemon, "_release_camera", release)
+    daemon._handle_session_event(SessionEvent.SESSION_LOCK)
+    assert free == [State.SYSTEM_LOCKED]
+
+
+def test_suspend_releases_camera_and_forgets_partial_verification(monkeypatch):
+    daemon = _bare_daemon(State.SOFT_LOCK)
+    daemon._start_soft_lock_verification("space")
+    daemon._soft_lock_fast_pass_frames = 2
+    daemon._multiple_faces_hold = True
+    cap = daemon._cap = FakeCap()
+    monkeypatch.setattr(daemon, "_write_camera_health_snapshot", lambda: None)
+    daemon._handle_session_event(SessionEvent.SYSTEM_SUSPEND)
+    assert cap.released and daemon._suspended
+    assert daemon._soft_lock_fast_pass_frames == daemon._soft_lock_verify_until == 0
+    daemon._handle_session_event(SessionEvent.SYSTEM_RESUME)
+    assert not daemon._suspended and daemon.state is State.SOFT_LOCK
+    assert daemon.ipc.states[-1] == ("locked_passive", {"detail": "multiple_faces"})
+
+
 def test_input_desktop_change_during_inference_cancels_without_strike(monkeypatch):
     daemon = _bare_daemon(State.SOFT_LOCK)
     daemon.session_monitor = SimpleNamespace(desktop_interruptions=0)
@@ -270,6 +305,7 @@ def test_secure_desktop_denies_start_and_late_unlock(monkeypatch):
     monkeypatch.setattr(daemon_main, "input_desktop_available", lambda: available)
     daemon._handle_ui_command("verify_requested", "overlay_key")
     assert not daemon._is_soft_lock_verifying()
+    assert daemon.ipc.states[-1][0] == "locked_passive"
     available = True
     daemon._handle_ui_command("verify_requested", "overlay_key")
     assert daemon._is_soft_lock_verifying()
@@ -761,7 +797,9 @@ def test_verification_timing_reports_first_stage_times_once(monkeypatch, tmp_pat
     def owner_frame(_frame, *, liveness_mode):
         assert liveness_mode == "full"
         now["value"] = 101.25
-        return _result(score=0.99, liveness=0.99, quality=0.99, height=0.50)
+        result = _result(score=0.99, liveness=0.99, quality=0.99, height=0.50)
+        result.primary_user_present = True
+        return result
 
     monkeypatch.setattr(daemon.face_eng, "process_frame", owner_frame)
     with caplog.at_level("INFO", logger=daemon_main.log.name):
@@ -773,6 +811,20 @@ def test_verification_timing_reports_first_stage_times_once(monkeypatch, tmp_pat
         "full_started_ms=1000 first_result_ms=1250 decision_ms=1250"
     ]
     assert daemon._verification_phase_ms is None
+
+
+@pytest.mark.parametrize("state", [State.SCANNING, State.SOFT_LOCK])
+def test_unconfirmed_full_frame_never_completes_a_check(monkeypatch, state):
+    match = _result(score=.99, liveness=.99, quality=.99, height=.5)
+    daemon = _bare_daemon(state, FakeFaceEngine([match]))
+    if state == State.SOFT_LOCK:
+        daemon._start_soft_lock_verification("space")
+        monkeypatch.setattr(daemon, "_soft_lock_liveness_mode", lambda: "full")
+        daemon._tick_soft_lock(object(), 1)
+    else:
+        daemon._tick_scanning(object(), 1)
+    assert daemon.state is state
+    assert "active" not in [name for name, _ in daemon.ipc.states]
 
 
 def test_soft_lock_burst_uses_fast_liveness_before_full_path(monkeypatch):

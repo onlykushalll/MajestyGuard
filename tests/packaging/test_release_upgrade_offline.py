@@ -39,7 +39,7 @@ def _write_fake_artifacts(tmp_path, specs):
 def test_default_target_aligns_with_app_and_installer_recipe():
     from app import __version__
 
-    assert harness.DEFAULT_TARGET == "0.1.18"
+    assert harness.DEFAULT_TARGET == "0.1.19"
     assert __version__ == harness.DEFAULT_TARGET
     recipe = (ROOT / "packaging" / "MajestyGuard.iss").read_text(encoding="utf-8")
     assert f"AppVersion={harness.DEFAULT_TARGET}" in recipe.splitlines()
@@ -61,7 +61,9 @@ def test_default_target_aligns_with_app_and_installer_recipe():
 
 
 def test_artifact_selection_supports_0117_to_0118_and_preserves_legacy_chains():
-    assert harness.select_target({}) == "0.1.18"
+    assert harness.select_target({}) == "0.1.19"
+    assert harness._prerequisites("0.1.19") == ("0.1.18",)
+    assert harness.artifact_specs("0.1.19")[0] == harness.artifact_specs("0.1.18")[-1]
     assert harness._prerequisites("0.1.18") == ("0.1.17",)
     assert harness.artifact_specs("0.1.18") == (
         ("MG_SETUP_0117", "e38dbad6ae696b605d7a2efde4f39196bc522f6f7cbec5094393500e6e2e7411"),
@@ -105,7 +107,7 @@ def test_artifact_selection_supports_0117_to_0118_and_preserves_legacy_chains():
         )
 
 
-@pytest.mark.parametrize("target", ["0.1.10", "0.1.11", "0.1.12", "0.1.13", "0.1.16", "0.1.18"])
+@pytest.mark.parametrize("target", ["0.1.10", "0.1.11", "0.1.12", "0.1.13", "0.1.16", "0.1.18", "0.1.19"])
 def test_checked_artifacts_resolves_and_verifies_offline_without_executing_binaries(tmp_path, target):
     original_specs = harness.artifact_specs(target)
     env, expected, digests = _write_fake_artifacts(tmp_path, original_specs)
@@ -138,7 +140,7 @@ def test_checked_artifacts_resolves_and_verifies_offline_without_executing_binar
     assert inspected == list(expected)
 
 
-@pytest.mark.parametrize("bad_target", ["", " ", "0.1.9", "0.1.14", "0.1.15", "0.1.17", "0.1.19", "0.1.18-rc1", "v0.1.18", "0.1", "0.1.018"])
+@pytest.mark.parametrize("bad_target", ["", " ", "0.1.9", "0.1.14", "0.1.15", "0.1.17", "0.1.20", "0.1.18-rc1", "v0.1.18", "0.1", "0.1.018"])
 def test_invalid_targets_are_rejected(bad_target):
     with pytest.raises(ValueError):
         harness.validate_target_version(bad_target)

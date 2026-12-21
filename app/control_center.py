@@ -1251,6 +1251,14 @@ class ControlCenter(QMainWindow):
     def _lock_mode_snapshot(self, status: RuntimeStatus) -> tuple[str, str, str, str, str]:
         saved_idx, next_label = self._read_saved_lock_mode()
         if status in (RuntimeStatus.RUNNING, RuntimeStatus.STARTING):
+            mode = getattr(self._supervisor, "lock_mode_reading", lambda: None)()
+            if mode in ("overlay", "windows", "guarded"):
+                index = ("overlay", "windows", "guarded").index(mode)
+                current = _DESTINATION_LABELS[index]
+                if saved_idx == index:
+                    return current, next_label, f"Current: {current}", "ok", "Reported by this protection session."
+                return (current, next_label, f"Current: {current} · Next start: {next_label}",
+                        "warn", "Saved changes apply on the next protection start.")
             current_label = "Unknown"
             pending = self._destination_changed_while_active and saved_idx is not None
             if saved_idx is None:
@@ -3016,7 +3024,8 @@ class ControlCenter(QMainWindow):
         if self._quitting:
             return
         self._quitting = True
-        for timer in (self._refresh_timer, self._history_poll, self._operation_poll, self._access_timer):
+        for timer in (self._refresh_timer, self._history_poll, self._operation_poll, self._access_timer,
+                      self._check_timer):
             timer.stop()
         self._release_paused_shortcut()
         if hasattr(self, "_open_notifier"):

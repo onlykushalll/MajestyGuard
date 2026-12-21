@@ -141,12 +141,14 @@ class Analyzer:
                 obs.framing = "pose"
                 return obs
             obs.yaw, obs.pitch, obs.roll = pose
+            obs.live_score = float(self.liveness_score(raw_frame, face))
+            if not cfg.liveness_threshold <= obs.live_score <= 1.0:
+                return obs
             # Describe only single-face frames that pass the inexpensive gates.
             if self.embed is not None:
                 raw_embedding = self.embed(frame, face)
             emb = getattr(face, "normed_embedding", None)
             if emb is not None and np.all(np.isfinite(emb)) and np.any(emb):
-                obs.live_score = float(self.liveness_score(frame, face))
                 obs.embedding = np.asarray(emb, dtype=np.float32).copy()
             return obs
         finally:

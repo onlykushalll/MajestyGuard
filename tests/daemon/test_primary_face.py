@@ -349,6 +349,28 @@ def test_face_engine_recognition_smoother_resets_on_failed_liveness():
 
 
 @pytest.mark.parametrize("mode", ["fast", "full"])
+@pytest.mark.parametrize("live", [.2, .96])
+def test_detection_uses_enhancement_but_liveness_uses_raw_and_gates_embedding(mode, live):
+    from face_engine import BuffaloModels
+
+    face = FakeFace([180, 100, 460, 420], det_score=.99, embedding=[1., 0.])
+    engine = _engine_for_process_frame_tests(face)
+    engine._app = BuffaloModels.__new__(BuffaloModels)
+    raw = np.full((480, 640, 3), 45, np.uint8)
+    bright = np.full_like(raw, 140)
+    steps = []
+    engine._enhance_frame = lambda frame: bright
+    engine._app.detect = lambda frame: steps.append(("detect", int(frame[0, 0, 0]))) or [face]
+    engine._frame_quality = lambda *_: .9
+    engine._score_liveness = lambda frame, *a, **kw: steps.append(("live", int(frame[0, 0, 0]))) or live
+    engine._app.embed = lambda frame, face: steps.append(("embed", int(frame[0, 0, 0])))
+    result = engine.process_frame(raw, liveness_mode=mode)
+    assert steps == [("detect", 140), ("live", 45)] + ([("embed", 140)] if live > .7 else [])
+    assert result.comparison_missing == (live < .7)
+    assert not raw.any() and not bright.any()
+
+
+@pytest.mark.parametrize("mode", ["fast", "full"])
 def test_two_detections_never_select_or_score_an_owner(mode):
     owner = FakeFace([180, 100, 460, 420], det_score=.99, embedding=[1., 0.])
     engine = _engine_for_process_frame_tests(owner, liveness_score=.99)

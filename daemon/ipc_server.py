@@ -263,11 +263,13 @@ class IPCServer:
                 return
 
         handle = None
+        retry_delay = .2
         try:
             while not self._stop.is_set():
                 try:
                     if handle is None:
                         handle = self._create_pipe(sa)
+                        retry_delay = .2
                     # Block until UI client connects (or stop() unblocks us)
                     try:
                         win32pipe.ConnectNamedPipe(handle, None)
@@ -339,12 +341,14 @@ class IPCServer:
                         log.warning("IPCServer pipe error: %s", e)
                         self._close_handle(handle)
                         handle = None
-                        time.sleep(0.2)
+                        self._stop.wait(retry_delay)
+                        retry_delay = min(5., retry_delay * 2)
                 except Exception:
                     log.exception("IPCServer unexpected error")
                     self._close_handle(handle)
                     handle = None
-                    time.sleep(0.5)
+                    self._stop.wait(retry_delay)
+                    retry_delay = min(5., retry_delay * 2)
                 finally:
                     with self._lock:
                         self._client_handle = None

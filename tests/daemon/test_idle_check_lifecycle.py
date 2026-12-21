@@ -119,6 +119,34 @@ def test_preparation_failure_keeps_protection_and_respects_windows(monkeypatch, 
     daemon._open_camera.assert_not_called()
 
 
+def test_locked_cold_start_skips_heavy_loader_under_critical_pressure(monkeypatch):
+    daemon = _bare_daemon()
+    daemon.state = State.SOFT_LOCK
+    daemon.face_eng = None
+    daemon._load_cv_engine = Mock()
+    daemon._report_worker_status = Mock()
+    monkeypatch.setattr(daemon_main, "critical_memory_pressure", lambda: True)
+    assert not daemon._load_for_start()
+    daemon._load_cv_engine.assert_not_called()
+    daemon._report_worker_status.assert_called_once_with("models", "unavailable")
+    assert daemon.state is State.SOFT_LOCK and daemon._boot_retry_at > daemon_main.time.monotonic()
+
+
+def test_idle_result_cannot_span_windows_prompt(monkeypatch, tmp_path):
+    monkeypatch.setattr(daemon_main, "_MG_STATE_DIR", tmp_path)
+    monkeypatch.setattr(daemon_main.audit_log, "record", Mock())
+    monkeypatch.setattr(daemon_main, "input_desktop_available", lambda: True)
+    daemon = _bare_daemon()
+    daemon.state = State.SCANNING
+    daemon._idle_check_deadline = daemon_main.time.monotonic() + 10
+    daemon._probe_desktop_epoch = 2
+    daemon.session_monitor = SimpleNamespace(desktop_interruptions=3)
+    daemon._commit_verified_owner(.99, .95, from_overlay=False)
+    assert daemon.state is State.SOFT_LOCK
+    assert daemon._idle_check_deadline == 0
+    assert (tmp_path / "lock_state.txt").read_text().strip() == "LOCKED"
+
+
 def test_model_unavailability_is_not_an_identity_failure(monkeypatch):
     daemon = _bare_daemon()
     daemon.state = State.SOFT_LOCK
@@ -552,6 +580,7 @@ def test_expired_match_does_not_report_unlock(monkeypatch, tmp_path, caplog):
     daemon.face_eng = Mock()
     daemon.face_eng.process_frame.return_value = SimpleNamespace(
         raw_face_count=1, face_count=1, recognition_score=.9, liveness_score=.9, presence_confidence=.9,
+        primary_user_present=True,
     )
     daemon._log_frame_result = Mock()
     with caplog.at_level("INFO"):

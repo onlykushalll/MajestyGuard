@@ -255,6 +255,10 @@ def test_score_fast_does_not_bypass_score_full_warmup_cap(monkeypatch):
         assert det.score_full(frame, face) <= 0.65 + 1e-9
 
     assert det.score_full(frame, face) >= 0.70
+    for negative in (0., .01, float("nan")):
+        det._onnx_antispoof_score = lambda roi: negative
+        assert det.score_full(frame, face) == 0.
+        assert not det._score_history and det._last_smoothed_score == 0.
 
 
 def test_resets_clear_attention_and_zero_last_raw_roi():

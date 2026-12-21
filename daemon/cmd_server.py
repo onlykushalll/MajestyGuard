@@ -159,11 +159,13 @@ class CMDServer:
                 return
 
         handle = None
+        retry_delay = .2
         try:
             while not self._stop.is_set():
                 try:
                     if handle is None:
                         handle = self._create_pipe(sa)
+                        retry_delay = .2
                     if self._stop.is_set():
                         break
                     try:
@@ -212,12 +214,14 @@ class CMDServer:
                         log.warning("CMDServer pipe error: %s", exc)
                         self._close_handle(handle)
                         handle = None
-                        time.sleep(0.2)
+                        self._stop.wait(retry_delay)
+                        retry_delay = min(5., retry_delay * 2)
                 except Exception:
                     log.exception("CMDServer unexpected error")
                     self._close_handle(handle)
                     handle = None
-                    time.sleep(0.5)
+                    self._stop.wait(retry_delay)
+                    retry_delay = min(5., retry_delay * 2)
                 finally:
                     if handle is not None:
                         try:

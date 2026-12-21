@@ -31,7 +31,7 @@ def test_status_reports_policy_and_daemon_process():
     assert "SAC:" in text or "Smart App Control:" in text
 
 
-def test_task_state_uses_system_schtasks_path_without_bare_command(monkeypatch):
+def test_task_state_uses_system_schtasks_path_without_bare_command(monkeypatch, tmp_path):
     import mg_status
 
     called = {}
@@ -41,8 +41,13 @@ def test_task_state_uses_system_schtasks_path_without_bare_command(monkeypatch):
         return type("Proc", (), {"returncode": 0, "stdout": "Status: Ready\n"})()
 
     monkeypatch.setattr(mg_status.subprocess, "run", fake_run)
+    monkeypatch.setattr(mg_status, "_startup_fallback_path", lambda: tmp_path / "legacy.cmd")
     state = mg_status._task_state()
     assert state == "Ready"
+    (tmp_path / "MajestyGuard.lnk").touch()
+    assert "Multiple startup entries" in mg_status._task_state()
+    monkeypatch.setattr(mg_status.subprocess, "run", lambda *a, **kw: type("Proc", (), {"returncode": 1})())
+    assert "Startup shortcut present" in mg_status._task_state()
     assert called["cmd"][0].lower().endswith("schtasks.exe")
     assert ":" in called["cmd"][0]
 

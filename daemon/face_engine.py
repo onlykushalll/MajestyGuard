@@ -408,11 +408,14 @@ class BuffaloModels:
     def get(self, image):
         faces = self.detect(image)
         if len(faces) == 1:
-            points = faces[0].kps
-            if np.shape(points) != (5, 2) or not np.isfinite(points).all():
-                raise ValueError("Invalid face landmarks")
-            self.models["recognition"].get(image, faces[0])
+            self.embed(image, faces[0])
         return faces
+
+    def embed(self, image, face):
+        points = face.kps
+        if np.shape(points) != (5, 2) or not np.isfinite(points).all():
+            raise ValueError("Invalid face landmarks")
+        self.models["recognition"].get(image, face)
 
 
 def _verify_model_pack_tofu(model_dir: str, *, require_models: bool = False) -> bool:
@@ -956,7 +959,8 @@ class FaceEngine:
 
             # ── Face detection ────────────────────────────────────────────
             detect_started = time.perf_counter() if profile else 0.0
-            faces = self._app.get(frame)
+            deferred = isinstance(self._app, BuffaloModels)
+            faces = self._app.detect(frame) if deferred else self._app.get(frame)
             select_started = time.perf_counter() if profile else 0.0
             if profile and not faces:
                 logger.info("[PipelineTiming] preprocessing_ms=%.2f detect_embed_ms=%.2f",
@@ -977,7 +981,12 @@ class FaceEngine:
                 )
 
             # Select one processing candidate, then run liveness only on that face.
-            primary_face, selection_meta = self._select_processing_face(frame, faces)
+            if deferred:
+                primary_face = self._select_primary_face(frame, faces)
+                selection_meta = dict(reason="geometry", sticky_iou=0., predicted_iou=0.,
+                                      candidate_owner_score=0., best_template_index=-1)
+            else:
+                primary_face, selection_meta = self._select_processing_face(frame, faces)
             if primary_face is None:
                 self._break_match_streak()
                 return FrameResult(
@@ -1025,7 +1034,8 @@ class FaceEngine:
                 )
 
             liveness_started = time.perf_counter() if profile else 0.0
-            liveness_score = self._score_liveness(frame, primary_face, liveness_mode=liveness_mode)
+            # Enhancement preserves geometry, not skin texture or pulse colour.
+            liveness_score = self._score_liveness(orig_frame, primary_face, liveness_mode=liveness_mode)
             match_started = time.perf_counter() if profile else 0.0
             replay = self._replay_suspected()
             identical = getattr(self._liveness, "identical_crop", False) is True
@@ -1048,7 +1058,9 @@ class FaceEngine:
             presence_confidence  = 0.0
             fusion_used = False
 
-            if self._enrolled_matrix is not None:
+            if self._enrolled_matrix is not None and (not deferred or liveness_passed):
+                if deferred:
+                    self._app.embed(frame, primary_face)
                 cached_scores = getattr(primary_face, "_cached_identity_scores", None)
                 if cached_scores is not None:
                     best_score, best_template_index, top3_mean = cached_scores

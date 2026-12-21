@@ -125,8 +125,17 @@ def test_paused_shortcut_is_one_shot_and_never_resumes_protection(tmp_path, monk
     assert sup.status() == RuntimeStatus.PAUSED and not sup.controls_locked()
     assert sup._process is None and len(launched) == 1
     assert sup.lock_now() and len(launched) == 2
+    marker = path.parent / "lock_state.txt"
+    marker.write_text("LOCKED\n")
     sup._process.returncode = 5
+    helpers = [object()]
+    monkeypatch.setattr(sup, "_owned_daemon_children", lambda: helpers)
+    assert sup.maintain() == "waiting"
+    assert sup.controls_locked() and sup.status() == RuntimeStatus.DEGRADED
+    assert marker.read_text().strip() == "LOCKED"
+    helpers.clear()
     sup.maintain()
+    assert not sup.controls_locked() and marker.read_text().strip() == "UNLOCKED"
     assert "ended" in sup.control_note().lower() and load_settings(path).paused
     assert sup.status() == RuntimeStatus.PAUSED and len(launched) == 2
 

@@ -160,7 +160,7 @@ def test_detector_only_face_is_described_after_quality_gate():
 
     def describe(frame, candidate):
         assert candidate is face
-        assert calls["live"] == 0
+        assert calls["live"] == 1
         candidate.embedding = raw
         candidate.normed_embedding = raw / np.linalg.norm(raw)
         return raw
@@ -171,6 +171,17 @@ def test_detector_only_face_is_described_after_quality_gate():
     assert not raw.any() and not face.normed_embedding.any()
     assert calls["live"] == 1
     run.release_observation(obs)
+
+
+def test_enrollment_liveness_uses_original_and_rejects_before_embedding():
+    an, _ = make_analyzer([good_face()])
+    raw = FRAME()
+    an.enhance = lambda frame: frame.copy()
+    seen = []
+    an.liveness_score = lambda frame, face: seen.append(frame is raw) or .81
+    an.embed = lambda *_: pytest.fail("Rejected sample reached recognition")
+    assert an.observe(raw, 1., 1).embedding is None
+    assert seen == [True]
 
 
 @pytest.mark.parametrize("box", [(1, 2, 3), (0, 0, float("nan"), 10), (-300, 0, -1, 100)])
@@ -606,7 +617,7 @@ def test_self_test_exercises_pipeline_without_camera_or_ui_loop(monkeypatch):
     seen = {"detect": 0, "liveness": 0, "closed": 0}
 
     def fake_build_analyzer(config):
-        assert config.liveness_threshold == 0.70
+        assert config.liveness_threshold == 0.82
 
         class FakeLiveness:
             def score_fast(self, frame, face):

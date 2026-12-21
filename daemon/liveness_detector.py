@@ -557,6 +557,14 @@ class LivenessDetector:
 
         # Layer 7: ONNX anti-spoof model (if available)
         onnx_score = self._onnx_antispoof_score(roi)
+        # Never average away a near-unanimous negative neural verdict with
+        # unrelated heuristics or a previously live window.
+        if onnx_score is not None and (not np.isfinite(onnx_score) or onnx_score <= 0.01):
+            self._score_history.clear()
+            self._last_smoothed_score = 0.
+            self._last_smoothed_score_time = 0.
+            self._last_layer_breakdown = {"onnx": float(onnx_score) if np.isfinite(onnx_score) else None}
+            return 0.
 
         # Layer 8: Depth estimation from landmark geometry
         depth_score = self._depth_geometry_score(face)

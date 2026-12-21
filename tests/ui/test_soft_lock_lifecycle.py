@@ -109,6 +109,10 @@ def test_windows_request_keeps_screen_guarded_until_observed(monkeypatch, qapp, 
         overlay._windows_lock_retry_at = float("inf")
     assert releases == ([] if accepted else ["recover"])
     assert requests == ([True, "reported"] if accepted else [True])
+    if not accepted:
+        assert not overlay._windows_lock_requested
+        overlay._windows_failure_until = 0.
+        assert overlay._lock_message()[0] != "Lock not confirmed"
     if accepted:
         overlay._use_windows_lock()
         assert requests == [True, "reported"]

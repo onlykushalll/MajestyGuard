@@ -15,6 +15,7 @@ param(
     [string]$OutputDir,
 
     [switch]$CreateInstaller,
+    [ValidateSet("lzma2", "zip")][string]$BundleCompression = "lzma2",
     [switch]$FinalizeExistingBundle,
     [string]$VCRedistDir,
     [ValidatePattern("^[0-9A-Fa-f]{40}$")]
@@ -201,7 +202,7 @@ if ($CreateInstaller) {
         & $PythonPath (Join-Path $Root "tools\render_brand_icon.py") $brandIcon
         if ($LASTEXITCODE -ne 0) { throw "Could not render the installer icon." }
     }
-    & $isccPath "/O$installerDir" "/DBundleRoot=$BundleRoot" "/DBrandIcon=$brandIcon" (Join-Path $PSScriptRoot "MajestyGuard.iss")
+    & $isccPath "/O$installerDir" "/DBundleCompression=$BundleCompression" "/DBundleRoot=$BundleRoot" "/DBrandIcon=$brandIcon" (Join-Path $PSScriptRoot "MajestyGuard.iss")
     if ($LASTEXITCODE -ne 0) {
         throw "Inno Setup failed with exit code $LASTEXITCODE."
     }

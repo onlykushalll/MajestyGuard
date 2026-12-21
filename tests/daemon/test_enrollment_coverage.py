@@ -499,7 +499,8 @@ def test_candidate_embedding_buffer_is_copied_not_aliased(rig):
 def test_default_liveness_threshold_and_nan_guards(rig):
     import enrollment_pose as ep
 
-    assert ec.CoverageConfig().liveness_threshold == 0.70
+    assert ec.CoverageConfig().liveness_threshold == 0.82
+    assert rig.frame(0.0, 0.0, live=0.81).reason == "liveness"
     assert rig.frame(0.0, 0.0, det=float("nan")).reason == "detection"
     assert rig.frame(0.0, 0.0, quality=float("nan")).reason == "quality"
     assert rig.frame(0.0, 0.0, live=float("nan")).reason == "liveness"

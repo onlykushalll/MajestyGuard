@@ -70,6 +70,17 @@ def test_manual_lock_hotkey_registers_without_repeat_and_unregisters():
     assert events == [SessionEvent.MANUAL_PRIVACY_LOCK]
 
 
+def test_suspend_and_resume_invalidate_inflight_observations():
+    import session_monitor as sm
+
+    events = []
+    monitor = SessionMonitor(events.append)
+    for signal in (sm.PBT_APMSUSPEND, sm.PBT_APMRESUMEAUTOMATIC):
+        assert monitor._wnd_proc(1, sm.WM_POWERBROADCAST, signal, 0) == 1
+    assert events == [SessionEvent.SYSTEM_SUSPEND, SessionEvent.SYSTEM_RESUME]
+    assert monitor.desktop_interruptions == 2
+
+
 def test_monitor_without_shortcut_does_not_reserve_the_keys():
     monitor = SessionMonitor(lambda _: None)
     monitor._register_manual_lock_hotkey(object())

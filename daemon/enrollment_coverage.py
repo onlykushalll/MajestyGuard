@@ -223,7 +223,7 @@ class CoverageConfig:
 
     min_det: float = 0.70
     min_quality: float = 0.62
-    liveness_threshold: float = 0.70    # never lower than the enrollment floor
+    liveness_threshold: float = 0.82    # continuous enrollment uses the fast scorer
     min_identity_cos: float = 0.35      # vs. the calibrated baseline identity
 
     dwell_s: float = 0.20

@@ -133,7 +133,7 @@ class Supervisor:
         if self._resume_after_enrollment and not self.enrollment_running():
             return RuntimeStatus.STARTING
         if self._manual_once:
-            return RuntimeStatus.PAUSED
+            return RuntimeStatus.DEGRADED if self._waiting_for_children else RuntimeStatus.PAUSED
         if self._process is None:
             if self._orphan_state() == process_identity.LIVE:
                 return RuntimeStatus.RUNNING  # a daemon from before this Control Center started
@@ -179,6 +179,9 @@ class Supervisor:
 
     def model_reading(self) -> Optional[str]:
         return self._worker_report("models", ("ready", "parked", "warming", "unavailable"))
+
+    def lock_mode_reading(self) -> Optional[str]:
+        return self._worker_report("lock_mode", ("overlay", "windows", "guarded"))
 
     def _worker_report(self, name, accepted):
         if not self._startup_token or self._process is None or self._process.poll() is not None:
@@ -275,6 +278,16 @@ class Supervisor:
         if self._manual_once and process is not None:
             code = process.poll()
             if code is not None:
+                # A visible helper may still own Windows recovery. Keep the
+                # dead parent record until its complete process tree is gone.
+                try:
+                    self._waiting_for_children = bool(self._owned_daemon_children())
+                except psutil.Error:
+                    self._waiting_for_children = True
+                if self._waiting_for_children or self._control_worker()[0] != process_identity.STALE:
+                    self._waiting_for_children = True
+                    return "waiting"
+                self._clear_lock_state()
                 self._manual_once = False
                 self._process = None
                 self._startup_token = ""

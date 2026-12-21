@@ -1905,6 +1905,13 @@ def test_lock_mode_indicator_reports_unknown_when_running_and_tracks_states(qapp
     assert view._protection_lock_mode.text() == expected
     assert view._quick.lock_mode.text() == expected
     assert view._readiness_values["Lock mode"].text() == expected
+    with monkeypatch.context() as active:
+        active.setattr(sup, "lock_mode_reading", lambda: "windows", raising=False)
+        view.refresh()
+        assert view._quick.lock_mode.text() == "Current: Windows sign-in"
+        active.setattr(sup, "lock_mode_reading", lambda: "overlay")
+        view.refresh()
+        assert view._overview_lock_mode.text() == "Current: Privacy overlay · Next start: Windows sign-in"
 
     # Changing destination while running flags a pending restart without claiming live active mode.
     view._lock_destination.button(2).click()

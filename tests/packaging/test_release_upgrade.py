@@ -1,7 +1,7 @@
 """Opt-in private binary check. Use a disposable VM with a local MGReleaseTest user.
 
-Set MG_TEST_SIGNED_UPGRADE=1 in the guest. For the latest release (0.1.18) set
-paths MG_SETUP_0117, MG_UPDATE_0117_TO_0118 and MG_SETUP_0118.
+Set MG_TEST_SIGNED_UPGRADE=1 in the guest. For the latest release (0.1.19) set
+paths MG_SETUP_0118, MG_UPDATE_0118_TO_0119 and MG_SETUP_0119.
 For older MG_TEST_SIGNED_TARGET values use the matching base and target pair in
 _BASES / _TARGETS (for example 0.1.16 via MG_SETUP_0114, MG_UPDATE_0114_TO_0115,
 MG_UPDATE_0115_TO_0116, MG_SETUP_0116; or 0.1.10..0.1.13 via MG_SETUP_019).
@@ -20,7 +20,7 @@ import sys
 import pytest
 
 
-DEFAULT_TARGET = "0.1.18"
+DEFAULT_TARGET = "0.1.19"
 ALLOWED_VM_MODELS = frozenset({
     ("Microsoft Corporation", "Virtual Machine"),
     ("innotek GmbH", "VirtualBox"),
@@ -39,8 +39,13 @@ _BASES = {
     "0.1.14": ("MG_SETUP_0114", "8b754720442a2439c63d749bc667a964c96f66b7793fc31f1431e2be8948a1f2"),
     "0.1.15": ("MG_UPDATE_0114_TO_0115", "98875f8a0962ba4535e995761545428c092defefa396b0107a586b1f3ad479d3"),
     "0.1.17": ("MG_SETUP_0117", "e38dbad6ae696b605d7a2efde4f39196bc522f6f7cbec5094393500e6e2e7411"),
+    "0.1.18": ("MG_SETUP_0118", "a8eaf1a4f7d68ea067958eccf8f5ed997c273122d9fa0e8167d74393e5ec77db"),
 }
 _TARGETS = {
+    "0.1.19": (
+        ("MG_UPDATE_0118_TO_0119", "11864e291e0322c9b5fa207b8b7e50038f790f0102f243ea719d3c7923bbe769"),
+        ("MG_SETUP_0119", "94aae6b926d27450bd9cb3b9a7f25108c1875d564ae0fe5eb1bfbd61d9fad93a"),
+    ),
     "0.1.10": (
         ("MG_UPDATE_019_TO_0110", "d34cf24374e75b0e1f86b1ada9497d557d0d8224f5b08583cf0ab9f2e066fb53"),
         ("MG_SETUP_0110", "8a7f01375c4c0de5c288ebcb2c4af4964831c4b909f1c38af4582424d431eaa7"),
@@ -73,6 +78,7 @@ _PREREQUISITE_CHAINS = {
     "0.1.13": ("0.1.9",),
     "0.1.16": ("0.1.14", "0.1.15"),
     "0.1.18": ("0.1.17",),
+    "0.1.19": ("0.1.18",),
 }
 
 
@@ -236,6 +242,7 @@ def inspect_authenticode_signature(path: Path, *, runner=None) -> dict[str, str 
         raise RuntimeError("Authenticode inspection requires Windows")
     ps = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
     script = (
+        "$ErrorActionPreference = 'Stop'; "
         "$sig = Get-AuthenticodeSignature -LiteralPath $env:MG_SIG_PATH -ErrorAction Stop; "
         "[PSCustomObject]@{"
         "Status=[string]$sig.Status;"
@@ -246,7 +253,9 @@ def inspect_authenticode_signature(path: Path, *, runner=None) -> dict[str, str 
     if runner is None:
         raw = subprocess.check_output(
             [str(ps), "-NoProfile", "-NonInteractive", "-Command", script],
-            env=dict(os.environ, MG_SIG_PATH=str(path)),
+            # Windows PowerShell cannot import the PowerShell 7 security module.
+            env=dict(os.environ, MG_SIG_PATH=str(path), PSModulePath=str(ps.parent / "Modules")),
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             text=True,
             timeout=60,
         )

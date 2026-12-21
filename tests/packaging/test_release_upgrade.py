@@ -138,6 +138,7 @@ def validate_target_version(
     chain = tuple(chains[target])
     if not chain:
         raise ValueError(f"Missing prerequisite chain for target: {target!r}")
+    validate_upgrade_order((*chain, target))
     for version in chain:
         if version not in bases:
             raise ValueError(f"Missing base artifact definition for prerequisite {version!r}")
@@ -147,7 +148,6 @@ def validate_target_version(
         raise ValueError(f"Expected (update, full) artifact pair for target {target!r}")
     for entry in target_entries:
         _validate_artifact_entry(entry, label=f"target {target}")
-    validate_upgrade_order((*chain, target))
     return target
 
 

@@ -220,6 +220,10 @@ def test_non_monotonic_chain_config_is_rejected():
     with pytest.raises(ValueError, match="Invalid upgrade order"):
         harness.validate_target_version("0.1.16", chains=downgrade_chains)
 
+    missing_base_chains = dict(harness._PREREQUISITE_CHAINS, **{"0.1.18": ("0.1.16",)})
+    with pytest.raises(ValueError, match="Missing base artifact definition"):
+        harness.validate_target_version("0.1.18", chains=missing_base_chains)
+
 
 def test_checked_artifacts_rejects_missing_env_vars_missing_files_dirs_and_wrong_hashes(tmp_path):
     specs = harness.artifact_specs("0.1.18")

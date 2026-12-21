@@ -1,25 +1,44 @@
 """Opt-in private binary check. Use a disposable VM with a local MGReleaseTest user.
 
-Set MG_TEST_SIGNED_UPGRADE=1 in the guest. For the latest release set paths
-MG_SETUP_0114, MG_UPDATE_0114_TO_0115, MG_UPDATE_0115_TO_0116 and MG_SETUP_0116.
-For an older MG_TEST_SIGNED_TARGET use MG_SETUP_019 and its pair in _TARGETS.
+Set MG_TEST_SIGNED_UPGRADE=1 in the guest. For the latest release (0.1.18) set
+paths MG_SETUP_0117, MG_UPDATE_0117_TO_0118 and MG_SETUP_0118.
+For older MG_TEST_SIGNED_TARGET values use the matching base and target pair in
+_BASES / _TARGETS (for example 0.1.16 via MG_SETUP_0114, MG_UPDATE_0114_TO_0115,
+MG_UPDATE_0115_TO_0116, MG_SETUP_0116; or 0.1.10..0.1.13 via MG_SETUP_019).
 There is no download, elevation, startup opt-in, or application launch.
 """
+from collections.abc import Mapping, Sequence
 import ctypes
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 
 import pytest
 
 
+DEFAULT_TARGET = "0.1.18"
+ALLOWED_VM_MODELS = frozenset({
+    ("Microsoft Corporation", "Virtual Machine"),
+    ("innotek GmbH", "VirtualBox"),
+    ("Oracle Corporation", "VirtualBox"),
+    ("VMware, Inc.", "VMware Virtual Platform"),
+})
+EXPECTED_SIGNER_SUBJECT = "CN=MajestyGuard"
+EXPECTED_SIGNER_THUMBPRINT = "4849307CEB1E5A7FF6018269FA54A8324C44A882"
+
+_VERSION_RE = re.compile(r"^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_THUMBPRINT_RE = re.compile(r"^[0-9A-Fa-f]{40}$")
+
 _BASES = {
     "0.1.9": ("MG_SETUP_019", "7dd5f01c976601b1f0a4f5a96756ba37ec0811e06f6b164b70b4952b819ce986"),
     "0.1.14": ("MG_SETUP_0114", "8b754720442a2439c63d749bc667a964c96f66b7793fc31f1431e2be8948a1f2"),
     "0.1.15": ("MG_UPDATE_0114_TO_0115", "98875f8a0962ba4535e995761545428c092defefa396b0107a586b1f3ad479d3"),
+    "0.1.17": ("MG_SETUP_0117", "e38dbad6ae696b605d7a2efde4f39196bc522f6f7cbec5094393500e6e2e7411"),
 }
 _TARGETS = {
     "0.1.10": (
@@ -42,44 +61,326 @@ _TARGETS = {
         ("MG_UPDATE_0115_TO_0116", "095b2f157eca3c16e12e1d4136f5087df6bc1125c77af848f941c6b828824ade"),
         ("MG_SETUP_0116", "c810196df7e92b780a21e1ede113ff0b3f057326bd744064b66a6bece3d67922"),
     ),
+    "0.1.18": (
+        ("MG_UPDATE_0117_TO_0118", "cde05ad87bf9ad0ebb17f6619e3c84b477673163c17c49fdd06ff114accf669c"),
+        ("MG_SETUP_0118", "a8eaf1a4f7d68ea067958eccf8f5ed997c273122d9fa0e8167d74393e5ec77db"),
+    ),
+}
+_PREREQUISITE_CHAINS = {
+    "0.1.10": ("0.1.9",),
+    "0.1.11": ("0.1.9",),
+    "0.1.12": ("0.1.9",),
+    "0.1.13": ("0.1.9",),
+    "0.1.16": ("0.1.14", "0.1.15"),
+    "0.1.18": ("0.1.17",),
 }
 
 
-def _prerequisites(target):
-    # 0.1.15 shipped as an incremental update, not a standalone installer.
-    return ("0.1.14", "0.1.15") if target == "0.1.16" else ("0.1.9",)
+def parse_version(version: str) -> tuple[int, int, int]:
+    """Parse a strict X.Y.Z release version tuple."""
+    if not isinstance(version, str) or not _VERSION_RE.fullmatch(version):
+        raise ValueError(f"Invalid release version: {version!r}")
+    major, minor, patch = version.split(".")
+    return int(major), int(minor), int(patch)
 
 
-def checked_artifacts(target, env):
+def validate_upgrade_order(sequence: Sequence[str]) -> tuple[str, ...]:
+    """Verify a release chain is strictly increasing without downgrades or repeats."""
+    if len(sequence) < 2:
+        raise ValueError("Upgrade sequence must include at least a base and target version")
+    parsed = [parse_version(item) for item in sequence]
+    for prev_ver, next_ver, prev_parsed, next_parsed in zip(
+        sequence, sequence[1:], parsed, parsed[1:], strict=False
+    ):
+        if prev_parsed >= next_parsed:
+            raise ValueError(f"Invalid upgrade order: {prev_ver!r} -> {next_ver!r}")
+    return tuple(sequence)
+
+
+def validate_installed_version(observed: str, expected: str) -> str:
+    """Ensure the observed installed DisplayVersion matches the expected version."""
+    parse_version(expected)
+    if not isinstance(observed, str) or not _VERSION_RE.fullmatch(observed) or observed != expected:
+        raise ValueError(f"Mismatched installed version: expected {expected!r}, got {observed!r}")
+    return observed
+
+
+def validate_update_transition(installed_version: str | None, patch_from_version: str, target_version: str) -> None:
+    """Check whether an incremental update from patch_from_version to target_version may apply."""
+    validate_upgrade_order((patch_from_version, target_version))
+    if not installed_version:
+        raise ValueError(f"Incremental update from {patch_from_version} requires an existing installation")
+    validate_installed_version(installed_version, patch_from_version)
+
+
+def _validate_artifact_entry(entry: object, *, label: str) -> tuple[str, str]:
+    if not isinstance(entry, tuple | list) or len(entry) != 2:
+        raise ValueError(f"Malformed artifact specification for {label}")
+    variable, digest = entry
+    if not isinstance(variable, str) or not variable.strip():
+        raise ValueError(f"Missing artifact environment variable name for {label}")
+    if not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest):
+        raise ValueError(f"Missing or invalid configured SHA-256 digest for {variable}")
+    return variable, digest
+
+
+def validate_target_version(
+    target: str,
+    *,
+    bases: Mapping[str, tuple[str, str]] = _BASES,
+    targets: Mapping[str, Sequence[tuple[str, str]]] = _TARGETS,
+    chains: Mapping[str, Sequence[str]] = _PREREQUISITE_CHAINS,
+) -> str:
+    """Validate that target is a configured upgrade destination with a monotonic chain."""
+    parse_version(target)
+    if target not in targets or target not in chains:
+        raise ValueError(f"Unsupported release target: {target!r}")
+    chain = tuple(chains[target])
+    if not chain:
+        raise ValueError(f"Missing prerequisite chain for target: {target!r}")
+    validate_upgrade_order((*chain, target))
+    for version in chain:
+        if version not in bases:
+            raise ValueError(f"Missing base artifact definition for prerequisite {version!r}")
+        _validate_artifact_entry(bases[version], label=f"base {version}")
+    target_entries = targets[target]
+    if len(target_entries) != 2:
+        raise ValueError(f"Expected (update, full) artifact pair for target {target!r}")
+    for entry in target_entries:
+        _validate_artifact_entry(entry, label=f"target {target}")
+    return target
+
+
+def _prerequisites(
+    target: str,
+    *,
+    bases: Mapping[str, tuple[str, str]] = _BASES,
+    targets: Mapping[str, Sequence[tuple[str, str]]] = _TARGETS,
+    chains: Mapping[str, Sequence[str]] = _PREREQUISITE_CHAINS,
+) -> tuple[str, ...]:
+    validate_target_version(target, bases=bases, targets=targets, chains=chains)
+    return tuple(chains[target])
+
+
+def artifact_specs(
+    target: str,
+    *,
+    bases: Mapping[str, tuple[str, str]] = _BASES,
+    targets: Mapping[str, Sequence[tuple[str, str]]] = _TARGETS,
+    chains: Mapping[str, Sequence[str]] = _PREREQUISITE_CHAINS,
+) -> tuple[tuple[str, str], ...]:
+    """Return ordered (env_var, sha256) pairs required to test an upgrade to target."""
+    prereqs = _prerequisites(target, bases=bases, targets=targets, chains=chains)
+    chain = [tuple(bases[version]) for version in prereqs]
+    target_pair = [tuple(entry) for entry in targets[target]]
+    return tuple((*chain, *target_pair))
+
+
+def select_target(
+    env: Mapping[str, str],
+    *,
+    default_target: str = DEFAULT_TARGET,
+    bases: Mapping[str, tuple[str, str]] = _BASES,
+    targets: Mapping[str, Sequence[tuple[str, str]]] = _TARGETS,
+    chains: Mapping[str, Sequence[str]] = _PREREQUISITE_CHAINS,
+) -> str:
+    """Select and validate MG_TEST_SIGNED_TARGET (defaulting to DEFAULT_TARGET when unset)."""
+    target = env["MG_TEST_SIGNED_TARGET"] if "MG_TEST_SIGNED_TARGET" in env else default_target
+    return validate_target_version(target, bases=bases, targets=targets, chains=chains)
+
+
+def validate_authenticode_signature(
+    signature: Mapping[str, object] | None,
+    *,
+    expected_subject: str = EXPECTED_SIGNER_SUBJECT,
+    expected_thumbprint: str = EXPECTED_SIGNER_THUMBPRINT,
+    require_valid: bool = True,
+    artifact_name: str = "artifact",
+) -> None:
+    """Validate Authenticode status and signer identity metadata without executing a binary."""
+    if not isinstance(expected_subject, str) or not expected_subject.strip():
+        raise ValueError("Configured signer subject must be non-empty")
+    if not isinstance(expected_thumbprint, str) or not _THUMBPRINT_RE.fullmatch(expected_thumbprint):
+        raise ValueError("Configured signer thumbprint must be a 40-character hex SHA-1 digest")
+    if not isinstance(signature, Mapping):
+        raise ValueError(f"Missing Authenticode signature metadata for {artifact_name}")
+
+    status = signature.get("Status", signature.get("status"))
+    signer = signature.get("SignerCertificate", signature.get("signer_certificate"))
+    if isinstance(signer, Mapping):
+        subject = signer.get("Subject", signer.get("subject"))
+        thumbprint = signer.get("Thumbprint", signer.get("thumbprint"))
+    else:
+        subject = signature.get("Subject", signature.get("subject"))
+        thumbprint = signature.get("Thumbprint", signature.get("thumbprint"))
+
+    if require_valid and (not isinstance(status, str) or status.casefold() != "valid"):
+        raise ValueError(f"Untrusted Authenticode status for {artifact_name}: {status!r}")
+    if not isinstance(subject, str) or subject != expected_subject:
+        raise ValueError(
+            f"Unexpected Authenticode signer subject for {artifact_name}: expected {expected_subject!r}, got {subject!r}"
+        )
+    if (
+        not isinstance(thumbprint, str)
+        or not _THUMBPRINT_RE.fullmatch(thumbprint)
+        or thumbprint.upper() != expected_thumbprint.upper()
+    ):
+        raise ValueError(
+            f"Unexpected Authenticode signer thumbprint for {artifact_name}: expected {expected_thumbprint!r}, got {thumbprint!r}"
+        )
+
+
+def inspect_authenticode_signature(path: Path, *, runner=None) -> dict[str, str | None]:
+    """Read PE Authenticode signature metadata via PowerShell without executing the file."""
+    if runner is None and sys.platform != "win32":
+        raise RuntimeError("Authenticode inspection requires Windows")
+    ps = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    script = (
+        "$sig = Get-AuthenticodeSignature -LiteralPath $env:MG_SIG_PATH -ErrorAction Stop; "
+        "[PSCustomObject]@{"
+        "Status=[string]$sig.Status;"
+        "Subject=if($sig.SignerCertificate){$sig.SignerCertificate.Subject}else{$null};"
+        "Thumbprint=if($sig.SignerCertificate){$sig.SignerCertificate.Thumbprint}else{$null}"
+        "} | ConvertTo-Json -Compress"
+    )
+    if runner is None:
+        raw = subprocess.check_output(
+            [str(ps), "-NoProfile", "-NonInteractive", "-Command", script],
+            env=dict(os.environ, MG_SIG_PATH=str(path)),
+            text=True,
+            timeout=60,
+        )
+    else:
+        raw = runner(path)
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Malformed Authenticode inspection output for {path}") from exc
+    if not isinstance(parsed, Mapping):
+        raise ValueError(f"Unexpected Authenticode inspection payload for {path}")
+    return {
+        "Status": parsed.get("Status"),
+        "Subject": parsed.get("Subject"),
+        "Thumbprint": parsed.get("Thumbprint"),
+    }
+
+
+def checked_artifacts(
+    target: str,
+    env: Mapping[str, str],
+    *,
+    bases: Mapping[str, tuple[str, str]] = _BASES,
+    targets: Mapping[str, Sequence[tuple[str, str]]] = _TARGETS,
+    chains: Mapping[str, Sequence[str]] = _PREREQUISITE_CHAINS,
+    signature_inspector=None,
+    expected_subject: str = EXPECTED_SIGNER_SUBJECT,
+    expected_thumbprint: str = EXPECTED_SIGNER_THUMBPRINT,
+    require_valid_signature: bool = True,
+) -> tuple[Path, ...]:
+    """Resolve and verify SHA-256 (and optional Authenticode) for every artifact in target's chain."""
+    specs = artifact_specs(target, bases=bases, targets=targets, chains=chains)
     paths = []
-    chain = [_BASES[version] for version in _prerequisites(target)]
-    for variable, digest in (*chain, *_TARGETS[target]):
-        path = Path(env[variable]).resolve(strict=True)
+    for variable, digest in specs:
+        raw_path = env.get(variable)
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            raise ValueError(f"Missing artifact path environment variable: {variable}")
+        path = Path(raw_path).resolve(strict=True)
+        if not path.is_file():
+            raise FileNotFoundError(f"Artifact path is not a file: {path}")
         with path.open("rb") as file:
-            assert hashlib.file_digest(file, "sha256").hexdigest() == digest, f"Wrong artifact: {variable}"
+            actual_digest = hashlib.file_digest(file, "sha256").hexdigest()
+        if actual_digest != digest:
+            raise ValueError(f"Wrong artifact: {variable} (expected {digest}, got {actual_digest})")
+        if signature_inspector is not None:
+            signature = signature_inspector(path)
+            validate_authenticode_signature(
+                signature,
+                expected_subject=expected_subject,
+                expected_thumbprint=expected_thumbprint,
+                require_valid=require_valid_signature,
+                artifact_name=variable,
+            )
         paths.append(path)
     return tuple(paths)
 
 
-@pytest.mark.skipif(sys.platform != "win32" or os.getenv("MG_TEST_SIGNED_UPGRADE") != "1",
+def is_signed_upgrade_enabled(env: Mapping[str, str] | None = None, *, platform: str | None = None) -> bool:
+    """Return True only on Windows when MG_TEST_SIGNED_UPGRADE=1 is explicitly opted in."""
+    resolved_env = os.environ if env is None else env
+    resolved_platform = sys.platform if platform is None else platform
+    return resolved_platform == "win32" and resolved_env.get("MG_TEST_SIGNED_UPGRADE") == "1"
+
+
+def query_vm_identity(*, runner=None) -> Mapping[str, object]:
+    """Query Win32_ComputerSystem Manufacturer and Model via PowerShell."""
+    ps = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    command = [
+        str(ps),
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "Get-CimInstance Win32_ComputerSystem -ErrorAction Stop | "
+        "Select-Object Manufacturer,Model | ConvertTo-Json -Compress",
+    ]
+    run = subprocess.check_output if runner is None else runner
+    raw = run(command, text=True, timeout=30)
+    try:
+        guest = json.loads(raw)
+    except (TypeError, json.JSONDecodeError) as exc:
+        raise RuntimeError("Could not parse virtual machine identity response") from exc
+    if not isinstance(guest, Mapping):
+        raise RuntimeError("Unexpected virtual machine identity payload")
+    return guest
+
+
+def ensure_isolated_release_guest(
+    *,
+    env: Mapping[str, str] | None = None,
+    platform: str | None = None,
+    username_probe=None,
+    admin_probe=None,
+    vm_probe=None,
+) -> tuple[str, tuple[str, str]]:
+    """Refuse to run installer upgrades outside the opted-in non-admin mgreleasetest VM."""
+    resolved_env = os.environ if env is None else env
+    resolved_platform = sys.platform if platform is None else platform
+    if resolved_platform != "win32":
+        raise RuntimeError("Private release upgrade tests require Windows")
+    if resolved_env.get("MG_TEST_SIGNED_UPGRADE") != "1":
+        raise RuntimeError("MG_TEST_SIGNED_UPGRADE=1 is required to run private release upgrade tests")
+
+    get_user = os.getlogin if username_probe is None else username_probe
+    try:
+        username = get_user()
+    except OSError as exc:
+        raise RuntimeError("Could not determine active Windows session user") from exc
+    if not isinstance(username, str) or username.casefold() != "mgreleasetest":
+        raise RuntimeError(f"Refusing to install under user {username!r}; expected 'mgreleasetest'")
+
+    check_admin = (lambda: bool(ctypes.windll.shell32.IsUserAnAdmin())) if admin_probe is None else admin_probe
+    if check_admin():
+        raise RuntimeError("Refusing to install with administrator privileges")
+
+    get_vm = query_vm_identity if vm_probe is None else vm_probe
+    guest = get_vm()
+    if not isinstance(guest, Mapping):
+        raise RuntimeError("Could not determine virtual machine computer system identity")
+    identity = (guest.get("Manufacturer"), guest.get("Model"))
+    if identity not in ALLOWED_VM_MODELS:
+        raise RuntimeError(f"Refusing to install outside a recognized virtual machine: {identity!r}")
+    return username, identity
+
+
+@pytest.mark.skipif(not is_signed_upgrade_enabled(),
                     reason="needs private artifacts and an opted-in disposable Windows guest")
 def test_exact_private_release_upgrade():
     from ctypes import wintypes
     import winreg
 
-    assert os.getlogin().casefold() == "mgreleasetest" and not ctypes.windll.shell32.IsUserAnAdmin()
-    ps = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-    raw = subprocess.check_output([str(ps), "-NoProfile", "-NonInteractive", "-Command",
-                                   "Get-CimInstance Win32_ComputerSystem -ErrorAction Stop | "
-                                   "Select-Object Manufacturer,Model | ConvertTo-Json -Compress"],
-                                  text=True, timeout=30)
-    guest = json.loads(raw)
-    assert (guest["Manufacturer"], guest["Model"]) in {
-        ("Microsoft Corporation", "Virtual Machine"), ("innotek GmbH", "VirtualBox"),
-        ("Oracle Corporation", "VirtualBox"), ("VMware, Inc.", "VMware Virtual Platform"),
-    }, "Refusing to install outside a recognized virtual machine"
-    target = os.environ.get("MG_TEST_SIGNED_TARGET", "0.1.16")
-    *prerequisites, update, full = checked_artifacts(target, os.environ)
+    ensure_isolated_release_guest()
+    target = select_target(os.environ)
+    inspector = inspect_authenticode_signature if os.getenv("MG_TEST_VERIFY_AUTHENTICODE") == "1" else None
+    *prerequisites, update, full = checked_artifacts(target, os.environ, signature_inspector=inspector)
 
     local = Path(os.environ["LOCALAPPDATA"])
     programs = Path(os.environ["APPDATA"]) / "Microsoft/Windows/Start Menu/Programs"
@@ -99,7 +400,7 @@ def test_exact_private_release_upgrade():
     def install(setup, version):
         subprocess.run([str(setup), "/SP-", *silent], check=True, timeout=900)
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as handle:
-            assert winreg.QueryValueEx(handle, "DisplayVersion")[0] == version
+            validate_installed_version(winreg.QueryValueEx(handle, "DisplayVersion")[0], version)
         assert shortcut.is_file() and not startup.exists()
         for name in names:
             assert (folder / name / (name + ".exe")).is_file()

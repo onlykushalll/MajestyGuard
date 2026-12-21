@@ -52,6 +52,30 @@ def test_island_never_takes_focus_and_only_lock_actions_accept_pointer(qapp):
         w.close()
 
 
+def test_manual_lock_first_show_has_final_input_style_and_transparent_corners(qapp, monkeypatch):
+    from PyQt6.QtCore import Qt
+    w = island.IslandWidget(on_verify_requested=lambda _: None)
+    initial_flags = []
+    show = w.show
+
+    def observe_show():
+        handle = w.windowHandle()
+        initial_flags.append(handle.flags() if handle else w.windowFlags())
+        show()
+
+    monkeypatch.setattr(w, "show", observe_show)
+    try:
+        w.apply_state(get_state("locked_passive", detail="manual_lock"))
+        assert len(initial_flags) == 1
+        assert not initial_flags[0] & Qt.WindowType.WindowTransparentForInput
+        image = w.grab().toImage()
+        assert image.pixelColor(0, 0).alpha() == 0
+        assert image.pixelColor(image.width()-1, image.height()-1).alpha() == 0
+    finally:
+        w.apply_state(get_state("idle"))
+        w.close()
+
+
 def test_orb_particle_seed_values_in_expected_ranges():
     for i in range(12):
         angle_offset, radius_frac, size_frac = island._orb_particle_seed(i)

@@ -208,7 +208,7 @@ class ControlCenter(QMainWindow):
         self._supervisor = supervisor
         self._settings_path = Path(settings_path)
         self._appearance = QSettings(str(self._settings_path.with_name("appearance.ini")), QSettings.Format.IniFormat)
-        self._pin = AccessPin(self._appearance)
+        self._pin = AccessPin(self._appearance, audit=getattr(supervisor, "record_pin_event", None))
         self._app_lock_enabled = self._pin.configured or self._appearance.value("appAccessLock", False, type=bool)
         self._app_access_granted = False
         self._access_until = 0.0
@@ -1367,7 +1367,7 @@ class ControlCenter(QMainWindow):
         self._event_kind.setAccessibleName("Event type")
         for title, prefixes in (("All events", ()), ("Face checks", ("verify_", "face_", "unlock_face")),
                                 ("Locks", ("soft_lock", "windows_lock")), ("Camera", ("camera_",)),
-                                ("Enrollment", ("enroll_", "gallery_")), ("Protection", ("control_", "daemon_"))):
+                                ("Enrollment", ("enroll_", "gallery_")), ("Protection", ("control_", "daemon_", "pin_"))):
             self._event_kind.addItem(title, prefixes)
         self._event_kind.currentIndexChanged.connect(self._filter_activity)
         self._alerts_only = QPushButton("Warnings only", card)

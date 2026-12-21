@@ -9,6 +9,40 @@ from model_standby import ModelStandby
 @pytest.fixture(autouse=True)
 def normal_budget(monkeypatch):
     monkeypatch.setattr(model_standby, "_free_mib", lambda: 4096)
+    monkeypatch.setattr(model_standby, "_low_battery", lambda: False)
+
+
+def test_low_battery_skips_speculation_but_never_delays_demand(monkeypatch):
+    samples = []
+    monkeypatch.setattr(model_standby, "_low_battery", lambda: samples.append(True) or True)
+    engine = Engine()
+    models = ModelStandby(engine, now=0)
+    models.idle(remaining=40, now=20)
+    assert models.parked
+    for second in range(54, 60):
+        models.idle(remaining=60 - second, now=second)
+        assert models.require(now=second, speculative=True) == "parked"
+    assert not engine.loads and len(samples) == 1
+    engine.resume.set()
+    assert models.require(now=60) == "warming"
+    models._thread.join(1)
+    assert models.require(now=61) == "ready"
+    assert engine.loads == engine.installs == 1
+
+
+def test_power_return_allows_prewarm_again(monkeypatch):
+    on_low_battery = True
+    monkeypatch.setattr(model_standby, "_low_battery", lambda: on_low_battery)
+    engine = Engine()
+    models = ModelStandby(engine, now=0)
+    models.idle(remaining=45, now=15)
+    models.idle(remaining=5, now=55)
+    assert models._thread is None
+    on_low_battery = False
+    engine.resume.set()
+    models.idle(remaining=5, now=115)
+    models._thread.join(1)
+    assert models.require(now=116) == "ready"
 
 
 def test_low_memory_releases_early_does_not_thrash_and_keeps_demand_load(monkeypatch):

@@ -84,7 +84,11 @@ def test_manual_lock_load_failure_keeps_recovery_and_bounds_retry(monkeypatch):
     daemon._stop.is_set.return_value = False
     daemon._pending_session_count.return_value = 0
     daemon._windows_lock_exit_pending = False
+    existing_hold = daemon_main.time.monotonic() + 90
+    daemon._verify_cooldown_until = existing_hold
     assert not MajestyGuardDaemon._ensure_inference_ready(daemon)
+    assert daemon._verify_cooldown_until == existing_hold
+    daemon._on_verify_inconclusive.assert_not_called()
     daemon._load_cv_engine.assert_called_once()
     daemon._boot_retry_at = 0.
     daemon._load_cv_engine.side_effect = lambda: setattr(daemon, "face_eng", Mock())

@@ -229,7 +229,10 @@ class IslandWidget(QWidget):
         interactive = state_name in _VERIFY_REQUEST_STATES and self._on_verify_requested is not None
         handle = self.windowHandle()
         flag = Qt.WindowType.WindowTransparentForInput
-        if handle is not None and bool(handle.flags() & flag) == interactive:
+        if self.isHidden():
+            # Give the first native frame its final style before Windows shows it.
+            self.setWindowFlag(flag, not interactive)
+        elif handle is not None and bool(handle.flags() & flag) == interactive:
             # Change the native flag in-place. QWidget.setWindowFlag would hide
             # the visible pill and restart the transition on Windows.
             handle.setFlag(flag, not interactive)
@@ -495,10 +498,11 @@ class IslandWidget(QWidget):
         else:
             self._anim_morph_active = True
             
+        self._route_pointer(state.name)
         if self.isHidden():
             self._update_mask()
             self.show()
-        self._route_pointer(state.name)
+            self.repaint()
         self._start_animation_timer()
 
     def _apply_deferred_scan_result(self) -> None:
@@ -1623,7 +1627,8 @@ class IslandWidget(QWidget):
             self._paint_lock_line(painter, rect, state, "pair", state.label, hint, key)
             return
         if state.models_unavailable:
-            self._paint_lock_line(painter, rect, state, "shield", state.label, "Retry or use Windows", "Space")
+            hint, key = ("Waiting to retry", "") if state.retry_seconds else ("Retry or use Windows", "Space")
+            self._paint_lock_line(painter, rect, state, "shield", state.label, hint, key)
             return
         symbol, hint, key = {
             "social_lock": ("shield", "Owner verification required", "Space"),

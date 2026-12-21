@@ -2,6 +2,19 @@
 from ipc_server import IPCServer
 
 
+def test_ui_publication_uses_worker_epoch_and_rejects_late_state():
+    epoch = 4
+    server = IPCServer(generation_source=lambda: epoch)
+    server.broadcast_state("active")
+    assert server.get_state()["generation"] == 4
+    epoch += 1
+    server.broadcast_state("locked_passive", detail="manual_lock")
+    locked = server.get_state()
+    assert locked["generation"] == 5
+    server.broadcast_state("active", generation=4)
+    assert server.get_state() == locked
+
+
 def test_ipc_server_accepts_verify_failed_state():
     """verify_failed must be in VALID_STATES so SoftLock failure/cooldown
     feedback is not silently dropped by IPCServer.broadcast_state."""

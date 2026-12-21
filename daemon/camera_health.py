@@ -15,6 +15,7 @@ Center and diagnostics show the same picture without touching the camera.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -176,10 +177,14 @@ def windows_camera_privacy_blocked(executable: Optional[str] = None) -> Optional
 
 
 def frame_signature(frame) -> Optional[int]:
-    """Cheap fingerprint of a frame for frozen-buffer detection."""
+    """Compare complete camera buffers without retaining a second image."""
     try:
-        return hash(frame[::40, ::40].tobytes())
-    except Exception:
+        view = memoryview(frame)
+        if not view.nbytes:
+            return None
+        digest = hashlib.sha256(view if view.c_contiguous else view.tobytes()).digest()
+        return hash((view.shape, digest))
+    except (BufferError, TypeError, ValueError, MemoryError):
         return None
 
 
@@ -220,6 +225,9 @@ class CameraHealth:
         self._black_run = 0
         self._frozen_run = 0
         self._last_signature: Optional[int] = None
+        self._stream_failures = 0
+        self._changing_frames = 0
+        self._unchanged_since = None
 
     # ------------------------------------------------------------ events
     def record_open_success(self, backend: Optional[str] = None) -> None:
@@ -232,6 +240,8 @@ class CameraHealth:
         self._black_run = 0
         self._frozen_run = 0
         self._last_signature = None
+        self._changing_frames = 0
+        self._unchanged_since = None
         self._next_retry_at = 0.0
         if backend:
             self.last_backend = backend
@@ -253,6 +263,7 @@ class CameraHealth:
 
     def record_no_frames(self) -> CameraFault:
         """The camera opened but stopped producing frames (threshold reached)."""
+        self._stream_failures += 1
         self.consecutive_open_failures += 1
         self.consecutive_read_failures = 0
         self.fault = CameraFault.NO_FRAMES
@@ -268,12 +279,26 @@ class CameraHealth:
             self._black_run = 0
         if signature is not None and signature == self._last_signature:
             self._frozen_run += 1
+            self._changing_frames = 0
         else:
             self._frozen_run = 0
+            self._unchanged_since = self._clock()
+            if signature is not None and self._last_signature is not None:
+                self._changing_frames += 1
+                if self._changing_frames >= 4:
+                    self._stream_failures = 0
+            else:
+                self._changing_frames = 0
         self._last_signature = signature
 
-        if self._frozen_run >= self._frozen_frames_limit:
+        # A frozen full buffer is a capture fault, not a judgment about a
+        # similar-looking face. Allow short bursts of buffered driver reads.
+        stalled = (self._black_run == 0 and self._frozen_run >= 3
+                   and self._unchanged_since is not None
+                   and self._clock() - self._unchanged_since >= .4)
+        if stalled or self._frozen_run >= self._frozen_frames_limit:
             if self.fault is not CameraFault.FROZEN_FRAMES:
+                self._stream_failures += 1
                 self._note("identical frames: driver looks hung")
             self.fault = CameraFault.FROZEN_FRAMES
             self._frozen_run = 0
@@ -301,6 +326,13 @@ class CameraHealth:
 
     def backends(self) -> List[str]:
         """Backend order for the next open. MSMF joins after repeated failures."""
+        if self._stream_failures and self.last_backend:
+            # Opening a device alone does not prove that it can stream.
+            order = [BACKEND_DSHOW, BACKEND_MSMF, BACKEND_ANY]
+            if self.last_backend in order:
+                order.remove(self.last_backend)
+                order.append(self.last_backend)
+            return order
         order = [BACKEND_DSHOW, BACKEND_ANY]
         if self.consecutive_open_failures >= 2:
             order.append(BACKEND_MSMF)
@@ -363,7 +395,7 @@ class CameraHealth:
 
     # ----------------------------------------------------------- internals
     def _schedule_retry(self) -> None:
-        exponent = max(0, self.consecutive_open_failures - 1)
+        exponent = max(0, self.consecutive_open_failures - 1, self._stream_failures - 1)
         # Stop exponentiating once the retry interval has saturated.
         delay = (self._max_delay_s if exponent >= math.log2(self._max_delay_s / self._base_delay_s)
                  else self._base_delay_s * (2 ** exponent))

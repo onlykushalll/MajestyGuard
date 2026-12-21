@@ -160,6 +160,35 @@ def test_identical_frames_report_a_frozen_driver():
     assert health.fault is CameraFault.FROZEN_FRAMES
 
 
+def test_full_buffer_signature_not_sparse_grid_and_no_pixel_retention():
+    frame = np.zeros((120, 160, 3), dtype=np.uint8)
+    before = frame_signature(frame)
+    frame[41, 41, 2] = 1
+    assert frame_signature(frame) != before
+    assert frame_signature(frame[:, ::2]) == frame_signature(frame[:, ::2].copy())
+
+
+def test_stalled_stream_rotates_backend_until_frames_advance():
+    health, clock = _health()
+    health.record_open_success(BACKEND_DSHOW)
+    for _ in range(5):
+        fault = health.observe_frame(100, 42)
+        clock.now += .2
+    assert fault == CameraFault.FROZEN_FRAMES
+    assert health.backends()[0] == BACKEND_MSMF
+    health.record_open_success(BACKEND_MSMF)
+    for _ in range(5):
+        fault = health.observe_frame(100, 42)
+        clock.now += .2
+    assert fault == CameraFault.FROZEN_FRAMES
+    assert health.seconds_until_retry() > 1
+    assert health.backends()[0] == BACKEND_DSHOW
+    health.record_open_success(BACKEND_DSHOW)
+    for i in range(8):
+        assert health.observe_frame(100, i) == CameraFault.NONE
+    assert health.backends() == [BACKEND_DSHOW, BACKEND_ANY]
+
+
 def test_changing_frames_never_look_frozen():
     health, _ = _health(frozen_frames_limit=3)
 

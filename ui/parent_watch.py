@@ -137,9 +137,15 @@ class OrphanGuard:
             create_time = _probe_create_time(daemon_pid)
         self.daemon_create_time = create_time
 
-    def should_exit(self, overlay_visible: bool) -> bool:
+    @property
+    def owner_gone(self) -> bool:
+        return self._strikes >= self._strikes_needed
+
+    def should_exit(self, overlay_visible: bool, *, session_locked: Optional[bool] = None) -> bool:
         if self.daemon_pid is None:
             return False                      # standalone UI: nothing owns it
+        if self.owner_gone:
+            return not overlay_visible or session_locked is True
         if self._alive is process_alive:
             is_alive = process_alive(self.daemon_pid, expected_create_time=self.daemon_create_time)
         else:
@@ -150,10 +156,10 @@ class OrphanGuard:
         if is_alive:
             self._strikes = 0
             return False
-        if overlay_visible:
-            return False                      # never abandon a lock by exiting
-        self._strikes += 1                    # require consecutive confirmations
-        return self._strikes >= self._strikes_needed
+        self._strikes = min(self._strikes + 1, self._strikes_needed)
+        # A missing worker isn't a successful unlock. A confirmed Windows
+        # session lock, unlike an inaccessible desktop, can take ownership.
+        return self.owner_gone and (not overlay_visible or session_locked is True)
 
 
 QUIT_FLAG_ENV = "MG_UI_QUIT_FLAG"

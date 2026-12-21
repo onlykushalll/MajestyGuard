@@ -367,7 +367,8 @@ class MajestyGuardDaemon:
         self.motion = MotionFilter()
         self.presence = PresenceDetector()
         self.face_eng: Optional[FaceEngine] = None
-        self.ipc = IPCServer(expected_client_pid=self._owned_overlay_pid)
+        self.ipc = IPCServer(expected_client_pid=self._owned_overlay_pid,
+                             generation_source=lambda: self._transition_gate.epoch)
         self.service_ipc: Optional[ServiceIPCServer] = None
         self.command_ipc: Optional[CMDServer] = None
         self._control_server: Optional[ShutdownServer] = None
@@ -1751,11 +1752,16 @@ class MajestyGuardDaemon:
                     or self.state in (State.SYSTEM_LOCKED, State.SHUTTING_DOWN, State.HOSTILE_LOCK)):
                 return False
             self._models_unavailable = True
+            # No face decision was possible. Respect the model loader's backoff
+            # and any existing hold without adding an identity failure.
+            self._verify_cooldown_until = max(
+                getattr(self, "_verify_cooldown_until", 0.0), time.monotonic() + MODEL_RETRY_S)
             if self.state in (State.SOFT_LOCK, State.SOCIAL_LOCK):
                 self._finish_verification_timing("models_unavailable")
-                self._soft_lock_verify_until = 0.0
+                self._soft_lock_verify_until = self._soft_lock_verification_started_at = 0.0
                 self._break_owner_consensus()
-                self._on_verify_inconclusive("models_unavailable")
+                self._last_check_reason = "models_unavailable"
+                self._broadcast_retry_wait()
             else:
                 self._enter_soft_lock("models_unavailable")
         self._release_camera()
@@ -1863,7 +1869,8 @@ class MajestyGuardDaemon:
         if remaining <= 0:
             return False
         seconds = math.ceil(remaining)
-        detail = (f"multiple_faces:{seconds}" if getattr(self, "_last_check_reason", "") == "multiple_faces"
+        reason = getattr(self, "_last_check_reason", "")
+        detail = (f"{reason}:{seconds}" if reason in {"multiple_faces", "models_unavailable"}
                   else f"Retry cooldown ({seconds}s)")
         self.ipc.broadcast_state("verify_failed", detail=detail)
         return True

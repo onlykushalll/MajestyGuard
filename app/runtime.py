@@ -557,6 +557,10 @@ class Supervisor:
     def control_note(self) -> str:
         return self._control_note
 
+    def record_pin_event(self, event: str) -> None:
+        if event in {"pin_set", "pin_changed", "pin_removed", "pin_missing_unexpectedly", "pin_lockout"}:
+            self._control_audit.record(event)
+
     def _control_event(self, event, action, reason):
         self._control_audit.record(event, action=action, reason=reason)
 

@@ -97,6 +97,22 @@ def test_thread_stop_name_is_not_shadowed():
     assert isinstance(r._stop_event, threading.Event)
 
 
+def test_bound_reader_keeps_order_after_reconnect_and_drops_queued_old_generation():
+    mod = _load_ui_main()
+    sig = _Sig()
+    reader = mod.PipeReader(sig, threading.Event(), expected_server_pid=999)
+    reader.feed(_line(state="active", generation=8, seq=13))
+    reader.feed(_line(state="locked_passive", generation=9, seq=14))
+    reader.reset_stream()
+    reader.feed(_line(state="active", generation=8, seq=100))
+    reader.feed(_line(state="active", seq=101))
+    reader.feed(_line(state="active", generation=9, seq=13))
+    reader.feed(_line(state="verifying_lock", generation=9, seq=15))
+    assert [s.name for s in sig.states] == ["active", "locked_passive", "verifying_lock"]
+    assert not reader.is_current(sig.states[0])
+    assert reader.is_current(sig.states[-1])
+
+
 def test_monotonic_seq_and_generation_do_not_drop_reemitted_states():
     r, sig = _reader()
     r.feed(_line(state="locked_passive", detail="Press Space", seq=1, generation=1))

@@ -21,6 +21,17 @@ RETRY_S = 15.0
 LOW_RAM_MIB = 1024
 RECOVERED_RAM_MIB = 1536
 CRITICAL_RAM_MIB = 384
+LOW_BATTERY_PERCENT = 15
+
+
+def _low_battery() -> bool:
+    try:
+        import psutil
+        battery = psutil.sensors_battery()
+        return (battery is not None and battery.power_plugged is False
+                and 0 <= battery.percent <= LOW_BATTERY_PERCENT)
+    except (AttributeError, ImportError, OSError, RuntimeError, MemoryError, TypeError):
+        return False
 
 
 def _free_mib() -> int | None:
@@ -47,7 +58,18 @@ class ModelStandby:
         self._next_memory_check = 0.
         self._constrained = False
         self._critical = False
+        self._next_power_check = 0.
+        self._on_reserve = False
         self._status("ready")
+
+    def _defer_prewarm(self, now: float) -> bool:
+        # Don't interrupt an in-flight load or evict a warm model on unplug.
+        if not self.parked or self._thread is not None:
+            return False
+        if now >= self._next_power_check:
+            self._next_power_check = now + 30.
+            self._on_reserve = _low_battery()
+        return self._on_reserve
 
     def _sample_memory(self, now: float) -> None:
         if now < self._next_memory_check:
@@ -114,6 +136,8 @@ class ModelStandby:
             if self._constrained:
                 self.idle(remaining=float("inf"), now=now)
                 return "parked" if self.parked else "ready"
+            if self._defer_prewarm(now):
+                return "parked"
         self._collect(now)
         if not self.parked:
             self._keep_until = now + WARM_GRACE_S
@@ -142,7 +166,7 @@ class ModelStandby:
     def idle(self, *, remaining: float, now: float, quiet_owner: bool = False) -> None:
         self._sample_memory(now)
         if not self._constrained and remaining <= self._prepare_ahead:
-            self.require(now=now)
+            self.require(now=now, speculative=True)
             return
         self._collect(now)
         if self.parked or remaining < MIN_PARK_S:

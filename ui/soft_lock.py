@@ -787,6 +787,7 @@ class SoftLockOverlay(QWidget):
         self._backdrops = _BackdropResults()
         self._backdrops.ready.connect(self._apply_backdrop)
         self._render_id = 0
+        self._backdrop_thread = None
         self._lens_src = None
         self._lens_scale = .5
         self._lens_cache: dict = {}
@@ -815,6 +816,7 @@ class SoftLockOverlay(QWidget):
         self._backdrop_start = None
         self._windows_lock_retry_at = 0.0
         self._windows_lock_requested = False
+        self._worker_gone = False
         self._lock_generation = 0
         self._dissolve_generation = -1
         self._last_win32_reassert_at = 0.0
@@ -865,11 +867,16 @@ class SoftLockOverlay(QWidget):
             self.update()
 
     def _schedule_backdrop(self):
+        # Discard any queued result for the previous geometry immediately.
+        self._render_id += 1
         if not self._backdrop_timer.isActive():
             self._backdrop_timer.start(0)
 
     def _render_if_locked(self):
         if self.isVisible() and self._state.name in _LOCK_NAMES:
+            if self._backdrop_thread is not None and self._backdrop_thread.is_alive():
+                self._backdrop_timer.start(50)
+                return
             self._capture_background()
 
     def _setup_window(self) -> None:
@@ -1050,6 +1057,7 @@ class SoftLockOverlay(QWidget):
                 # Show first, then render the synthetic glass field off-thread.
                 self._show_locked_surface()
                 self._set_capture_protection(True)
+                self.repaint()
                 self._force_topmost()
                 self.raise_()
                 self.activateWindow()
@@ -1194,8 +1202,10 @@ class SoftLockOverlay(QWidget):
 
         import threading
         try:
-            threading.Thread(target=_worker, name="mg-bg-blur", daemon=True).start()
+            self._backdrop_thread = threading.Thread(target=_worker, name="mg-bg-blur", daemon=True)
+            self._backdrop_thread.start()
         except (RuntimeError, MemoryError):
+            self._backdrop_thread = None
             logging.getLogger("MajestyGuard.UI").warning("Using lightweight lock backdrop")
 
     @pyqtSlot(QImage, object, int, int)
@@ -1446,6 +1456,16 @@ class SoftLockOverlay(QWidget):
     def _camera_fault_active(self) -> bool:
         return self._state.name == "camera_fault"
 
+    def worker_exited(self) -> bool:
+        """Keep recovery local when no worker can answer a camera request."""
+        if self._state.name not in _LOCK_NAMES or self._worker_gone:
+            return False
+        self._worker_gone = True
+        self._manual_intro_at = None
+        self._state = get_state("locked_passive")
+        self.update()
+        return True
+
     def _on_tab_pressed(self) -> None:
         if self._input_away or self._state.name not in _LOCK_NAMES:
             return
@@ -1479,7 +1499,7 @@ class SoftLockOverlay(QWidget):
             return
         # Acceptance is only a request. Keep showing the shield until the daemon
         # publishes the state transition after Windows confirms the session lock.
-        if self._on_windows_lock_used:
+        if self._on_windows_lock_used and not self._worker_gone:
             self._on_windows_lock_used()
         self.update()
 
@@ -1578,11 +1598,17 @@ class SoftLockOverlay(QWidget):
                 if time.monotonic() < self._windows_lock_retry_at:
                     return "Requesting lock", "Waiting for Windows sign-in."
                 return "Lock not confirmed", "Privacy overlay only. Press TAB twice to retry."
+            if self._worker_gone:
+                return "Face check offline", "Protection stopped. Press TAB twice for Windows sign-in."
+            if _overlay_locked and self._surface_obscured:
+                return "Privacy overlay", self._input_warning()
             if self._state.multiple_faces:
                 return "Multiple faces", "Only you should be in view for the next check."
             if self._state.repeated_frames:
                 return "Repeated frames", "Turn slightly on retry, or press TAB twice for Windows sign-in."
             if self._state.models_unavailable:
+                if self._state.retry_seconds:
+                    return self._state.label, f"Retry in {self._state.retry_label} or press TAB twice for Windows sign-in."
                 return self._state.label, "Press Space to retry or TAB twice for Windows sign-in."
             if name == "verifying_lock" and self._state.progress is not None:
                 return "Checking one face", "Stay in view on your own until the check finishes."
@@ -1657,8 +1683,12 @@ class SoftLockOverlay(QWidget):
 
         # Glass key blocks: the only actions on this screen (the mouse is pinned).
         space, tab = _layout.key_models(name, self._state.detail or "", self._tab_gate.armed)
-        if self._state.windows_handoff_pending:
+        if self._worker_gone:
+            space = _layout.KeyModel("SPACE", "Unavailable", "Face check offline", "dim")
+        elif self._state.windows_handoff_pending:
             space = _layout.KeyModel("SPACE", "Please wait", "Windows sign-in requested", "dim")
+        elif self._state.models_unavailable and self._state.retry_seconds:
+            space = _layout.KeyModel("SPACE", "Please wait", "Face check unavailable", "dim")
         elif self._state.models_unavailable:
             space = _layout.KeyModel("SPACE", "Retry face check", "Reload recognition", "idle")
         elif (self._state.multiple_faces or self._state.repeated_frames) and name == "verify_failed":
@@ -1820,6 +1850,8 @@ class SoftLockOverlay(QWidget):
         painter.restore()
 
     def _input_warning(self) -> str:
+        if self._worker_gone:
+            return "Face check offline. Press TAB twice for Windows sign-in."
         if self._surface_obscured:
             return "Window coverage uncertain. TAB twice locks Windows."
         if self._desktop_changed_while_locked:
@@ -1839,13 +1871,14 @@ class SoftLockOverlay(QWidget):
             return "OVERLAY ONLY"
         if self._state.multiple_faces:
             return "MULTIPLE FACES"
-        if self._state.repeated_frames:
+        if self._state.repeated_frames or self._state.models_unavailable:
             return "CHECK PAUSED"
         return _layout.status_label(self._state.name)
 
 
     def can_request_verification(self) -> bool:
         return (self._state.name in {"locked_passive", "soft_locked", "social_lock", "camera_fault"}
+                and not self._worker_gone
                 and not self._input_away
                 and not self._state.windows_handoff_pending
                 and time.monotonic() >= self._windows_lock_retry_at)

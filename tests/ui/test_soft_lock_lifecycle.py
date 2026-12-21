@@ -168,6 +168,21 @@ def test_guarded_desktop_change_never_locks_after_unlock(qapp, monkeypatch):
     assert calls == ["requested"]
 
 
+@pytest.mark.parametrize("name,detail", [("verifying_lock", ""), ("verify_failed", "multiple_faces:10"),
+                                          ("camera_fault", ""), ("locked_passive", "models_unavailable")])
+def test_obscured_overlay_warns_even_during_checks_and_recovers(qapp, monkeypatch, name, detail):
+    overlay = soft_lock.SoftLockOverlay()
+    overlay._state = get_state(name, detail=detail, progress=.4)
+    monkeypatch.setattr(soft_lock, "_overlay_locked", True)
+    original = overlay._lock_message()
+    overlay._surface_obscured = True
+    title, guidance = overlay._lock_message()
+    assert "coverage" in guidance.lower() and "TAB" in guidance
+    assert overlay._status_label() == "OVERLAY ONLY"
+    overlay._surface_obscured = False
+    assert overlay._lock_message() == original
+
+
 def test_group_countdown_never_requests_a_check_until_rearmed(qapp):
     requests = []
     overlay = soft_lock.SoftLockOverlay(on_verify_requested=requests.append)
@@ -178,6 +193,19 @@ def test_group_countdown_never_requests_a_check_until_rearmed(qapp):
     assert not requests
     overlay._state = get_state("locked_passive", detail="multiple_faces")
     assert overlay._lock_message()[0] == "Multiple faces"
+    overlay._on_space_pressed()
+    assert requests == ["overlay_key"]
+
+
+def test_model_retry_counts_down_without_inviting_a_premature_check(qapp):
+    requests = []
+    overlay = soft_lock.SoftLockOverlay(on_verify_requested=requests.append)
+    overlay._state = get_state("verify_failed", detail="models_unavailable:15")
+    assert overlay._state.models_unavailable and overlay._state.retry_seconds == 15
+    assert "15s" in overlay._lock_message()[1]
+    overlay._on_space_pressed()
+    assert not requests
+    overlay._state = get_state("locked_passive", detail="models_unavailable")
     overlay._on_space_pressed()
     assert requests == ["overlay_key"]
 
@@ -193,6 +221,20 @@ def test_repeated_frames_show_camera_guidance_not_a_second_person(qapp):
     assert "slightly" in guidance and "TAB" in guidance
     overlay._on_space_pressed()
     assert not requests
+
+
+def test_missing_worker_disables_camera_retry_but_preserves_windows_recovery(qapp, monkeypatch):
+    calls = []
+    overlay = soft_lock.SoftLockOverlay(on_verify_requested=calls.append)
+    overlay._state = get_state("locked_passive")
+    monkeypatch.setattr(overlay, "_use_windows_lock", lambda: calls.append("windows"))
+    overlay.worker_exited()
+    assert not overlay.can_request_verification()
+    assert "TAB" in overlay._lock_message()[1]
+    overlay._on_space_pressed()
+    overlay._on_tab_pressed()
+    overlay._on_tab_pressed()
+    assert calls == ["windows"]
 
 
 def test_windows_handoff_holds_verification_until_daemon_returns(qapp):
@@ -237,6 +279,23 @@ def test_lock_entry_respects_media_choice_and_never_repeats_the_command(tmp_path
         assert calls == [soft_lock.APPCOMMAND_MEDIA_PAUSE]
     finally:
         overlay._timer.stop()
+
+
+def test_display_changes_coalesce_while_renderer_is_busy(qapp, monkeypatch):
+    from types import SimpleNamespace
+    overlay = soft_lock.SoftLockOverlay()
+    overlay._state = get_state("locked_passive")
+    overlay._backdrop_thread = SimpleNamespace(is_alive=lambda: True)
+    monkeypatch.setattr(overlay, "isVisible", lambda: True)
+    renders = []
+    monkeypatch.setattr(overlay, "_capture_background", lambda: renders.append(True))
+    for _ in range(6):
+        overlay._render_if_locked()
+    assert not renders and overlay._backdrop_timer.isActive()
+    overlay._backdrop_timer.stop()
+    overlay._backdrop_thread = None
+    overlay._render_if_locked()
+    assert renders == [True]
 
 
 def test_delayed_backdrop_is_discarded_after_unlock_begins(qapp):

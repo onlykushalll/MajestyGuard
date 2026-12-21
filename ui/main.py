@@ -37,6 +37,7 @@ from parent_watch import (
     quit_requested,
 )
 from soft_lock import SoftLockOverlay
+from daemon.session_monitor import windows_session_locked
 from states import STATES, get_state, COMMAND_PIPE_NAME, PIPE_NAME
 from verification_feedback import show_verification_feedback
 
@@ -288,8 +289,15 @@ class PipeReader(threading.Thread):
             self._pending = b""
             self._discard_line = False
             self._last_state_dict = {}
-            self._last_seq = None
-            self._last_generation = None
+            # A new connection to the same owned daemon is not a new session.
+            if not self._expected_server_pid:
+                self._last_seq = None
+                self._last_generation = None
+
+    def is_current(self, state) -> bool:
+        # A Qt signal may have queued before the newer transition arrived.
+        with self._state_lock:
+            return state.generation == self._last_generation
 
     def run(self) -> None:
         GENERIC_READ = 0x80000000
@@ -374,10 +382,10 @@ class PipeReader(threading.Thread):
             has_gen = "generation" in data and data["generation"] is not None
             seq = data.get("seq")
             gen = data.get("generation")
-            if has_seq and (not isinstance(seq, int) or isinstance(seq, bool)):
+            if has_seq and (type(seq) is not int or seq < 0):
                 log.warning("Ignoring state payload with non-integer seq: %r", raw[:80])
                 return
-            if has_gen and (not isinstance(gen, int) or isinstance(gen, bool)):
+            if has_gen and (type(gen) is not int or gen < 0):
                 log.warning("Ignoring state payload with non-integer generation: %r", raw[:80])
                 return
 
@@ -392,7 +400,12 @@ class PipeReader(threading.Thread):
                 name, data.get("confidence"), data.get("liveness"),
                 data.get("progress"), data.get("quality"), data.get("face_position"), detail,
             )
+            state.generation = gen
             with self._state_lock:
+                if self._last_generation is not None and not has_gen:
+                    return
+                if self._last_seq is not None and not has_seq:
+                    return
                 if has_gen:
                     if self._last_generation is not None and gen < self._last_generation:
                         return
@@ -760,6 +773,7 @@ def main() -> None:
         pass
 
     shutdown_started = threading.Event()
+    guard = OrphanGuard(configured_daemon_pid(), create_time=configured_daemon_create_time())
 
     def _shutdown() -> None:
         if shutdown_started.is_set():
@@ -780,6 +794,8 @@ def main() -> None:
         app.quit()
 
     def _apply_state(state):
+        if shutdown_started.is_set() or guard.owner_gone or not reader.is_current(state):
+            return
         commands.observe(state)
         if state.name == "exit":
             log.info("Exit state received — shutting down UI cleanly")
@@ -803,15 +819,22 @@ def main() -> None:
     signal.signal(signal.SIGTERM, signal_handler)
 
     # Exit when the daemon that launched this UI is gone (see parent_watch).
-    guard = OrphanGuard(configured_daemon_pid(), create_time=configured_daemon_create_time())
     orphan_timer = QTimer()
-    orphan_timer.setInterval(3000)
+    orphan_timer.setInterval(1000)
 
     def _check_orphan() -> None:
         visible = bool(shield is not None and shield.isVisible())
-        if guard.should_exit(visible):
+        lost = guard.owner_gone
+        locked = windows_session_locked() if lost and visible else None
+        if guard.should_exit(visible, session_locked=locked):
             log.warning("Daemon %s is gone - UI exiting", guard.daemon_pid)
             _shutdown()
+        elif visible and guard.owner_gone and not lost:
+            log.warning("Worker exited while covered; switching to Windows recovery")
+            commands.cancel()
+            if shield.worker_exited():
+                widget.hide()
+            orphan_timer.setInterval(300)
 
     quit_path = quit_flag_path()
 

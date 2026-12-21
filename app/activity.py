@@ -86,6 +86,11 @@ _EVENTS = {
     "control_denied": ("Protection shutdown denied", "warn"),
     "control_blocked": ("Protection shutdown blocked", "warn"),
     "control_exit_unconfirmed": ("Protection shutdown unconfirmed", "warn"),
+    "pin_set": ("Action PIN set", "info"),
+    "pin_changed": ("Action PIN changed", "info"),
+    "pin_removed": ("Action PIN removed", "warn"),
+    "pin_missing_unexpectedly": ("Action PIN record is missing", "bad"),
+    "pin_lockout": ("Action PIN retry delay started", "warn"),
 }
 _HIDDEN = {"state", "control_refused_after_commit", "attempt_start", "attempt_end"}
 

@@ -119,6 +119,22 @@ def test_preparation_failure_keeps_protection_and_respects_windows(monkeypatch, 
     daemon._open_camera.assert_not_called()
 
 
+def test_model_unavailability_is_not_an_identity_failure(monkeypatch):
+    daemon = _bare_daemon()
+    daemon.state = State.SOFT_LOCK
+    daemon._standby = Mock()
+    daemon._standby.require.return_value = "unavailable"
+    daemon._soft_lock_verify_until = daemon_main.time.monotonic() + 10
+    daemon._verify_fail_streak = 3
+    monkeypatch.setattr(daemon_main.audit_log, "record", Mock())
+    assert not daemon._ensure_inference_ready()
+    assert daemon._verify_fail_streak == 3
+    assert daemon.ipc.states[-1] == ("verify_failed", {"detail": "models_unavailable:15"})
+    daemon._replay_hold_seconds = lambda: 180
+    assert daemon._broadcast_retry_wait()
+    assert daemon.ipc.states[-1] == ("verify_failed", {"detail": "repeated_frames:180"})
+
+
 def test_requested_verify_opens_driver_while_models_load_but_discards_warmup_frames(monkeypatch):
     import numpy as np
 

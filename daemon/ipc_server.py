@@ -103,8 +103,10 @@ class IPCServer:
     Thread-safe: call broadcast_state() from any thread.
     """
 
-    def __init__(self, expected_client_pid: Optional[Callable[[], Optional[int]]] = None):
+    def __init__(self, expected_client_pid: Optional[Callable[[], Optional[int]]] = None,
+                 *, generation_source: Optional[Callable[[], int]] = None):
         self._state: dict = {"state": "idle", "seq": 0}
+        self._generation_source = generation_source
         self._seq: int = 0
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -151,6 +153,8 @@ class IPCServer:
         if state not in VALID_STATES:
             log.warning("IPCServer: unknown state '%s' — ignoring", state)
             return
+        if generation is None and self._generation_source is not None:
+            generation = self._generation_source()
         payload: dict = {"state": state}
         for key, raw_value in (
             ("confidence", confidence),
@@ -167,6 +171,11 @@ class IPCServer:
         if generation is not None:
             payload["generation"] = int(generation)
         with self._lock:
+            if generation is not None:
+                if generation < self._state.get("generation", 0):
+                    return
+                if self._generation_source is not None and generation != self._generation_source():
+                    return
             # A fresh overlay may take longer to connect than the first passive
             # tick. Don't let a heartbeat erase a not-yet-sent shortcut cue.
             # Real state changes (including a Windows handoff) always supersede it.

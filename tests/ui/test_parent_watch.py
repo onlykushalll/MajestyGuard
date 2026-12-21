@@ -131,6 +131,18 @@ def test_never_abandons_a_visible_lock_overlay():
     assert guard.should_exit(False) is True  # once the overlay is gone it may leave
 
 
+def test_visible_orphan_only_exits_after_confirmed_windows_lock():
+    probes = iter([False, False, True, True])
+    guard = OrphanGuard(1234, alive=lambda pid: next(probes), strikes_needed=2)
+    assert not guard.should_exit(True)
+    assert not guard.owner_gone
+    assert not guard.should_exit(True, session_locked=None)
+    assert guard.owner_gone
+    assert not guard.should_exit(True, session_locked=False)
+    assert guard.owner_gone  # PID reuse cannot bring the original worker back.
+    assert guard.should_exit(True, session_locked=True)
+
+
 def test_daemon_pid_comes_from_the_environment():
     assert configured_daemon_pid({"MG_DAEMON_PID": "4242"}) == 4242
     assert configured_daemon_pid({"MG_DAEMON_PID": "abc"}) is None

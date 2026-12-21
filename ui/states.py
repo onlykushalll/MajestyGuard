@@ -6,7 +6,7 @@ maps that payload to a compact visual presentation.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 PIPE_NAME = r"\\.\pipe\MajestyGuard_UI"
@@ -35,6 +35,7 @@ class IslandState:
     multiple_faces: bool = False
     retry_seconds: int = 0
     repeated_frames: bool = False
+    generation: Optional[int] = field(default=None, compare=False)
 
     @property
     def retry_label(self) -> str:
@@ -43,7 +44,7 @@ class IslandState:
 
     @property
     def models_unavailable(self) -> bool:
-        return self.detail == "models_unavailable" and self.name in ("locked_passive", "social_lock")
+        return self.detail == "models_unavailable" and self.name in ("locked_passive", "social_lock", "verify_failed")
 
     @property
     def windows_handoff_pending(self) -> bool:
@@ -286,7 +287,13 @@ def get_state(
     state.face_position = _clamp_optional(face_position)
     state.detail = detail if isinstance(detail, str) else ""
 
+    reason, sep, seconds = state.detail.partition(":")
+    if name == "verify_failed" and reason == "models_unavailable" and sep:
+        if 1 <= len(seconds) <= 7 and seconds.isascii() and seconds.isdecimal():
+            state.retry_seconds = int(seconds)
+            state.detail = reason
     if state.models_unavailable:
+        state.mode = "shield"
         state.label = "Face check unavailable"
         state.accent_color = "#FFBC61"
         state.border_color = "#553919"
@@ -294,7 +301,6 @@ def get_state(
         return state
 
     # Keep the existing locked states on the wire, including for older overlays.
-    reason, sep, seconds = state.detail.partition(":")
     if ((name == "locked_passive" and detail == "multiple_faces")
             or (name == "verify_failed" and sep and reason in {"multiple_faces", "repeated_frames"})):
         state.multiple_faces = reason == "multiple_faces"

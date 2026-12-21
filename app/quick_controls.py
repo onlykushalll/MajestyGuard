@@ -68,6 +68,10 @@ class QuickControls(QFrame):
         self.lock_now.setObjectName("secondary")
         actions.addWidget(self.lock_now)
         box.addLayout(actions)
+        self.lock_mode = self._label("", "rowMeta")
+        self.lock_mode.setWordWrap(True)
+        self.lock_mode.setAccessibleName("Lock mode status")
+        box.addWidget(self.lock_mode)
         self._rule(box)
         self.routes = {}
         self.readings = {}

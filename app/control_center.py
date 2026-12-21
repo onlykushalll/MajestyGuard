@@ -6,6 +6,7 @@ non-biometric files the daemon writes (camera_health.json, audit.log).
 """
 from __future__ import annotations
 
+import json
 import math
 import os
 from pathlib import Path
@@ -45,8 +46,9 @@ from app.access_pin import AccessPin, IDLE_SECONDS, valid_pin
 from app.aperture import Aperture
 from app.cc_theme import THEMES, reduced_motion, stylesheet
 from app.cc_widgets import (
-    Dot, EventMarker, InstrumentPlate, MemoryTrace, NavButton, PageStack, RouteMark,
-    Surface, TabStrip, Toggle, TransportButton, WorkspaceBackground, make_tray_icon,
+    Dot, EnrollmentCoverageMap, EventMarker, InstrumentPlate, MemoryTrace, NavButton, PageStack,
+    RECOGNIZED_BUCKETS, RouteMark, Surface, TabStrip, Toggle, TransportButton, WorkspaceBackground,
+    make_tray_icon,
 )
 from app.config import load_settings
 from daemon.session_monitor import (
@@ -106,6 +108,7 @@ _ACTIVITY_PAGE = 2
 _ENROLLMENT_PAGE = 3
 _PAUSE_REMINDERS = (5, 15, 30, 60)
 _PAUSED_HOTKEY_ID = 0x4D47
+_DESTINATION_LABELS = ("Privacy overlay", "Windows sign-in", "Guarded overlay")
 
 def _palette_icon(p) -> QIcon:
     pix = QPixmap(112, 64)
@@ -256,6 +259,14 @@ class ControlCenter(QMainWindow):
         self._history_poll = QTimer(self, interval=60)
         self._history_poll.timeout.connect(lambda: self._refresh_history(self._state_dir() / "audit.log"))
         self._integrity: tuple[bool, int, str] = (True, 0, "")
+        self._destination_before_change: int | None = None
+        self._destination_changed_while_active = False
+        self._coverage_cache_key: tuple | None = None
+        self._coverage_cache_val: tuple[tuple[dict[str, int], int, bool | None] | None, str] = (
+            None, "Coverage metadata unavailable.",
+        )
+        self._coverage_data: tuple[dict[str, int], int, bool | None] | None = None
+        self._coverage_reason = "Coverage metadata unavailable."
         self._build_window()
         self._build_access_panel()
         self._build_tray()
@@ -847,6 +858,18 @@ class ControlCenter(QMainWindow):
             footer.addLayout(column, 1)
         self._gallery_chip, self._lock_chip, self._perf_chip = values
         body.addLayout(footer)
+        mode_rule = QFrame(journal)
+        mode_rule.setObjectName("hair")
+        body.addWidget(mode_rule)
+        mode_row = QHBoxLayout()
+        mode_row.setSpacing(8)
+        self._overview_lock_mode_dot = Dot("idle", 8, journal)
+        mode_row.addWidget(self._overview_lock_mode_dot, 0, Qt.AlignmentFlag.AlignVCenter)
+        mode_row.addWidget(_label("Lock mode", "rowMeta", journal), 0, Qt.AlignmentFlag.AlignVCenter)
+        self._overview_lock_mode = _label("Current: Unknown · Next start: Unknown", "rowTitle", journal, True)
+        self._overview_lock_mode.setAccessibleName("Lock mode status")
+        mode_row.addWidget(self._overview_lock_mode, 1)
+        body.addLayout(mode_row)
         return page
 
     def _display_history_visibility(self):
@@ -965,6 +988,9 @@ class ControlCenter(QMainWindow):
         selected = self._saved_destination()
         self._lock_destination.button(selected).setChecked(True)
         boundary_box.addLayout(choices)
+        self._protection_lock_mode = _label("Current: Unknown · Next start: Unknown", "detail", boundary, True)
+        self._protection_lock_mode.setAccessibleName("Lock mode status")
+        boundary_box.addWidget(self._protection_lock_mode)
         self._destination_note = _label("Changes apply the next time protection starts.", "detail", boundary, True)
         boundary_box.addWidget(self._destination_note)
         self._lock_destination.idClicked.connect(self._save_destination)
@@ -1062,8 +1088,39 @@ class ControlCenter(QMainWindow):
         page, box = self._page()
         health, health_box = _card(page)
         health_header = QHBoxLayout()
-        health_header.addWidget(_label("Protection health", "cardTitle", health), 1)
+        health_header.addWidget(_label("Readiness & protection health", "cardTitle", health), 1)
         health_box.addLayout(health_header)
+        banner = QHBoxLayout()
+        banner.setSpacing(10)
+        self._readiness_dot = Dot("idle", 12, health)
+        banner.addWidget(self._readiness_dot, 0, Qt.AlignmentFlag.AlignTop)
+        banner_copy = QVBoxLayout()
+        banner_copy.setSpacing(1)
+        self._readiness_title = _label("Unknown", "rowTitle", health, True)
+        self._readiness_detail = _label("Checking protection signals.", "rowMeta", health, True)
+        banner_copy.addWidget(self._readiness_title)
+        banner_copy.addWidget(self._readiness_detail)
+        banner.addLayout(banner_copy, 1)
+        health_box.addLayout(banner)
+        ready_rule = QFrame(health)
+        ready_rule.setObjectName("hair")
+        health_box.addWidget(ready_rule)
+        self._readiness_values: dict[str, QLabel] = {}
+        self._readiness_dots: dict[str, Dot] = {}
+        for name in ("Protection", "Enrollment", "Lock mode"):
+            row = QHBoxLayout()
+            dot = Dot("idle", 10, health)
+            row.addWidget(dot)
+            row.addWidget(_label(name, "rowTitle", health), 1)
+            value = _label("Unknown", "detail", health, True)
+            value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            row.addWidget(value, 2)
+            health_box.addLayout(row)
+            self._readiness_values[name] = value
+            self._readiness_dots[name] = dot
+        signals_rule = QFrame(health)
+        signals_rule.setObjectName("hair")
+        health_box.addWidget(signals_rule)
         self._health_values = {}
         self._health_dots = {}
         for name in ("Worker", "Engine", "Camera", "Lock shortcut"):
@@ -1071,7 +1128,7 @@ class ControlCenter(QMainWindow):
             dot = Dot("idle", 10, health)
             row.addWidget(dot)
             row.addWidget(_label(name, "rowTitle", health), 1)
-            value = _label("Not reported", "detail", health, True)
+            value = _label("Unknown", "detail", health, True)
             value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             row.addWidget(value, 2)
             health_box.addLayout(row)
@@ -1167,13 +1224,163 @@ class ControlCenter(QMainWindow):
             return getattr(self._supervisor, "startup_reading", lambda: None)()
         return None
 
-    def _refresh_health(self, status, readings):
+    def _read_saved_lock_mode(self) -> tuple[int | None, str]:
+        try:
+            with self._settings_path.open("rb") as stream:
+                raw = stream.read(8193)
+        except FileNotFoundError:
+            return 0, _DESTINATION_LABELS[0]
+        except OSError:
+            return None, "Unknown"
+        if len(raw) > 8192:
+            return None, "Unknown"
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeError, RecursionError):
+            return None, "Unknown"
+        if not isinstance(data, dict):
+            return None, "Unknown"
+        for field in ("windows_signin_on_overlay", "guarded_overlay"):
+            if field in data and type(data[field]) is not bool:
+                return None, "Unknown"
+        signin = data.get("windows_signin_on_overlay") is True
+        guarded = data.get("guarded_overlay") is True and not signin
+        index = 2 if guarded else int(signin)
+        return index, _DESTINATION_LABELS[index]
+
+    def _lock_mode_snapshot(self, status: RuntimeStatus) -> tuple[str, str, str, str, str]:
+        saved_idx, next_label = self._read_saved_lock_mode()
+        if status in (RuntimeStatus.RUNNING, RuntimeStatus.STARTING):
+            current_label = "Unknown"
+            pending = self._destination_changed_while_active and saved_idx is not None
+            if saved_idx is None:
+                compact = "Current: Unknown · Next start: Unknown"
+                tone = "warn"
+                tip = ("The running worker does not report its active lock mode, "
+                       "and the saved lock destination could not be read.")
+            elif pending:
+                compact = f"Current: Unknown · Next start: {next_label} (restart)"
+                tone = "warn"
+                tip = ("The running worker does not report its active lock mode. "
+                       "Saved change applies on the next protection start.")
+            else:
+                compact = f"Current: Unknown · Next start: {next_label}"
+                tone = "idle"
+                tip = ("The running worker does not report its active lock mode. "
+                       "Saved setting applies on the next protection start.")
+            return current_label, next_label, compact, tone, tip
+        self._destination_changed_while_active = False
+        self._destination_before_change = None
+        current_label = {
+            RuntimeStatus.STOPPED: "Stopped",
+            RuntimeStatus.PAUSED: "Paused",
+            RuntimeStatus.DEGRADED: "Inactive",
+        }[status]
+        compact = f"Current: {current_label} · Next start: {next_label}"
+        tone = "warn" if (saved_idx is None or status is RuntimeStatus.DEGRADED) else "idle"
+        tip = ("Saved lock destination could not be read."
+               if saved_idx is None
+               else "Protection is not actively running. Next start will use the saved lock destination.")
+        return current_label, next_label, compact, tone, tip
+
+    def _refresh_lock_mode(self, status: RuntimeStatus) -> tuple[str, str, str, str, str]:
+        snapshot = self._lock_mode_snapshot(status)
+        _current, _next, compact, tone, tip = snapshot
+        for label in (self._overview_lock_mode, self._protection_lock_mode, self._quick.lock_mode):
+            label.setText(compact)
+            label.setToolTip(tip)
+        self._overview_lock_mode_dot.set_tone(tone)
+        self._overview_lock_mode_dot.setToolTip(tip)
+        if "Lock mode" in self._readiness_values:
+            self._readiness_values["Lock mode"].setText(compact)
+            self._readiness_values["Lock mode"].setToolTip(tip)
+            self._readiness_dots["Lock mode"].set_tone(tone)
+        return snapshot
+
+    def _refresh_readiness(self, status, enrolled: bool, readings, startup) -> None:
+        _cur, _nxt, lock_compact, lock_tone, lock_tip = self._refresh_lock_mode(status)
+        protection_text, protection_tone = {
+            RuntimeStatus.STOPPED: ("Stopped", "idle"),
+            RuntimeStatus.STARTING: ("Starting", "info"),
+            RuntimeStatus.RUNNING: ("Running", "ok"),
+            RuntimeStatus.PAUSED: ("Paused", "idle"),
+            RuntimeStatus.DEGRADED: ("Degraded", "warn"),
+        }[status]
+        if not enrolled:
+            enrollment_text, enrollment_tone = "Missing", "warn"
+            enrollment_tip = "No local face profile file found."
+        elif self._coverage_data is not None:
+            enrollment_text, enrollment_tone = "Present", "ok"
+            enrollment_tip = "Face profile file present with readable coverage metadata."
+        else:
+            enrollment_text, enrollment_tone = "Present · coverage Unknown", "idle"
+            enrollment_tip = "Face profile file present, but coverage metadata is unavailable or unrecognized."
+        for key, (text, tone, tip) in (
+            ("Protection", (protection_text, protection_tone, "")),
+            ("Enrollment", (enrollment_text, enrollment_tone, enrollment_tip)),
+            ("Lock mode", (lock_compact, lock_tone, lock_tip)),
+        ):
+            self._readiness_values[key].setText(text)
+            self._readiness_values[key].setToolTip(tip)
+            self._readiness_dots[key].set_tone(tone)
+
+        camera_text = self._health_values["Camera"].text()
+        engine_text = self._health_values["Engine"].text()
+        shortcut_text = self._health_values["Lock shortcut"].text()
+        if not enrolled:
+            title, tone, detail = "Not ready", "warn", "Face profile missing. Enroll a face before starting protection."
+        elif status is RuntimeStatus.DEGRADED:
+            title, tone, detail = "Needs attention", "warn", "Protection exited unexpectedly or failed to restart."
+        elif status is RuntimeStatus.STOPPED:
+            title, tone, detail = "Inactive", "idle", "Protection is stopped. Live checks are off."
+        elif status is RuntimeStatus.PAUSED:
+            title, tone, detail = "Paused", "idle", "Protection is paused. Live checks are off."
+        elif status is RuntimeStatus.STARTING or startup == "loading":
+            title, tone, detail = "Starting", "info", "Waiting for worker startup confirmation."
+        elif startup == "profile-unavailable":
+            title, tone, detail = "Needs attention", "warn", "Worker could not load an enrolled face profile."
+        elif startup == "unconfirmed":
+            title, tone, detail = "Unknown", "warn", "Worker startup is not confirmed. Check signals below."
+        elif engine_text == "Face check unavailable":
+            title, tone, detail = "Needs attention", "warn", "Face check engine is unavailable."
+        elif camera_text == "Needs attention":
+            title, tone, detail = "Needs attention", "warn", "Camera reported a problem."
+        elif self._destination_changed_while_active:
+            title, tone, detail = "Restart pending", "warn", "Saved lock mode changed while running. Restart to apply."
+        elif engine_text == "Preparing models":
+            title, tone, detail = "Preparing", "info", "Recognition models are warming up."
+        elif shortcut_text in ("Shortcut unavailable", "Reconnecting"):
+            title, tone, detail = "Needs attention", "warn", "Lock shortcut is not currently registered."
+        elif (
+            startup == "ready"
+            and camera_text in ("In use", "Parked")
+            and readings is not None
+            and shortcut_text != "Unknown"
+        ):
+            title = "Running (lock mode Unknown)"
+            tone = "info"
+            detail = "Engine, camera, and shortcut confirmed. Active lock mode is not reported by the worker."
+        elif startup == "ready" and camera_text in ("In use", "Parked"):
+            title = "Partially confirmed"
+            tone = "idle"
+            detail = "Engine and camera confirmed. One or more other signals are Unknown."
+        else:
+            title = "Unknown"
+            tone = "idle"
+            detail = "Protection is running, but one or more live signals are Unknown."
+        self._readiness_dot.set_tone(tone)
+        self._readiness_title.setText(title)
+        self._readiness_detail.setText(detail)
+
+    def _refresh_health(self, status, readings, enrolled: bool | None = None):
+        if enrolled is None:
+            enrolled = self._enrolled if hasattr(self, "_enrolled") else self._supervisor.enrollment_present()
         startup = self._startup_reading(status)
         inactive = status in (RuntimeStatus.STOPPED, RuntimeStatus.PAUSED, RuntimeStatus.DEGRADED)
         workers = [item for item in readings or () if item.group == "Protection"]
         count = len(workers)
         if readings is None:
-            worker = "Readings unavailable", "idle"
+            worker = "Unknown (readings unavailable)", "idle"
         elif count:
             worker = (f"{count} tracked process" if count == 1 else f"{count} tracked processes"), "info"
         elif status is RuntimeStatus.DEGRADED:
@@ -1188,7 +1395,7 @@ class ControlCenter(QMainWindow):
             "profile-unavailable": ("Face profile unavailable", "warn"),
             "unconfirmed": ("Startup not confirmed", "warn"),
         }.get(startup, ("Not running", "idle") if inactive else
-              ("Loading", "info") if status is RuntimeStatus.STARTING else ("Not reported", "idle"))
+              ("Loading", "info") if status is RuntimeStatus.STARTING else ("Unknown", "idle"))
         if startup == "ready":
             models = getattr(self._supervisor, "model_reading", lambda: None)()
             engine = {
@@ -1201,18 +1408,24 @@ class ControlCenter(QMainWindow):
                 "In use": ("In use", "ok"),
                 "Parked": ("Parked", "idle"),
                 "Needs attention": ("Needs attention", "warn"),
-            }.get(self._camera_caption.text(), ("Not reported", "idle"))
+            }.get(self._camera_caption.text(), ("Unknown", "idle"))
         )
         shortcut = {
             **{status: (key, "ok") for status, key in LOCK_COMBOS.items()},
             "unavailable": ("Shortcut unavailable", "warn"),
             "restarting": ("Reconnecting", "warn"),
-        }.get(getattr(self, "_shortcut_state", None), ("Not reported", "idle"))
+        }.get(getattr(self, "_shortcut_state", None), ("Unknown", "idle"))
         if inactive and not (status is RuntimeStatus.PAUSED and self._shortcut_state):
             shortcut = "Off", "idle"
-        for name, (text, tone) in zip(self._health_values, (worker, engine, camera, shortcut)):
+        for name, (text, tone) in (
+            ("Worker", worker),
+            ("Engine", engine),
+            ("Camera", camera),
+            ("Lock shortcut", shortcut),
+        ):
             self._health_values[name].setText(text)
             self._health_dots[name].set_tone(tone)
+        self._refresh_readiness(status, enrolled, readings, startup)
 
     def _refresh_diagnostics(self) -> None:
         if (self._operation is not None or self.current_page() != _ACTIVITY_PAGE
@@ -1471,6 +1684,8 @@ class ControlCenter(QMainWindow):
         box.addWidget(self._enroll_result)
         coverage, coverage_box = _card(page)
         coverage_box.addWidget(_label("Views in your saved profile", "cardTitle", coverage))
+        self._coverage_map = EnrollmentCoverageMap(coverage)
+        coverage_box.addWidget(self._coverage_map)
         self._coverage_note = _label("", "detail", coverage, True)
         coverage_box.addWidget(self._coverage_note)
         self._coverage_card = coverage
@@ -1923,11 +2138,76 @@ class ControlCenter(QMainWindow):
         self._diagnostic_note.show()
         return True
 
+    def _read_enrollment_coverage(
+        self, path: Path
+    ) -> tuple[tuple[dict[str, int], int, bool | None] | None, str]:
+        try:
+            stamp = path.stat()
+        except FileNotFoundError:
+            self._coverage_cache_key = None
+            return None, "Coverage: Unknown (metadata file missing)."
+        except OSError:
+            self._coverage_cache_key = None
+            return None, "Coverage: Unknown (metadata unreadable or malformed)."
+        if stamp.st_size > 1_048_576:
+            self._coverage_cache_key = None
+            return None, "Coverage: Unknown (metadata unreadable or malformed)."
+        key = (str(path), stamp.st_mtime_ns, stamp.st_size, stamp.st_ino)
+        if key == self._coverage_cache_key:
+            return self._coverage_cache_val
+        result = self._parse_enrollment_coverage(path)
+        self._coverage_cache_key = key
+        self._coverage_cache_val = result
+        return result
+
+    @staticmethod
+    def _parse_enrollment_coverage(
+        path: Path
+    ) -> tuple[tuple[dict[str, int], int, bool | None] | None, str]:
+        try:
+            meta = activity.load_enrollment_metadata(path)
+        except (OSError, ValueError, TypeError, RecursionError):
+            return None, "Coverage: Unknown (metadata unreadable or malformed)."
+        if not isinstance(meta, dict):
+            return None, "Coverage: Unknown (metadata unreadable or malformed)."
+        count = meta.get("selected_count")
+        if type(count) is not int or count <= 0:
+            return None, "Coverage: Unknown (metadata unreadable or malformed)."
+        profile = meta.get("profile")
+        if profile != "continuous-coverage":
+            return None, "Coverage: Unknown (no direction breakdown for this profile type)."
+        samples = meta.get("selected_samples")
+        if not isinstance(samples, list):
+            return None, "Coverage: Unknown (metadata unreadable or malformed)."
+        # Non-biometric allowlist only: count recognized angle strings, ignore all other fields.
+        counts: dict[str, int] = {}
+        for row in samples:
+            if isinstance(row, dict):
+                angle = row.get("angle")
+                if isinstance(angle, str) and angle in RECOGNIZED_BUCKETS:
+                    counts[angle] = counts.get(angle, 0) + 1
+        if not counts:
+            return None, "Coverage: Unknown (no recognized coverage views)."
+        pitch_reliable = meta.get("pitch_reliable") if type(meta.get("pitch_reliable")) is bool else None
+        return (counts, count, pitch_reliable), ""
+
     def _refresh_telemetry_chips(self, enrolled: bool) -> str:
         state_dir = self._state_dir()
-        gallery, coverage = activity.profile_overview(state_dir / "embeddings_v2_meta.json") if enrolled else ("Not enrolled", ())
+        meta_path = state_dir / "embeddings_v2_meta.json"
+        gallery, coverage = activity.profile_overview(meta_path) if enrolled else ("Not enrolled", ())
+        self._coverage_data, self._coverage_reason = (
+            self._read_enrollment_coverage(meta_path) if enrolled else (None, "Not enrolled")
+        )
         self._coverage_card.setVisible(enrolled)
-        self._coverage_note.setText("\n".join(coverage) or "No direction breakdown is available for this profile.")
+        if self._coverage_data is not None:
+            counts, selected_count, pitch_reliable = self._coverage_data
+            self._coverage_map.set_coverage(
+                counts, selected_count=selected_count, pitch_reliable=pitch_reliable,
+            )
+            self._coverage_note.setText("\n".join(coverage) or self._coverage_reason)
+        else:
+            self._coverage_map.set_coverage(None, reason=self._coverage_reason)
+            self._coverage_note.setText(self._coverage_reason if enrolled else "Not enrolled")
         self._gallery_chip.setText(gallery)
 
         marker = read_lock_marker(state_dir)
@@ -2077,6 +2357,7 @@ class ControlCenter(QMainWindow):
         if (self.sender() is not self._refresh_timer or (self.isVisible() and not self.isMinimized())
                 or self._quick.isVisible()):
             self._gallery_text = self._refresh_telemetry_chips(enrolled)
+            self._refresh_lock_mode(status)
             self._refresh_pages()
         elif self._release_watch is not None:
             self._update_release_watch(self._current_camera(), status is RuntimeStatus.RUNNING)
@@ -2482,6 +2763,7 @@ class ControlCenter(QMainWindow):
         return 2 if settings.guarded_overlay else int(settings.windows_signin_on_overlay)
 
     def _save_destination(self, index):
+        previous_idx, _ = self._read_saved_lock_mode()
         save = getattr(self._supervisor, "set_guarded_overlay" if index == 2 else "set_signin_on_overlay", None)
         if (index not in (0, 1, 2) or self._refuse_while_locked() or not callable(save)
                 or not (save() if index == 2 else save(index == 1))):
@@ -2489,7 +2771,16 @@ class ControlCenter(QMainWindow):
             self._lock_destination.button(saved).setChecked(True)
             self._destination_note.setText("Lock destination was not changed.")
         else:
+            status = self._supervisor.status()
+            if status in (RuntimeStatus.RUNNING, RuntimeStatus.STARTING):
+                if self._destination_before_change is None:
+                    self._destination_before_change = previous_idx if previous_idx is not None else index
+                self._destination_changed_while_active = (index != self._destination_before_change)
+            else:
+                self._destination_before_change = None
+                self._destination_changed_while_active = False
             self._destination_note.setText("Saved for the next protection start.")
+            self._refresh_lock_mode(status)
 
     def _open_enrollment(self, *, start_over=False):
         if self._refuse_while_locked():
@@ -2573,10 +2864,13 @@ class ControlCenter(QMainWindow):
         # Share curated fields only. Do not copy paths, logs, enrollment info,
         # process names or IDs, or free-form text from the camera driver.
         status = self.status_text()
+        current_mode, next_mode, _compact, _tone, _tip = self._lock_mode_snapshot(self._supervisor.status())
         return "\n".join((
             "MajestyGuard diagnostics",
             f"Version: {__version__}",
             f"Status: {status}",
+            f"Lock mode (current): {current_mode}",
+            f"Lock mode (next start): {next_mode}",
             *(f"{name}: {label.text()}" for name, label in self._health_values.items()),
             f"Worker RAM: {self._worker_ram.text()}",
             self._private_commit.text() or "Private commit: --",

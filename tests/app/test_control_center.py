@@ -1878,3 +1878,259 @@ def test_background_poll_maintains_runtime_without_rebuilding_hidden_dashboard(q
     view._refresh_timer.timeout.emit()
     assert calls == ["maintain"]
     view._refresh_timer.stop()
+
+
+# ------------------------------------------------------------ Helium UI lane
+
+
+def test_lock_mode_indicator_reports_unknown_when_running_and_tracks_states(qapp, tmp_path, monkeypatch):
+    from app.config import RuntimeSettings, save_settings
+
+    settings_path = tmp_path / "settings.json"
+    save_settings(settings_path, RuntimeSettings(windows_signin_on_overlay=True))
+    sup = FakeSupervisor(RuntimeStatus.RUNNING)
+    monkeypatch.setattr(
+        sup, "set_guarded_overlay",
+        lambda: save_settings(settings_path, RuntimeSettings(guarded_overlay=True)) or True,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        sup, "set_signin_on_overlay",
+        lambda enabled: save_settings(settings_path, RuntimeSettings(windows_signin_on_overlay=enabled)) or True,
+        raising=False,
+    )
+    view = ControlCenter(sup, settings_path)
+    expected = "Current: Unknown · Next start: Windows sign-in"
+    assert view._overview_lock_mode.text() == expected
+    assert view._protection_lock_mode.text() == expected
+    assert view._quick.lock_mode.text() == expected
+    assert view._readiness_values["Lock mode"].text() == expected
+
+    # Changing destination while running flags a pending restart without claiming live active mode.
+    view._lock_destination.button(2).click()
+    pending = "Current: Unknown · Next start: Guarded overlay (restart)"
+    assert view._overview_lock_mode.text() == pending
+    assert view._protection_lock_mode.text() == pending
+    assert view._quick.lock_mode.text() == pending
+    assert "next protection start" in view._destination_note.text()
+    view.show_diagnostics()
+    assert view._readiness_title.text() == "Restart pending"
+
+    # Reverting back clears the pending marker, while current stays Unknown.
+    view._lock_destination.button(1).click()
+    assert view._overview_lock_mode.text() == expected
+
+    # Inactive states report Stopped / Paused / Inactive honestly.
+    for status, label in (
+        (RuntimeStatus.PAUSED, "Paused"),
+        (RuntimeStatus.STOPPED, "Stopped"),
+        (RuntimeStatus.DEGRADED, "Inactive"),
+    ):
+        sup._status = status
+        view.refresh()
+        assert view._overview_lock_mode.text() == f"Current: {label} · Next start: Windows sign-in"
+        assert view._quick.lock_mode.text() == f"Current: {label} · Next start: Windows sign-in"
+
+    # Corrupt settings.json surfaces Unknown instead of silently defaulting to Privacy overlay.
+    settings_path.write_text("{corrupt", encoding="utf-8")
+    sup._status = RuntimeStatus.RUNNING
+    view.refresh()
+    assert view._overview_lock_mode.text() == "Current: Unknown · Next start: Unknown"
+    view.close()
+
+
+def test_enrollment_coverage_map_uses_non_biometric_metadata_and_explicit_unknowns(qapp, tmp_path, monkeypatch):
+    from app import activity
+
+    settings_path = tmp_path / "settings.json"
+    meta_path = tmp_path / "embeddings_v2_meta.json"
+    sup = FakeSupervisor(RuntimeStatus.PAUSED, enrollment_present=True)
+    view = ControlCenter(sup, settings_path)
+    view.show()
+    view.show_page(3)
+
+    # Missing metadata -> Unknown (never fabricated 0% or healthy).
+    assert not view._coverage_card.isHidden()
+    assert view._coverage_map.is_unknown
+    assert "Unknown" in view._coverage_note.text()
+    assert "Unknown" in view._coverage_map.toolTip()
+
+    # Non-continuous-coverage profile -> Unknown.
+    meta_path.write_text(json.dumps({"profile": "quick", "selected_count": 10}), encoding="utf-8")
+    view.refresh()
+    assert view._coverage_map.is_unknown
+    assert "Unknown" in view._coverage_note.text()
+
+    # Malformed / corrupt metadata -> Unknown.
+    meta_path.write_text("{bad json", encoding="utf-8")
+    view.refresh()
+    assert view._coverage_map.is_unknown
+
+    # Unrecognized-only buckets (even with bucket_counts present) -> Unknown.
+    meta_path.write_text(json.dumps({
+        "profile": "continuous-coverage",
+        "selected_count": 2,
+        "bucket_counts": {"up": 5},
+        "selected_samples": [{"angle": "mystery"}, {"angle": 123}],
+    }), encoding="utf-8")
+    view.refresh()
+    assert view._coverage_map.is_unknown
+    assert "Unknown" in view._coverage_note.text()
+
+    # Recognized partial continuous-coverage metadata ignores bucket_counts and embedding keys.
+    calls = []
+    real_loader = activity.load_enrollment_metadata
+    monkeypatch.setattr(
+        activity, "load_enrollment_metadata",
+        lambda path: calls.append(path) or {
+            "profile": "continuous-coverage",
+            "selected_count": 5,
+            "pitch_reliable": False,
+            "bucket_counts": {"up": 99},
+            "selected_samples": [
+                {"angle": "center", "embedding": [0.1, 0.2]},
+                {"angle": "center"},
+                {"angle": "left_mild"},
+                {"angle": "near"},
+                {"angle": "dim"},
+                {"angle": "unrecognized_bucket"},
+            ],
+        },
+    )
+    meta_path.write_text("x", encoding="utf-8")
+    view.refresh()
+    assert not view._coverage_map.is_unknown
+    assert view._coverage_map.coverage_counts == {"center": 2, "left_mild": 1, "near": 1, "dim": 1}
+    assert "up" not in view._coverage_map.coverage_counts
+    assert "embedding" not in view._coverage_map.toolTip().lower()
+    assert "Straight ahead: 2" in view._coverage_map.toolTip()
+    assert calls
+
+    # Grab renders cleanly without error for populated and unknown states.
+    assert not view._coverage_map.grab().isNull()
+    view._coverage_map.set_coverage(None, reason="Coverage: Unknown.")
+    assert not view._coverage_map.grab().isNull()
+
+    # Missing enrollment hides the coverage card.
+    monkeypatch.setattr(activity, "load_enrollment_metadata", real_loader)
+    sup._enrollment_present = False
+    view.refresh()
+    assert view._coverage_card.isHidden()
+    assert view._coverage_map.is_unknown
+    view.hide()
+
+
+def test_unified_readiness_view_and_safe_diagnostics_copy(qapp, tmp_path, monkeypatch):
+    from app.diagnostics import ProcessReading
+
+    clipboard = []
+    monkeypatch.setattr(QApplication, "clipboard", lambda: type(
+        "Clipboard", (), {"setText": staticmethod(clipboard.append)}
+    )())
+    meta_path = tmp_path / "embeddings_v2_meta.json"
+    meta_path.write_text(json.dumps({
+        "profile": "continuous-coverage",
+        "selected_count": 137,
+        "selected_samples": [{"angle": "center"}, {"angle": "right_wide"}],
+    }), encoding="utf-8")
+    (tmp_path / "camera_health.json").write_text(json.dumps({
+        "status": "healthy", "capture_open": False, "updated_at": time.time(),
+    }), encoding="utf-8")
+    sup = FakeSupervisor(RuntimeStatus.RUNNING)
+    view = ControlCenter(sup, tmp_path / "settings.json")
+    view.show_diagnostics()
+
+    # Exact existing _health_values keys preserved.
+    assert list(view._health_values) == ["Worker", "Engine", "Camera", "Lock shortcut"]
+    # Running with no startup/shortcut/process APIs explicitly reports Unknown.
+    assert view._health_values["Engine"].text() == "Unknown"
+    assert view._health_values["Lock shortcut"].text() == "Unknown"
+    assert view._health_values["Worker"].text() == "Unknown (readings unavailable)"
+    assert view._readiness_title.text() == "Unknown"
+
+    # Confirmed engine/camera/shortcut/worker still leaves active lock mode Unknown.
+    sup.startup_reading = lambda: "ready"
+    sup.shortcut_reading = lambda: "ready:L"
+    sup.diagnostic_processes = lambda: {"Control Center": [10], "Protection": [20]}
+    view._resource_sampler.sample = lambda _: (
+        ProcessReading("Control Center", 10, 20 * 1024 ** 2, 0.1, 30),
+        ProcessReading("Protection", 20, 40 * 1024 ** 2, 0.5, 30),
+    )
+    view.refresh()
+    assert view._readiness_title.text() == "Running (lock mode Unknown)"
+    assert view._readiness_values["Enrollment"].text() == "Present"
+    assert view._readiness_values["Lock mode"].text() == "Current: Unknown · Next start: Privacy overlay"
+
+    # Copied diagnostics contains lock mode but NO raw paths, PIDs, logs, or enrollment details.
+    view._copy_diagnostics_button.click()
+    assert len(clipboard) == 1
+    copied = clipboard[0]
+    assert "Lock mode (current): Unknown" in copied
+    assert "Lock mode (next start): Privacy overlay" in copied
+    for forbidden in (str(tmp_path), "PID", "Enrollment", "template", "Coverage scan", "right_wide", "137"):
+        assert forbidden not in copied
+    view.close()
+
+
+def test_pin_gating_preserved_on_all_destructive_actions(qapp, tmp_path, monkeypatch):
+    monkeypatch.setattr("app.access_pin._ROUNDS", 100)
+    sup = FakeSupervisor(RuntimeStatus.RUNNING)
+    view = ControlCenter(sup, tmp_path / "settings.json")
+    assert view._pin.set_pin("780419")
+    view._app_lock_enabled = True
+    view._grant_app_access()
+    monkeypatch.setattr(view, "_ask_pin", lambda *_: ("", False))
+    monkeypatch.setattr(qapp, "quit", lambda: pytest.fail("Quit bypassed PIN"))
+
+    view._primary_button.click()          # pause
+    view.pause_with_reminder(5)           # pause with reminder
+    view.stop_protection()                # stop
+    view.start_reenrollment()             # re-enroll
+    view.start_over_enrollment()          # start over
+    view.quit_application()               # quit while running
+    view._save_app_lock(False)            # disable PIN
+    view._change_app_pin()                # change PIN
+
+    assert sup.stop_calls == 0
+    assert sup.enrollment_calls == 0
+    assert view._pin.configured
+    assert not view._quitting
+    view.close()
+
+
+def test_helium_ui_geometry_at_720x510_and_340px_tray(qapp, tmp_path):
+    (tmp_path / "embeddings_v2_meta.json").write_text(json.dumps({
+        "profile": "continuous-coverage",
+        "selected_count": 4,
+        "selected_samples": [
+            {"angle": "center"}, {"angle": "left_mild"}, {"angle": "right_wide"}, {"angle": "bright"},
+        ],
+    }), encoding="utf-8")
+    sup = FakeSupervisor(RuntimeStatus.RUNNING, enrollment_present=True)
+    view = ControlCenter(sup, tmp_path / "settings.json")
+    assert [b.text() for b in view._nav] == ["Overview", "Protection", "Activity", "Enrollment", "Appearance"]
+    assert view._quick.width() == 340
+    assert view._quick.layout().minimumSize().width() <= 340
+    assert "diagnostics" not in view._quick.routes
+    assert view._quick.lock_mode.text() == "Current: Unknown · Next start: Privacy overlay"
+    assert len(view._quick.routes) == 2
+    assert view._quick.open_center.text() == "Open Control Center"
+
+    view.resize(720, 510)
+    view.show()
+    qapp.processEvents()
+    for index in range(len(view._nav)):
+        view.show_page(index)
+        qapp.processEvents()
+        assert view._stack.currentWidget().horizontalScrollBar().maximum() == 0, view._nav[index].text()
+    view.show_diagnostics()
+    qapp.processEvents()
+    assert view._stack.currentWidget().horizontalScrollBar().maximum() == 0, "Diagnostics"
+
+    # Also verify Unknown coverage state fits cleanly without horizontal overflow.
+    (tmp_path / "embeddings_v2_meta.json").write_text("{bad", encoding="utf-8")
+    view.refresh()
+    view.show_page(3)
+    qapp.processEvents()
+    assert view._stack.currentWidget().horizontalScrollBar().maximum() == 0, "Enrollment unknown"
+    view.hide()

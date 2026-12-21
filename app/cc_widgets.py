@@ -690,3 +690,294 @@ class EventMarker(QWidget):
         p.setPen(QPen(colour, 1.5))
         p.setBrush(colour if self._first else QColor(theme_for(self).bg))
         p.drawEllipse(QPointF(x, y), 3.1, 3.1)
+
+
+POSE_BUCKETS = (
+    "center", "left_mild", "left_wide", "right_mild", "right_wide",
+    "up", "down", "up_left", "up_right", "down_left", "down_right",
+    "tilt_left", "tilt_right",
+)
+CONTEXT_BUCKETS = ("near", "far", "dim", "bright")
+RECOGNIZED_BUCKETS = frozenset(POSE_BUCKETS + CONTEXT_BUCKETS)
+
+_BUCKET_LABELS = {
+    "center": "Straight ahead",
+    "left_mild": "Slight left",
+    "left_wide": "Wide left",
+    "right_mild": "Slight right",
+    "right_wide": "Wide right",
+    "up": "Up",
+    "down": "Down",
+    "up_left": "Up-left",
+    "up_right": "Up-right",
+    "down_left": "Down-left",
+    "down_right": "Down-right",
+    "tilt_left": "Tilt left",
+    "tilt_right": "Tilt right",
+    "near": "Near",
+    "far": "Far",
+    "dim": "Dim light",
+    "bright": "Bright light",
+}
+
+
+class EnrollmentCoverageMap(QWidget):
+    """Read-only vector visualization of non-biometric coverage bucket counts."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._counts: dict[str, int] | None = None
+        self._selected_count: int | None = None
+        self._pitch_reliable: bool | None = None
+        self._reason = "Coverage metadata unavailable."
+        self.setMinimumHeight(138)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setAccessibleName("Saved face profile coverage map")
+        self._sync_accessibility()
+
+    def sizeHint(self) -> QSize:  # type: ignore[override]
+        return QSize(560, 144)
+
+    def minimumSizeHint(self) -> QSize:  # type: ignore[override]
+        return QSize(260, 138)
+
+    @property
+    def is_unknown(self) -> bool:
+        return self._counts is None
+
+    @property
+    def coverage_counts(self) -> dict[str, int] | None:
+        return None if self._counts is None else dict(self._counts)
+
+    def set_coverage(
+        self,
+        counts: dict[str, int] | None,
+        *,
+        selected_count: int | None = None,
+        pitch_reliable: bool | None = None,
+        reason: str = "",
+    ) -> None:
+        cleaned: dict[str, int] | None = None
+        if isinstance(counts, dict):
+            valid = {
+                key: value
+                for key, value in counts.items()
+                if key in RECOGNIZED_BUCKETS and type(value) is int and value > 0
+            }
+            if valid:
+                cleaned = valid
+        clean_selected = selected_count if type(selected_count) is int and selected_count > 0 else None
+        clean_pitch = pitch_reliable if type(pitch_reliable) is bool else None
+        clean_reason = reason.strip() if isinstance(reason, str) and reason.strip() else "Coverage metadata unavailable."
+        state = (cleaned, clean_selected, clean_pitch, clean_reason)
+        if state == (self._counts, self._selected_count, self._pitch_reliable, self._reason):
+            return
+        self._counts, self._selected_count, self._pitch_reliable, self._reason = state
+        self._sync_accessibility()
+        self.update()
+
+    def _sync_accessibility(self) -> None:
+        if self._counts is None:
+            text = f"Coverage: Unknown. {self._reason}"
+            self.setAccessibleDescription(text)
+            self.setToolTip(text)
+            return
+        pose_hit = sum(1 for key in POSE_BUCKETS if key in self._counts)
+        lines = [f"Recorded {pose_hit} of {len(POSE_BUCKETS)} pose views (read-only metadata):"]
+        for key in POSE_BUCKETS + CONTEXT_BUCKETS:
+            if key in self._counts:
+                lines.append(f"{_BUCKET_LABELS[key]}: {self._counts[key]}")
+        self.setAccessibleDescription(
+            f"Recorded {pose_hit} of {len(POSE_BUCKETS)} pose views from non-biometric profile metadata."
+        )
+        self.setToolTip("\n".join(lines))
+
+    def _draw_arc_band(
+        self,
+        painter: QPainter,
+        center: QPointF,
+        inner_r: float,
+        outer_r: float,
+        mid_deg: float,
+        span_deg: float,
+        filled: bool,
+        theme,
+    ) -> None:
+        start = mid_deg - span_deg / 2.0
+        outer_rect = QRectF(center.x() - outer_r, center.y() - outer_r, outer_r * 2, outer_r * 2)
+        inner_rect = QRectF(center.x() - inner_r, center.y() - inner_r, inner_r * 2, inner_r * 2)
+        path = QPainterPath()
+        path.arcMoveTo(outer_rect, start)
+        path.arcTo(outer_rect, start, span_deg)
+        path.arcTo(inner_rect, start + span_deg, -span_deg)
+        path.closeSubpath()
+        accent = QColor(theme.accent)
+        painter.setBrush(with_alpha(accent, 210) if filled else QColor(theme.raised))
+        painter.setPen(QPen(accent if filled else QColor(theme.line), 1.0))
+        painter.drawPath(path)
+
+    def paintEvent(self, _event) -> None:  # type: ignore[override]
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        theme = theme_for(self)
+        w = float(self.width())
+        h = float(self.height())
+        if w < 10 or h < 10:
+            p.end()
+            return
+
+        compact = w < 390
+        outer_r = min(44.0 if not compact else 36.0, max(24.0, h / 2.0 - 18.0))
+        cx = outer_r + 22.0
+        cy = h / 2.0
+        center = QPointF(cx, cy)
+
+        # Backplate ring
+        p.setPen(QPen(QColor(theme.line), 1.0))
+        p.setBrush(QColor(theme.bg))
+        p.drawEllipse(center, outer_r + 3.0, outer_r + 3.0)
+
+        if self._counts is None:
+            dash_pen = QPen(with_alpha(QColor(theme.muted), 145), 1.4, Qt.PenStyle.DashLine)
+            p.setPen(dash_pen)
+            p.setBrush(QColor(theme.raised))
+            p.drawEllipse(center, outer_r - 2.0, outer_r - 2.0)
+            p.setPen(QPen(with_alpha(QColor(theme.muted), 90), 1.0, Qt.PenStyle.DotLine))
+            p.drawEllipse(center, outer_r * 0.56, outer_r * 0.56)
+            q_font = QFont(self.font())
+            q_font.setPixelSize(18)
+            q_font.setWeight(QFont.Weight.DemiBold)
+            p.setFont(q_font)
+            p.setPen(QColor(theme.muted))
+            p.drawText(QRectF(cx - 18, cy - 18, 36, 36), int(Qt.AlignmentFlag.AlignCenter), "?")
+        else:
+            # Outer 8 pose sectors (matches daemon/enrollment_coverage.py SECTOR_ANGLE)
+            outer_sectors = (
+                ("right_wide", 0.0),
+                ("up_right", 45.0),
+                ("up", 90.0),
+                ("up_left", 135.0),
+                ("left_wide", 180.0),
+                ("down_left", 225.0),
+                ("down", 270.0),
+                ("down_right", 315.0),
+            )
+            for key, mid in outer_sectors:
+                self._draw_arc_band(p, center, outer_r * 0.67, outer_r, mid, 39.0, key in self._counts, theme)
+            # Inner mild yaw and tilt bands
+            self._draw_arc_band(p, center, outer_r * 0.36, outer_r * 0.61, 0.0, 56.0, "right_mild" in self._counts, theme)
+            self._draw_arc_band(p, center, outer_r * 0.36, outer_r * 0.61, 180.0, 56.0, "left_mild" in self._counts, theme)
+            self._draw_arc_band(p, center, outer_r * 0.36, outer_r * 0.61, 125.0, 28.0, "tilt_left" in self._counts, theme)
+            self._draw_arc_band(p, center, outer_r * 0.36, outer_r * 0.61, 55.0, 28.0, "tilt_right" in self._counts, theme)
+            # Center disc
+            center_r = outer_r * 0.27
+            accent = QColor(theme.accent)
+            p.setBrush(with_alpha(accent, 225) if "center" in self._counts else QColor(theme.raised))
+            p.setPen(QPen(accent if "center" in self._counts else QColor(theme.line), 1.0))
+            p.drawEllipse(center, center_r, center_r)
+
+        # Cardinal marks around the compass
+        mark_font = QFont(self.font())
+        mark_font.setPixelSize(10)
+        mark_font.setWeight(QFont.Weight.DemiBold)
+        p.setFont(mark_font)
+        p.setPen(QColor(theme.muted))
+        label_r = outer_r + 11.0
+        for text, dx, dy in (("U", 0, -label_r), ("D", 0, label_r), ("L", -label_r, 0), ("R", label_r, 0)):
+            p.drawText(QRectF(cx + dx - 8, cy + dy - 7, 16, 14), int(Qt.AlignmentFlag.AlignCenter), text)
+
+        # Right-side factual summary
+        rx = cx + outer_r + (28.0 if not compact else 22.0)
+        rw = max(0.0, w - rx - 6.0)
+        if rw < 60.0:
+            p.end()
+            return
+
+        title_font = QFont(self.font())
+        title_font.setPixelSize(13)
+        title_font.setWeight(QFont.Weight.DemiBold)
+        meta_font = QFont(self.font())
+        meta_font.setPixelSize(11)
+
+        if self._counts is None:
+            p.setFont(title_font)
+            p.setPen(QColor(theme.text))
+            p.drawText(QRectF(rx, cy - 28, rw, 20), int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                       "Coverage: Unknown")
+            p.setFont(meta_font)
+            p.setPen(QColor(theme.muted))
+            p.drawText(QRectF(rx, cy - 4, rw, 44),
+                       int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap),
+                       self._reason)
+            p.end()
+            return
+
+        pose_hit = sum(1 for key in POSE_BUCKETS if key in self._counts)
+        p.setFont(title_font)
+        p.setPen(QColor(theme.text))
+        headline = f"{pose_hit} of {len(POSE_BUCKETS)} pose views recorded"
+        if self._pitch_reliable is False:
+            headline += " (vertical optional)"
+        fm_title = p.fontMetrics()
+        p.drawText(QRectF(rx, 10, rw, 20), int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                   fm_title.elidedText(headline, Qt.TextElideMode.ElideRight, int(rw)))
+
+        # Row 1: 13 discrete pose bucket segments (5 core + 8 extended)
+        p.setFont(meta_font)
+        fm_meta = p.fontMetrics()
+        label_w = 68.0 if not compact else 54.0
+        row_y = 42.0
+        p.setPen(QColor(theme.muted))
+        p.drawText(QRectF(rx, row_y, label_w, 16), int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                   fm_meta.elidedText("Head pose", Qt.TextElideMode.ElideRight, int(label_w)))
+        bar_x = rx + label_w + 6.0
+        bar_w = max(40.0, rw - label_w - 6.0)
+        core_gap = 6.0
+        seg_gap = 3.0
+        seg_w = max(3.0, (bar_w - core_gap - seg_gap * (len(POSE_BUCKETS) - 1)) / len(POSE_BUCKETS))
+        accent = QColor(theme.accent)
+        x = bar_x
+        for index, key in enumerate(POSE_BUCKETS):
+            if index == 5:
+                x += core_gap
+            filled = key in self._counts
+            seg_rect = QRectF(x, row_y + 2.0, seg_w, 12.0)
+            p.setBrush(with_alpha(accent, 210) if filled else QColor(theme.raised))
+            p.setPen(QPen(accent if filled else QColor(theme.line), 1.0))
+            p.drawRoundedRect(seg_rect, 3.0, 3.0)
+            x += seg_w + seg_gap
+
+        # Rows 2 & 3: Distance & Light pills with factual counts only
+        for row_idx, (caption, keys) in enumerate((
+            ("Distance", (("near", "Near"), ("far", "Far"))),
+            ("Light", (("dim", "Dim"), ("bright", "Bright"))),
+        )):
+            ry = 72.0 + row_idx * 30.0
+            p.setFont(meta_font)
+            p.setPen(QColor(theme.muted))
+            p.drawText(QRectF(rx, ry, label_w, 22), int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                       fm_meta.elidedText(caption, Qt.TextElideMode.ElideRight, int(label_w)))
+            pill_gap = 8.0
+            pill_w = max(44.0, (bar_w - pill_gap) / 2.0)
+            for i, (key, title) in enumerate(keys):
+                px = bar_x + i * (pill_w + pill_gap)
+                rect = QRectF(px, ry, pill_w, 22.0)
+                count = self._counts.get(key)
+                if count:
+                    p.setBrush(QColor(theme.selected))
+                    p.setPen(QPen(accent, 1.0))
+                    text = f"{title}: {count}"
+                    ink = QColor(theme.text)
+                else:
+                    p.setBrush(QColor(theme.raised))
+                    p.setPen(QPen(QColor(theme.line), 1.0))
+                    text = f"{title}: —"
+                    ink = QColor(theme.muted)
+                p.drawRoundedRect(rect, 5.0, 5.0)
+                p.setPen(ink)
+                p.drawText(
+                    rect.adjusted(6, 0, -6, 0),
+                    int(Qt.AlignmentFlag.AlignCenter),
+                    fm_meta.elidedText(text, Qt.TextElideMode.ElideRight, int(max(1.0, pill_w - 12))),
+                )
+        p.end()

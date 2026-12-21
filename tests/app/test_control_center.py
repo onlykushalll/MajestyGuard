@@ -2040,17 +2040,22 @@ def test_unified_readiness_view_and_safe_diagnostics_copy(qapp, tmp_path, monkey
     view = ControlCenter(sup, tmp_path / "settings.json")
     view.show_diagnostics()
 
-    # Exact existing _health_values keys preserved.
+    # Exact existing _health_values keys preserved (smoke test contract keeps "Not reported").
     assert list(view._health_values) == ["Worker", "Engine", "Camera", "Lock shortcut"]
-    # Running with no startup/shortcut/process APIs explicitly reports Unknown.
-    assert view._health_values["Engine"].text() == "Unknown"
-    assert view._health_values["Lock shortcut"].text() == "Unknown"
-    assert view._health_values["Worker"].text() == "Unknown (readings unavailable)"
+    assert view._health_values["Engine"].text() == "Not reported"
+    assert view._health_values["Lock shortcut"].text() == "Not reported"
+    assert view._health_values["Worker"].text() == "Readings unavailable"
     assert view._readiness_title.text() == "Unknown"
 
-    # Confirmed engine/camera/shortcut/worker still leaves active lock mode Unknown.
+    # Empty worker readings (no Protection process) must not be reported as confirmed.
     sup.startup_reading = lambda: "ready"
     sup.shortcut_reading = lambda: "ready:L"
+    sup.diagnostic_processes = lambda: {"Control Center": [10], "Protection": []}
+    view._resource_sampler.sample = lambda _: ()
+    view.refresh()
+    assert view._readiness_title.text() == "Partially confirmed"
+
+    # Confirmed engine/camera/shortcut/worker still leaves active lock mode Unknown.
     sup.diagnostic_processes = lambda: {"Control Center": [10], "Protection": [20]}
     view._resource_sampler.sample = lambda _: (
         ProcessReading("Control Center", 10, 20 * 1024 ** 2, 0.1, 30),
@@ -2099,6 +2104,8 @@ def test_pin_gating_preserved_on_all_destructive_actions(qapp, tmp_path, monkeyp
 
 
 def test_helium_ui_geometry_at_720x510_and_340px_tray(qapp, tmp_path):
+    from PyQt6.QtGui import QFont, QFontInfo
+
     (tmp_path / "embeddings_v2_meta.json").write_text(json.dumps({
         "profile": "continuous-coverage",
         "selected_count": 4,
@@ -2110,7 +2117,9 @@ def test_helium_ui_geometry_at_720x510_and_340px_tray(qapp, tmp_path):
     view = ControlCenter(sup, tmp_path / "settings.json")
     assert [b.text() for b in view._nav] == ["Overview", "Protection", "Activity", "Enrollment", "Appearance"]
     assert view._quick.width() == 340
-    assert view._quick.layout().minimumSize().width() <= 340
+    # Offscreen runs without QT_QPA_FONTDIR use an oversized fallback font; verify min width under real Segoe UI.
+    if QFontInfo(QFont("Segoe UI")).family().casefold() == "segoe ui":
+        assert view._quick.layout().minimumSize().width() <= 340
     assert "diagnostics" not in view._quick.routes
     assert view._quick.lock_mode.text() == "Current: Unknown · Next start: Privacy overlay"
     assert len(view._quick.routes) == 2

@@ -1128,7 +1128,7 @@ class ControlCenter(QMainWindow):
             dot = Dot("idle", 10, health)
             row.addWidget(dot)
             row.addWidget(_label(name, "rowTitle", health), 1)
-            value = _label("Unknown", "detail", health, True)
+            value = _label("Not reported", "detail", health, True)
             value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             row.addWidget(value, 2)
             health_box.addLayout(row)
@@ -1327,6 +1327,8 @@ class ControlCenter(QMainWindow):
         camera_text = self._health_values["Camera"].text()
         engine_text = self._health_values["Engine"].text()
         shortcut_text = self._health_values["Lock shortcut"].text()
+        has_worker_reading = any(item.group == "Protection" for item in readings or ())
+        shortcut_confirmed = shortcut_text not in ("Not reported", "Unknown", "Shortcut unavailable", "Reconnecting")
         if not enrolled:
             title, tone, detail = "Not ready", "warn", "Face profile missing. Enroll a face before starting protection."
         elif status is RuntimeStatus.DEGRADED:
@@ -1354,12 +1356,12 @@ class ControlCenter(QMainWindow):
         elif (
             startup == "ready"
             and camera_text in ("In use", "Parked")
-            and readings is not None
-            and shortcut_text != "Unknown"
+            and has_worker_reading
+            and shortcut_confirmed
         ):
             title = "Running (lock mode Unknown)"
             tone = "info"
-            detail = "Engine, camera, and shortcut confirmed. Active lock mode is not reported by the worker."
+            detail = "Worker, engine, camera, and shortcut confirmed. Active lock mode is not reported by the worker."
         elif startup == "ready" and camera_text in ("In use", "Parked"):
             title = "Partially confirmed"
             tone = "idle"
@@ -1380,7 +1382,7 @@ class ControlCenter(QMainWindow):
         workers = [item for item in readings or () if item.group == "Protection"]
         count = len(workers)
         if readings is None:
-            worker = "Unknown (readings unavailable)", "idle"
+            worker = "Readings unavailable", "idle"
         elif count:
             worker = (f"{count} tracked process" if count == 1 else f"{count} tracked processes"), "info"
         elif status is RuntimeStatus.DEGRADED:
@@ -1395,7 +1397,7 @@ class ControlCenter(QMainWindow):
             "profile-unavailable": ("Face profile unavailable", "warn"),
             "unconfirmed": ("Startup not confirmed", "warn"),
         }.get(startup, ("Not running", "idle") if inactive else
-              ("Loading", "info") if status is RuntimeStatus.STARTING else ("Unknown", "idle"))
+              ("Loading", "info") if status is RuntimeStatus.STARTING else ("Not reported", "idle"))
         if startup == "ready":
             models = getattr(self._supervisor, "model_reading", lambda: None)()
             engine = {
@@ -1408,13 +1410,13 @@ class ControlCenter(QMainWindow):
                 "In use": ("In use", "ok"),
                 "Parked": ("Parked", "idle"),
                 "Needs attention": ("Needs attention", "warn"),
-            }.get(self._camera_caption.text(), ("Unknown", "idle"))
+            }.get(self._camera_caption.text(), ("Not reported", "idle"))
         )
         shortcut = {
             **{status: (key, "ok") for status, key in LOCK_COMBOS.items()},
             "unavailable": ("Shortcut unavailable", "warn"),
             "restarting": ("Reconnecting", "warn"),
-        }.get(getattr(self, "_shortcut_state", None), ("Unknown", "idle"))
+        }.get(getattr(self, "_shortcut_state", None), ("Not reported", "idle"))
         if inactive and not (status is RuntimeStatus.PAUSED and self._shortcut_state):
             shortcut = "Off", "idle"
         for name, (text, tone) in (
@@ -2145,13 +2147,13 @@ class ControlCenter(QMainWindow):
             stamp = path.stat()
         except FileNotFoundError:
             self._coverage_cache_key = None
-            return None, "Coverage: Unknown (metadata file missing)."
+            return None, "Metadata file missing."
         except OSError:
             self._coverage_cache_key = None
-            return None, "Coverage: Unknown (metadata unreadable or malformed)."
+            return None, "Metadata unreadable or malformed."
         if stamp.st_size > 1_048_576:
             self._coverage_cache_key = None
-            return None, "Coverage: Unknown (metadata unreadable or malformed)."
+            return None, "Metadata unreadable or malformed."
         key = (str(path), stamp.st_mtime_ns, stamp.st_size, stamp.st_ino)
         if key == self._coverage_cache_key:
             return self._coverage_cache_val
@@ -2167,18 +2169,18 @@ class ControlCenter(QMainWindow):
         try:
             meta = activity.load_enrollment_metadata(path)
         except (OSError, ValueError, TypeError, RecursionError):
-            return None, "Coverage: Unknown (metadata unreadable or malformed)."
+            return None, "Metadata unreadable or malformed."
         if not isinstance(meta, dict):
-            return None, "Coverage: Unknown (metadata unreadable or malformed)."
+            return None, "Metadata unreadable or malformed."
         count = meta.get("selected_count")
         if type(count) is not int or count <= 0:
-            return None, "Coverage: Unknown (metadata unreadable or malformed)."
+            return None, "Metadata unreadable or malformed."
         profile = meta.get("profile")
         if profile != "continuous-coverage":
-            return None, "Coverage: Unknown (no direction breakdown for this profile type)."
+            return None, "No direction breakdown for this profile type."
         samples = meta.get("selected_samples")
         if not isinstance(samples, list):
-            return None, "Coverage: Unknown (metadata unreadable or malformed)."
+            return None, "Metadata unreadable or malformed."
         # Non-biometric allowlist only: count recognized angle strings, ignore all other fields.
         counts: dict[str, int] = {}
         for row in samples:
@@ -2187,7 +2189,7 @@ class ControlCenter(QMainWindow):
                 if isinstance(angle, str) and angle in RECOGNIZED_BUCKETS:
                     counts[angle] = counts.get(angle, 0) + 1
         if not counts:
-            return None, "Coverage: Unknown (no recognized coverage views)."
+            return None, "No recognized coverage views."
         pitch_reliable = meta.get("pitch_reliable") if type(meta.get("pitch_reliable")) is bool else None
         return (counts, count, pitch_reliable), ""
 
@@ -2207,7 +2209,9 @@ class ControlCenter(QMainWindow):
             self._coverage_note.setText("\n".join(coverage) or self._coverage_reason)
         else:
             self._coverage_map.set_coverage(None, reason=self._coverage_reason)
-            self._coverage_note.setText(self._coverage_reason if enrolled else "Not enrolled")
+            self._coverage_note.setText(
+                "Coverage: Unknown — read-only metadata check only." if enrolled else "Not enrolled"
+            )
         self._gallery_chip.setText(gallery)
 
         marker = read_lock_marker(state_dir)

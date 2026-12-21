@@ -24,6 +24,49 @@ def test_panel_animates_only_while_visible_and_dissolves(tmp_path, monkeypatch):
     assert not panel.isVisible() and not panel.mark._timer.isActive()
 
 
+def test_secondary_launch_uses_the_live_centers_show_gate(monkeypatch):
+    import uuid
+    import pytest
+    from PyQt6.QtCore import QObject, QEventLoop
+    from app import activation
+
+    if os.name != "nt":
+        pytest.skip("Windows activation event")
+    monkeypatch.setattr(activation, "_NAME", "Local\\MGTest." + uuid.uuid4().hex)
+    app = QApplication.instance() or QApplication([])
+    loop = QEventLoop()
+    requests = []
+
+    class Receiver(QObject):
+        locked = True
+
+        def show_center(self):
+            requests.append("dropped" if self.locked else "opened")
+            loop.quit()
+
+    center = Receiver()
+    activation.listen(center)
+    activation.listen(center)
+    activation.request_open()
+    timeout = QTimer(interval=900, singleShot=True)
+    timeout.timeout.connect(loop.quit)
+    timeout.start()
+    loop.exec()
+    timeout.stop()
+    assert requests == ["dropped"]
+    center.locked = False
+    timeout.start(75)
+    loop.exec()
+    assert requests == ["dropped"]
+    activation.request_open()
+    timeout.start(900)
+    loop.exec()
+    timeout.stop()
+    assert requests == ["dropped", "opened"]
+    center._open_notifier.setEnabled(False)
+    center._open_notifier.event_handle.Close()
+
+
 def test_startup_paints_first_and_event_loop_stays_responsive_until_ready(tmp_path, monkeypatch):
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     app = QApplication.instance() or QApplication([])

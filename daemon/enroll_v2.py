@@ -1175,7 +1175,7 @@ def main() -> int:
 
     tmp_out = OUT_FILE.with_name(f"{OUT_FILE.name}.{os.getpid()}.tmp")
     try:
-        from enrollment_commit import _enrollment_write_mutex
+        from enrollment_commit import GALLERY_DESCRIPTION, _enrollment_write_mutex
         with _enrollment_write_mutex():
             verdict = _gate.check_continuity(arr, OUT_FILE)
             if not verdict.allowed:
@@ -1195,7 +1195,7 @@ def main() -> int:
             try:
                 import win32crypt
                 encrypted = win32crypt.CryptProtectData(
-                    buf.getvalue(), "MajestyGuard biometric embeddings", None, None, None, 0
+                    buf.getvalue(), GALLERY_DESCRIPTION, None, None, None, 1
                 )
                 tmp_out.write_bytes(encrypted)
                 os.replace(tmp_out, OUT_FILE)

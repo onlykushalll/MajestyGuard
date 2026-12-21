@@ -15,9 +15,9 @@ import logging
 from pathlib import Path
 import threading
 import time
-from pathlib import Path
 
 from app.config import load_settings
+from daemon.session_monitor import input_desktop_available
 
 from PyQt6.QtCore import QAbstractAnimation, QEasingCurve, QEvent, QObject, QPointF, QPropertyAnimation, QRect, QRectF, Qt, QTimer, pyqtProperty, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import (
@@ -630,8 +630,49 @@ def recover_gestures_after_crash() -> None:
         pass
 
 
+def _coverage_points(bounds):
+    """Physical pixels on a single display, including side panels and Start."""
+    left, top, right, bottom = bounds
+    w, h = max(0, right - left - 1), max(0, bottom - top - 1)
+    return [(left + int(w * x), top + int(h * y)) for x in (.04, .5, .96)
+            for y in (.09, .5, .88)]
+
+
+def _field_size(width: int, height: int, *, constrained: bool) -> tuple[int, int]:
+    # This bitmap contains only a diffuse light field. HUD and lettering
+    # render separately at native resolution, even on a large display wall.
+    budget = 800_000 if constrained else 3_000_000
+    ratio = min(1., math.sqrt(budget / max(1, width * height)))
+    return max(16, int(width * ratio)), max(16, int(height * ratio))
+
+
+def _surface_obscured() -> bool:
+    """Sample window ownership only. Never read another application's content."""
+    if QGuiApplication.platformName() != "windows":
+        return False
+    try:
+        import win32api
+        import win32gui
+        import win32process
+
+        pid = os.getpid()
+        displays = win32api.EnumDisplayMonitors()
+        for _, _, bounds in displays:
+            for point in _coverage_points(bounds):
+                window = win32gui.WindowFromPoint(point)
+                if not window or win32process.GetWindowThreadProcessId(window)[1] != pid:
+                    return True
+        return not displays
+    except Exception:
+        # Unknown coverage must not be presented as confirmed coverage.
+        return True
+
+
 def _install_hooks(overlay=None) -> None:
     global _overlay_locked, _mouse_locked, _hook_thread, _hook_thread_stop, _hooks_ready, _active_overlay
+    if (_overlay_locked and _mouse_locked and _active_overlay is overlay
+            and _hook_thread is not None and not _hook_thread_stop and _hook_thread.is_alive()):
+        return
     if not _overlay_locked:
         _blocked_keydowns.clear()
         _held_allowlist_keys.clear()
@@ -668,10 +709,12 @@ def _uninstall_hooks() -> None:
     _active_overlay = None
     _blocked_keydowns.clear()
     _held_allowlist_keys.clear()
-    _release_cursor_lock()
-    _restore_accessibility_shortcuts()
-    _restore_gestures()
     _hook_thread_stop = True
+    for release in (_release_cursor_lock, _restore_accessibility_shortcuts, _restore_gestures):
+        try:
+            release()
+        except Exception:
+            logging.getLogger("MajestyGuard.UI").exception("Could not finish %s", release.__name__)
 
     with _hook_lock:
         kb_id = _kb_hook_id
@@ -744,7 +787,8 @@ class SoftLockOverlay(QWidget):
         self._backdrops = _BackdropResults()
         self._backdrops.ready.connect(self._apply_backdrop)
         self._render_id = 0
-        self._lens_src = None          # BGR uint8, half-res, logical px * 0.5
+        self._lens_src = None
+        self._lens_scale = .5
         self._lens_cache: dict = {}
         self._tick_count = 0
         self._widget_keys: set[int] = set()
@@ -784,12 +828,15 @@ class SoftLockOverlay(QWidget):
         self._desktop_follower_init_attempted = False
         self._last_desktop_check = 0.0
         self._desktop_changed_while_locked = False
+        self._input_away = False
+        self._surface_obscured = False
         self._last_reduced_paint_sec = -1
         self._connected_screens = {}
 
         self._setup_window()
         self._setup_motion()
         self._fit_virtual_screen()
+        self._preview = QPixmap.fromImage(self._ambient_image(288, 288 * self.height() // max(1, self.width())))
 
         app = QGuiApplication.instance()
         if app is not None:
@@ -832,6 +879,7 @@ class SoftLockOverlay(QWidget):
             | Qt.WindowType.Tool
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_AcceptTouchEvents, True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setMouseTracking(True)
@@ -884,7 +932,7 @@ class SoftLockOverlay(QWidget):
         self._layout_cache = None
 
     def _force_topmost(self) -> None:
-        if QGuiApplication.platformName() != "windows":
+        if self._input_away or QGuiApplication.platformName() != "windows":
             return
         try:
             ctypes.windll.user32.SetWindowPos(
@@ -1033,6 +1081,8 @@ class SoftLockOverlay(QWidget):
         if new_lock or relocking:
             self._lock_generation += 1
             self._desktop_changed_while_locked = False
+            self._input_away = False
+            self._surface_obscured = False
             self._guard_warning_since = None
             self._guard_handoff_sent = False
         if relocking:
@@ -1083,23 +1133,31 @@ class SoftLockOverlay(QWidget):
 
         def _worker():
             try:
-                shot_image = SoftLockOverlay._ambient_image(rect.width(), rect.height())
+                if render_id != self._render_id:
+                    return
+                try:
+                    import psutil
+                    constrained = psutil.virtual_memory().available < 1024**3
+                except Exception:
+                    constrained = True
+                width, height = _field_size(rect.width(), rect.height(), constrained=constrained)
+                shot_image = SoftLockOverlay._ambient_image(width, height)
+                if shot_image.isNull():
+                    return
                 lens_src = None
-                if _glass is not None and _glass.glass_enabled():
+                if not constrained and _glass is not None and _glass.glass_enabled():
                     try:
                         # What the glass lenses refract: the generated field at half
                         # resolution, lightly softened so rims stay crisp.
                         half = shot_image.scaled(
-                            max(1, rect.width() // 2),
-                            max(1, rect.height() // 2),
+                            width // 2,
+                            height // 2,
                             Qt.AspectRatioMode.IgnoreAspectRatio,
                             Qt.TransformationMode.SmoothTransformation,
                         )
                         bgr = _glass.qimage_to_bgr(half)
                         bgr = _glass.cv2.GaussianBlur(bgr, (0, 0), 1.1)
-                        lens_src = _glass.np.clip(
-                            bgr.astype(_glass.np.float32) * 0.96 + 8.0, 0.0, 255.0
-                        ).astype(_glass.np.uint8)
+                        lens_src = _glass.cv2.convertScaleAbs(bgr, alpha=.96, beta=8.)
                     except Exception as lens_exc:
                         import logging
                         logging.getLogger("MajestyGuard.UI").warning("Glass backdrop unavailable: %s", lens_exc)
@@ -1108,6 +1166,8 @@ class SoftLockOverlay(QWidget):
                 # Static layer: the generated field, a light veil for text
                 # contrast, a top highlight, a bottom shade and film grain.
                 cache = QImage(shot_image.size(), QImage.Format.Format_ARGB32)
+                if cache.isNull() or render_id != self._render_id:
+                    return
                 cache.fill(Qt.GlobalColor.transparent)
                 painter = QPainter(cache)
                 painter.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -1133,7 +1193,10 @@ class SoftLockOverlay(QWidget):
                 logging.getLogger("MajestyGuard.UI").error("Asynchronous background render failed: %s", e)
 
         import threading
-        threading.Thread(target=_worker, name="mg-bg-blur", daemon=True).start()
+        try:
+            threading.Thread(target=_worker, name="mg-bg-blur", daemon=True).start()
+        except (RuntimeError, MemoryError):
+            logging.getLogger("MajestyGuard.UI").warning("Using lightweight lock backdrop")
 
     @pyqtSlot(QImage, object, int, int)
     def _apply_backdrop(self, image, src, capture_generation, render_id):
@@ -1141,6 +1204,7 @@ class SoftLockOverlay(QWidget):
             return
         self._on_background_ready(image, capture_generation)
         if src is not None:
+            self._lens_scale = src.shape[1] / max(1, self.width())
             self._on_lens_source_ready(src, capture_generation)
 
     def _on_background_ready(self, image: QImage, capture_generation: int) -> None:
@@ -1176,7 +1240,7 @@ class SoftLockOverlay(QWidget):
                 child.update()
 
     def lens_backdrop_for(self, global_pos):
-        """(backdrop, local_x, local_y) for a child window's top-left, or None
+        """(backdrop, local_x, local_y, scale) for a child window's top-left, or None
         when there is no lock backdrop to refract (not locked / not ready)."""
         if (
             self._lens_src is None
@@ -1185,7 +1249,7 @@ class SoftLockOverlay(QWidget):
         ):
             return None
         p = self.mapFromGlobal(global_pos)
-        return self._lens_src, p.x(), p.y()
+        return self._lens_src, p.x(), p.y(), self._lens_scale
 
     def _lens_image(self, rect: QRectF, radius: float, **kw):
         """Cached refractive lens QImage for ``rect`` (integer-snapped), or None."""
@@ -1199,7 +1263,7 @@ class SoftLockOverlay(QWidget):
         img = self._lens_cache.get(key)
         if img is None:
             try:
-                arr = _glass.render_lens(self._lens_src, x, y, w, h, radius, scale=0.5, **kw)
+                arr = _glass.render_lens(self._lens_src, x, y, w, h, radius, scale=self._lens_scale, **kw)
                 img = _glass.bgra_to_qimage(arr)
             except Exception:
                 return None
@@ -1278,21 +1342,54 @@ class SoftLockOverlay(QWidget):
         self._fade.setEndValue(end)
         self._fade.start()
 
+    def _clear_chord(self) -> None:
+        # Ctrl+Alt+Del can deliver key-down here but key-up on another desktop.
+        _blocked_keydowns.clear()
+        _held_allowlist_keys.clear()
+        self._widget_keys.clear()
+        self._tab_gate.reset()
+
+    def _sync_input_desktop(self, available: bool) -> None:
+        if self._input_away == (not available):
+            return
+        self._input_away = not available
+        self._clear_chord()
+        self._surface_obscured = False
+        self._guard_warning_since = None
+        if not available:
+            if _mouse_locked and _active_overlay is self:
+                _release_cursor_lock()
+            return
+        if self._state.name in _LOCK_NAMES and self.isVisible():
+            self._force_topmost()
+            self.raise_()
+            self.activateWindow()
+            self.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
+            self.update()
+
     def _tick(self) -> None:
         now = time.monotonic()
         if not self._reduce_motion and self._lock_shown_at is not None:
             self._phase = ((now - self._lock_shown_at) / 2.75) % 1.0
         due_win32 = (now - getattr(self, "_last_win32_reassert_at", 0.0)) >= 0.22
 
-        if _mouse_locked and due_win32:
-            _engage_cursor_lock()
-
         if _overlay_locked and due_win32:
             self._last_win32_reassert_at = now
+            self._sync_input_desktop(QGuiApplication.platformName() != "windows" or input_desktop_available())
+            if self._input_away:
+                return
+            if _mouse_locked:
+                _engage_cursor_lock()
             self._set_capture_protection(True)
             self._force_topmost()
             self.raise_()
-            self.activateWindow()
+            self._surface_obscured = _surface_obscured()
+            if self._surface_obscured or not self.isActiveWindow():
+                self.activateWindow()
+                self.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
+
+        if self._input_away:
+            return
 
         if _overlay_locked and self.isVisible() and (now - getattr(self, "_last_desktop_check", 0.0)) >= 0.2:
             self._last_desktop_check = now
@@ -1350,7 +1447,7 @@ class SoftLockOverlay(QWidget):
         return self._state.name == "camera_fault"
 
     def _on_tab_pressed(self) -> None:
-        if self._state.name not in _LOCK_NAMES:
+        if self._input_away or self._state.name not in _LOCK_NAMES:
             return
         self._mark_key("TAB")
         # Windows lock is never one stray key: TAB arms, a second TAB within the window confirms.
@@ -1412,15 +1509,17 @@ class SoftLockOverlay(QWidget):
         if self._backdrop_start is not None:
             u = min(1., max(0., (time.monotonic() - self._backdrop_start) / .32))
             mix = u*u*(3. - 2.*u)
-        if self._state.name in _LOCK_NAMES and (self._opacity_value < 1. or mix < 1.):
-            painter.fillRect(self.rect(), QColor("#E9EDF3"))
-        painter.setOpacity(self._opacity_value * mix)
-
-        # Draw the fully pre-rasterized static background cache (instantaneous)
+        locked = self._state.name in _LOCK_NAMES
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        if self._background.isNull() or (locked and (self._opacity_value < 1. or mix < 1.)):
+            painter.setOpacity(1. if locked else self._opacity_value)
+            if self._preview.isNull():
+                painter.fillRect(self.rect(), QColor("#BCCADA"))
+            else:
+                painter.drawPixmap(self.rect(), self._preview)
         if not self._background.isNull():
+            painter.setOpacity(self._opacity_value * (mix if locked else 1.))
             painter.drawPixmap(self.rect(), self._background)
-        else:
-            painter.fillRect(self.rect(), QColor("#E9EDF3"))
 
         painter.setOpacity(self._opacity_value)
         if self._manual_intro_at is not None:
@@ -1482,7 +1581,7 @@ class SoftLockOverlay(QWidget):
             if self._state.multiple_faces:
                 return "Multiple faces", "Only you should be in view for the next check."
             if self._state.repeated_frames:
-                return "Repeated frames", "Face check paused. Press TAB twice for Windows sign-in."
+                return "Repeated frames", "Turn slightly on retry, or press TAB twice for Windows sign-in."
             if self._state.models_unavailable:
                 return self._state.label, "Press Space to retry or TAB twice for Windows sign-in."
             if name == "verifying_lock" and self._state.progress is not None:
@@ -1721,6 +1820,8 @@ class SoftLockOverlay(QWidget):
         painter.restore()
 
     def _input_warning(self) -> str:
+        if self._surface_obscured:
+            return "Window coverage uncertain. TAB twice locks Windows."
         if self._desktop_changed_while_locked:
             return "Desktop switched. Press TAB twice to lock Windows."
         if _active_overlay is self and (not _kb_hook_id or not _mouse_hook_id):
@@ -1745,6 +1846,7 @@ class SoftLockOverlay(QWidget):
 
     def can_request_verification(self) -> bool:
         return (self._state.name in {"locked_passive", "soft_locked", "social_lock", "camera_fault"}
+                and not self._input_away
                 and not self._state.windows_handoff_pending
                 and time.monotonic() >= self._windows_lock_retry_at)
 
@@ -1836,6 +1938,10 @@ class SoftLockOverlay(QWidget):
                 event.accept()
                 return True
             if kind == QEvent.Type.WindowDeactivate:
+                self._clear_chord()
+                if QGuiApplication.platformName() == "windows" and not input_desktop_available():
+                    self._sync_input_desktop(False)
+                    return True
                 self._force_topmost()
                 self.raise_()
                 self.activateWindow()

@@ -46,7 +46,7 @@ class FakeProcess:
 
 @pytest.fixture(autouse=True)
 def simulate_worker_control(monkeypatch):
-    def request(pid, action):
+    def request(pid, action, **options):
         worker = _fake_workers.get(pid)
         if worker is None:
             return None
@@ -58,6 +58,7 @@ def simulate_worker_control(monkeypatch):
 
 def test_supervisor_launches_daemon_with_safe_daily_use_environment(tmp_path, monkeypatch):
     monkeypatch.setenv("MG_FORCE_LOCK_STARTUP", "1")
+    monkeypatch.setenv("MG_MANUAL_LOCK_ONCE", "1")
     launched = {}
     daemon_entry = tmp_path / "daemon" / "main.py"
     daemon_entry.parent.mkdir()
@@ -76,7 +77,58 @@ def test_supervisor_launches_daemon_with_safe_daily_use_environment(tmp_path, mo
     assert launched["env"]["MG_OVERLAY_WATCHDOG"] == "1"
     assert launched["env"]["MG_IDLE_TIMEOUT"] == "60"
     assert "MG_FORCE_LOCK_STARTUP" not in launched["env"]
+    assert "MG_MANUAL_LOCK_ONCE" not in launched["env"]
     assert supervisor.status() is RuntimeStatus.RUNNING
+
+
+def test_offline_model_check_uses_required_files_not_manifest_supplied_paths(tmp_path):
+    import hashlib
+    import json
+    sup = Supervisor(tmp_path, Path("python.exe"), tmp_path / "settings.json", local_app_data=tmp_path)
+    manifest, *names = runtime_module.PACKAGED_MODEL_FILES
+    hashes = {}
+    for name in names:
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"model")
+        hashes[name] = hashlib.sha256(b"model").hexdigest()
+    (tmp_path / manifest).write_text(json.dumps(hashes))
+    assert "All 6" in sup.check_model_files()
+    path.write_bytes(b"changed")
+    assert "differ" in sup.check_model_files()
+    path.unlink()
+    assert "missing" in sup.check_model_files()
+
+
+def test_paused_shortcut_is_one_shot_and_never_resumes_protection(tmp_path, monkeypatch):
+    path = tmp_path / "MajestyGuard" / "settings.json"
+    path.parent.mkdir()
+    entry = tmp_path / "daemon" / "main.py"
+    entry.parent.mkdir()
+    entry.touch()
+    sup = Supervisor(tmp_path, Path("python.exe"), path, local_app_data=tmp_path)
+    launched = []
+    monkeypatch.setattr(sup, "_spawn", lambda _, env: launched.append(env) or FakeProcess())
+    assert not sup.lock_once()
+    save_settings(path, RuntimeSettings(paused=True))
+    assert not sup.lock_once()
+    (path.parent / "biometric.mgd").touch()
+    assert sup.lock_once()
+    assert not sup.lock_once() and not sup.resume()
+    assert sup.controls_locked() and not sup.stop()
+    assert load_settings(path).paused and len(launched) == 1
+    assert launched[0]["MG_MANUAL_LOCK_ONCE"] == launched[0]["MG_FORCE_LOCK_STARTUP"] == "1"
+    assert launched[0]["MG_PASSIVE_FPS"] == launched[0]["MG_PERSISTENT_IDLE_LOOP"] == "0"
+    assert sup.status() == RuntimeStatus.PAUSED
+    sup._process.returncode = 0
+    assert sup.maintain() == ""
+    assert sup.status() == RuntimeStatus.PAUSED and not sup.controls_locked()
+    assert sup._process is None and len(launched) == 1
+    assert sup.lock_now() and len(launched) == 2
+    sup._process.returncode = 5
+    sup.maintain()
+    assert "ended" in sup.control_note().lower() and load_settings(path).paused
+    assert sup.status() == RuntimeStatus.PAUSED and len(launched) == 2
 
 
 def test_packaged_worker_environment_does_not_inherit_developer_overrides(monkeypatch):
@@ -91,7 +143,7 @@ def test_packaged_worker_environment_does_not_inherit_developer_overrides(monkey
 def test_unreachable_worker_denial_is_written_only_to_supervisor_chain(tmp_path, monkeypatch):
     supervisor, process, marker = _locked_supervisor(tmp_path)
     marker.write_text("UNLOCKED\n", encoding="utf-8")
-    monkeypatch.setattr(runtime_module, "request_shutdown", lambda *_: None)
+    monkeypatch.setattr(runtime_module, "request_shutdown", lambda *_, **kw: None)
     assert not supervisor.pause()
     assert not process.terminated and not load_settings(tmp_path / "settings.json").paused
     from daemon.audit_log import verify_chain
@@ -182,7 +234,7 @@ def test_failed_pause_keeps_worker_tracking_and_reports_failure(tmp_path, monkey
     process = FakeProcess()
     supervisor._process = process
 
-    monkeypatch.setattr(runtime_module, "request_shutdown", lambda *_: None)
+    monkeypatch.setattr(runtime_module, "request_shutdown", lambda *_, **kw: None)
     assert supervisor.pause() is False
     assert supervisor._process is process
     assert not load_settings(tmp_path / "settings.json").paused
@@ -207,7 +259,7 @@ def test_stop_and_pause_release_real_worker_tree(tmp_path, monkeypatch, action, 
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     supervisor = Supervisor(tmp_path, Path(sys.executable), tmp_path / "settings.json")
     supervisor._process = worker
-    def request(pid, request_action):
+    def request(pid, request_action, **options):
         assert (pid, request_action) == (worker.pid, action)
         marker.with_suffix(".stop").touch()
         return "accepted"
@@ -506,8 +558,11 @@ def test_start_enrollment_stops_running_daemon_and_resumes_after_completion(tmp_
     assert running_daemon.shutdown_requested == "stop" and not running_daemon.terminated
     assert supervisor._process is None
 
-    # Simulate enrollment finishing -> next status() poll auto-resumes protection
+    # A status read must never launch processes from inside a UI callback.
     enroll_proc.returncode = 0
+    assert supervisor.status() is RuntimeStatus.STARTING
+    assert supervisor._process is None
+    supervisor.maintain()
     assert supervisor.status() is RuntimeStatus.RUNNING
 
 
@@ -709,8 +764,9 @@ def test_failed_auto_resume_after_enrollment_recovers_unless_cancelled(tmp_path,
         def fail_once(*args):
             raise OSError("transient launch failure")
         m.setattr(sup, "_spawn", fail_once)
-        assert sup.status() is RuntimeStatus.DEGRADED
+        assert sup.status() is RuntimeStatus.STARTING
         assert sup.maintain() == "waiting"
+        assert sup.status() is RuntimeStatus.DEGRADED
     if action != "retry":
         assert getattr(sup, action)()
     clock.now += 3
@@ -956,7 +1012,7 @@ def test_stop_asks_an_adopted_worker_and_waits_without_terminating_it(tmp_path, 
             (tmp_path / "daemon.proc").unlink()
     monkeypatch.setattr(runtime_module.psutil, "Process", lambda pid: Adopted())
     monkeypatch.setattr(runtime_module, "request_shutdown",
-                        lambda pid, action: calls.append((pid, action)) or "accepted")
+                        lambda pid, action, **kw: calls.append((pid, action)) or "accepted")
     assert supervisor.stop() is True
     assert calls == [(500, "stop"), ("wait", 5.0)]
     assert not (tmp_path / "daemon.proc").exists()
@@ -967,6 +1023,60 @@ def test_exited_child_does_not_override_unknown_replacement_worker(tmp_path):
     (tmp_path / "daemon.proc").write_text("unreadable identity", encoding="utf-8")
     assert supervisor.controls_locked() and not supervisor.stop()
     assert marker.read_text().strip() == "LOCKED"
+
+
+def test_quit_between_enrollment_exit_and_refresh_never_restarts_worker(tmp_path, monkeypatch):
+    sup, clock, spawned = _recovering_supervisor(tmp_path, monkeypatch)
+    (tmp_path / "daemon" / "enroll_continuous.py").touch()
+    enrollment = FakeProcess()
+    monkeypatch.setattr(sup, "_spawn_enrollment", lambda *_: enrollment)
+    assert sup.start_enrollment(allow_pause=True)
+    enrollment.returncode = 0
+    for _ in range(3):
+        sup.status()
+    assert sup.quit_protection()
+    sup.maintain()
+    assert len(spawned) == 1 and sup.status() is RuntimeStatus.STOPPED
+
+
+@pytest.mark.parametrize("reply", [None, "accepted"])
+def test_confirmed_exit_during_stop_clears_only_the_dead_workers_marker(tmp_path, monkeypatch, reply):
+    sup, worker, marker = _locked_supervisor(tmp_path)
+    marker.write_text("UNLOCKED", encoding="ascii")
+    def request(pid, action, *, timeout, is_alive):
+        assert 0 < timeout <= 1 and is_alive()
+        marker.write_text("VERIFYING", encoding="ascii")
+        return reply
+    def finish(timeout):
+        assert 0 < timeout <= 1
+        worker.returncode = 0
+        return 0
+    monkeypatch.setattr(runtime_module, "request_shutdown", request)
+    monkeypatch.setattr(worker, "wait", finish)
+    assert sup.stop(timeout_seconds=1)
+    assert marker.read_text().strip() == "UNLOCKED"
+    assert not sup.controls_locked() and not sup.maintain()
+
+
+def test_recovery_waits_for_lingering_helper_without_spending_crash_budget(tmp_path, monkeypatch):
+    sup, clock, spawned = _recovering_supervisor(tmp_path, monkeypatch)
+    helper = FakeProcess()
+    helper.is_running = lambda: helper.poll() is None
+    class Parent:
+        def children(self, *, recursive):
+            return [helper]
+    monkeypatch.setattr(runtime_module.psutil, "Process", lambda _: Parent())
+    assert sup.maintain() == ""
+    assert helper in sup._worker_children
+    spawned[-1].returncode = 1
+    for _ in range(12):
+        clock.now += 5
+        assert sup.maintain() == "waiting"
+    assert len(sup._crashes) == 1 and len(spawned) == 1
+    helper.returncode = 0
+    clock.now += 5
+    assert sup.maintain() == "restarted"
+    assert len(spawned) == 2
 
 
 def test_pause_keeps_orphan_record_when_exit_is_not_confirmed(tmp_path, monkeypatch):

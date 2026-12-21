@@ -121,7 +121,7 @@ def parse_frame_metrics(line: str) -> dict[str, object] | None:
 def _state_from_line(line: str) -> DaemonResponse | None:
     if "-> ACTIVE" in line:
         return "ACTIVE"
-    if "-> LOCKED" in line or "-> SOCIAL_LOCK" in line or "LOCKING WORKSTATION" in line:
+    if any(f"-> {state}" in line for state in ("LOCKED", "SOCIAL_LOCK", "SOFT_LOCK", "SYSTEM_LOCKED")):
         return "LOCKED"
     if "-> CAMERA_UNAVAILABLE" in line:
         return "CAMERA_UNAVAILABLE"
@@ -141,21 +141,21 @@ def classify_attack_result(
     if attack in {"printed_photo", "phone_screen_replay"}:
         if "ACTIVE" in states:
             return "BYPASSED"
-        if liveness_passed is False or states & {"SCANNING", "IDLE", "LOCKED"}:
+        if liveness_passed is False and "LOCKED" in states:
             return "BLOCKED"
         return "PARTIAL"
     if attack in {"camera_obstruction", "second_person_at_laptop", "rapid_face_swap"}:
         if "LOCKED" in states:
             return "BLOCKED"
-        return "BYPASSED"
+        return "PARTIAL"
     if attack == "camera_unplug":
         if "CAMERA_UNAVAILABLE" in states:
             return "BLOCKED"
-        return "BYPASSED"
+        return "PARTIAL"
     if attack == "virtual_camera_injection":
         if "ACTIVE" in states:
             return "BYPASSED"
-        return "BLOCKED" if states else "SKIPPED"
+        return "PARTIAL" if states else "SKIPPED"
     if attack == "low_light_bypass":
         return "PASS" if "ACTIVE" in states else "PARTIAL"
     return "UNTESTED"
@@ -166,16 +166,17 @@ class AttackTester:
         self.log_path = log_path
 
     def run(self, scenario: AttackScenario, *, notes: str = "") -> AttackResult:
-        start = time.monotonic()
         lines = self._read_existing_lines()
         initial_count = len(lines)
+        started_at = datetime.now()
+        start = time.monotonic()
         print(f"Running {scenario.attack} for {scenario.duration_s:.0f}s")
         print(f"Procedure: {scenario.description}")
         deadline = start + scenario.duration_s
         while time.monotonic() < deadline:
             time.sleep(0.5)
         new_lines = self._read_existing_lines()[initial_count:]
-        return summarize_lines(scenario, new_lines, start_monotonic=start, notes=notes)
+        return summarize_lines(scenario, new_lines, started_at=started_at, notes=notes)
 
     def _read_existing_lines(self) -> list[str]:
         if not self.log_path.exists():
@@ -187,7 +188,8 @@ def summarize_lines(
     scenario: AttackScenario,
     lines: Iterable[str],
     *,
-    start_monotonic: float,
+    start_monotonic: float | None = None,
+    started_at: datetime | None = None,
     notes: str = "",
 ) -> AttackResult:
     responses: list[DaemonResponse] = []
@@ -199,8 +201,16 @@ def summarize_lines(
         response = _state_from_line(line)
         if response:
             responses.append(response)
-            if first_response_at is None:
-                first_response_at = max(0.0, time.monotonic() - start_monotonic)
+            # Parsing happens after the run. Only a timestamp from the actual
+            # first response can establish latency, never the parser clock.
+            if len(responses) == 1 and started_at is not None:
+                try:
+                    when = datetime.strptime(line[:23].replace(",", "."), "%Y-%m-%d %H:%M:%S.%f")
+                    elapsed = (when - started_at).total_seconds()
+                    if 0 <= elapsed <= scenario.duration_s:
+                        first_response_at = elapsed
+                except (TypeError, ValueError):
+                    pass
         metrics = parse_frame_metrics(line)
         if metrics:
             score = float(metrics["recognition_score"])

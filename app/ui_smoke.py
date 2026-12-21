@@ -79,7 +79,7 @@ def run() -> int:
         finally:
             os.environ["MG_UI_REDUCE_MOTION"] = "1"
             center._set_reduced_motion(True)
-        center.show_page(5)
+        center.show_page(2, diagnostics=True)
         app.processEvents()
         if aperture._movie.fileName() or not aperture._still.isNull():
             return 21

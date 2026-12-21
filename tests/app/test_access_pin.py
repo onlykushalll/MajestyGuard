@@ -33,3 +33,16 @@ def test_unreadable_pin_record_still_enables_gate(tmp_path):
     lock = AccessPin(settings)
     assert lock.configured
     assert lock.check("780419") == (False, "PIN unavailable. Use Recover access.")
+
+
+def test_missing_verifier_does_not_disable_configured_action_pin(tmp_path, monkeypatch):
+    monkeypatch.setattr("app.access_pin._ROUNDS", 100)
+    settings = QSettings(str(tmp_path / "appearance.ini"), QSettings.Format.IniFormat)
+    lock = AccessPin(settings, protect=lambda v: v, unprotect=lambda v: v)
+    assert lock.set_pin("780419")
+    settings.remove("controlCenterPIN")
+    settings.sync()
+    assert AccessPin(settings).configured
+    assert not lock.check("780419")[0]
+    assert lock.remove()
+    assert not lock.configured

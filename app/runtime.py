@@ -15,7 +15,7 @@ from typing import Callable, Optional, Sequence
 import psutil
 
 from app import process_identity
-from app.shutdown_channel import request_shutdown
+from app.shutdown_channel import request_lock, request_shutdown
 from daemon.audit_log import AuditLog
 from daemon.session_monitor import LOCK_COMBOS, LOCK_KEYS
 from app.config import (
@@ -108,7 +108,9 @@ class Supervisor:
         )
         self._daemon_executable = Path(daemon_executable) if daemon_executable else None
         self._process: Optional[subprocess.Popen] = None
+        self._manual_once = False
         self._worker_children: set[psutil.Process] = set()
+        self._waiting_for_children = False
         self._enrollment_process: Optional[subprocess.Popen] = None
         self._resume_after_enrollment: bool = False
         self._resume_retry_pending = False
@@ -127,9 +129,11 @@ class Supervisor:
         self._control_audit = AuditLog(self._settings_path.parent / "control-audit.log")
 
     def status(self) -> RuntimeStatus:
-        if self._enrollment_process is not None and self._enrollment_process.poll() is not None:
-            self._enrollment_process = None
-            self._restore_after_enrollment()
+        # Reading the tray caption or asking for a PIN must never spawn a process.
+        if self._resume_after_enrollment and not self.enrollment_running():
+            return RuntimeStatus.STARTING
+        if self._manual_once:
+            return RuntimeStatus.PAUSED
         if self._process is None:
             if self._orphan_state() == process_identity.LIVE:
                 return RuntimeStatus.RUNNING  # a daemon from before this Control Center started
@@ -164,6 +168,10 @@ class Supervisor:
         if self._startup_result is None and self._started_at is not None and self._clock() - self._started_at >= 45:
             return "unconfirmed"
         return self._startup_result or "loading"
+
+    def current_camera_sample(self, sample_tick: float) -> bool:
+        """Windows monotonic time is shared between the supervisor and its worker."""
+        return self._started_at is None or sample_tick >= self._started_at
 
     def shortcut_reading(self) -> Optional[str]:
         """Display registration for this worker only. It may change while running."""
@@ -255,7 +263,26 @@ class Supervisor:
         """
         if self.enrollment_running():
             return ""
+        if self._enrollment_process is not None:
+            self._enrollment_process = None
+            self._restore_after_enrollment()
         process = self._process
+        if process is not None and process.poll() is None:
+            try:
+                self._owned_daemon_children()
+            except psutil.Error:
+                log.debug("Helper inventory unavailable", exc_info=True)
+        if self._manual_once and process is not None:
+            code = process.poll()
+            if code is not None:
+                self._manual_once = False
+                self._process = None
+                self._startup_token = ""
+                self._started_at = None
+                if code:
+                    self._control_note = "The manual lock ended unexpectedly. Protection is still paused."
+                    self._control_event("control_blocked", "manual_lock", "worker_exited")
+            return ""
         if process is None and not self._resume_retry_pending:
             return ""
         now = self._clock()
@@ -275,6 +302,13 @@ class Supervisor:
                 return "gave_up"
         if now < self._next_restart_at:
             return "waiting"
+        try:
+            self._waiting_for_children = bool(self._owned_daemon_children())
+        except psutil.Error:
+            self._waiting_for_children = True
+        if self._waiting_for_children:
+            # A helper still releasing its resources is not another crash.
+            return "waiting"
         if self._launch():
             self._last_recovery_at = now
             return "restarted"
@@ -291,15 +325,42 @@ class Supervisor:
 
     def recovery_note(self) -> str:
         """Plain-language line for the UI, or ''."""
+        if self._waiting_for_children:
+            return "Waiting for the previous protection session to finish closing."
         if self._gave_up:
             return "Protection keeps stopping. Open diagnostics, or restart it yourself."
         if self._last_recovery_at is not None and self._clock() - self._last_recovery_at < CRASH_WINDOW_S:
             return "Protection stopped unexpectedly and was restarted automatically."
         return ""
 
-    def _launch(self) -> bool:
+    def lock_now(self) -> bool:
+        if self.controls_locked() or self.enrollment_running() or not self.enrollment_present():
+            return False
+        status = self.status()
+        if status is RuntimeStatus.PAUSED:
+            return self.lock_once()
+        if status is not RuntimeStatus.RUNNING:
+            return False
+        state, pid, process = self._control_worker()
+        if state != process_identity.LIVE or not pid:
+            return False
+        record = self._daemon_record()
+        if process is None and (record[0] != pid or record[1] is None):
+            return False
+        return request_lock(pid, is_alive=lambda: (
+            self._control_worker() == (state, pid, process) and self._daemon_record() == record))
+
+    def lock_once(self) -> bool:
+        """Lock without changing the persisted pause or enabling idle checks."""
+        if (self._manual_once or self.enrollment_running() or self.controls_locked()
+                or not self.enrollment_present() or self.status() != RuntimeStatus.PAUSED):
+            return False
+        self._control_note = ""
+        return self._launch(manual_once=True)
+
+    def _launch(self, *, manual_once: bool = False) -> bool:
         self._protection_start_issue = ""
-        if self.status() in (RuntimeStatus.STARTING, RuntimeStatus.RUNNING):
+        if self._manual_once or self.status() in (RuntimeStatus.STARTING, RuntimeStatus.RUNNING):
             return False
         if self.enrollment_running():
             return False
@@ -326,11 +387,12 @@ class Supervisor:
             return False
 
         settings = load_settings(self._settings_path)
-        if settings.paused:
+        if settings.paused != manual_once:
             return False
 
         environment = packaged_child_env()
         environment.pop("MG_FORCE_LOCK_STARTUP", None)
+        environment.pop("MG_MANUAL_LOCK_ONCE", None)
         environment.update(
             {
                 "MG_ENABLE_LOCK": "1" if settings.enable_windows_lock else "0",
@@ -344,14 +406,17 @@ class Supervisor:
                 "MG_ENABLE_SERVICE_IPC": "0",
                 "MG_ADAFACE_FLIP_FUSION": "1",
                 "MG_IDLE_CHECK_MODE": "1",
-                "MG_PERSISTENT_IDLE_LOOP": "1",
+                "MG_PERSISTENT_IDLE_LOOP": "0" if manual_once else "1",
                 "PYTHONUNBUFFERED": "1",
             }
         )
+        if manual_once:
+            environment.update(MG_FORCE_LOCK_STARTUP="1", MG_MANUAL_LOCK_ONCE="1")
         if packaged_ui is not None:
             environment["MG_UI_EXECUTABLE"] = str(packaged_ui)
         token = uuid.uuid4().hex
         environment["MG_STARTUP_TOKEN"] = token
+        started_at = self._clock()
         try:
             self._process = self._spawn(daemon_command, environment)
         except OSError:
@@ -359,7 +424,9 @@ class Supervisor:
             # the pending recovery or make the UI report an intentional stop.
             log.exception("Could not launch protection worker")
             return False
-        self._started_at = self._clock()
+        self._manual_once = manual_once
+        self._waiting_for_children = False
+        self._started_at = started_at
         self._resume_retry_pending = False
         self._startup_token = token
         self._startup_result = None
@@ -367,6 +434,34 @@ class Supervisor:
 
     def protection_start_issue(self) -> str:
         return self._protection_start_issue
+
+    def check_model_files(self) -> str:
+        """Compare the six known files to the local manifest, without loading the engine."""
+        import hashlib
+        import json
+
+        root = self._root
+        if getattr(sys, "frozen", False):
+            daemon = self._packaged_daemon_executable()
+            if daemon is None or self._packaged_ui_executable() is None:
+                return "A protection component is missing. Reinstall MajestyGuard."
+            root = daemon.parent / "_internal"
+        manifest, *files = PACKAGED_MODEL_FILES
+        try:
+            with (root / manifest).open("rb") as stream:
+                data = stream.read(65537)
+            if len(data) > 65536:
+                raise ValueError
+            hashes = json.loads(data)
+            if not isinstance(hashes, dict):
+                raise ValueError
+            for name in files:
+                with (root / name).open("rb") as stream:
+                    if hashlib.file_digest(stream, "sha256").hexdigest() != hashes.get(name):
+                        return "Model files differ from the manifest. Reinstall MajestyGuard."
+        except (OSError, ValueError, RecursionError):
+            return "Model files or manifest missing or unreadable."
+        return f"All {len(files)} model files match the local manifest."
 
     @staticmethod
     def _missing_packaged_component(daemon: Optional[Path], overlay: Optional[Path]) -> str:
@@ -422,6 +517,8 @@ class Supervisor:
         supervisor knows is dead cannot be holding a lock, so a stale
         LOCKED file does not strand the user.
         """
+        if self._manual_once:
+            return True
         if not self.session_locked():
             return False
         return self._control_worker()[0] != process_identity.STALE
@@ -466,9 +563,11 @@ class Supervisor:
     def quit_protection(self) -> bool:
         return self.stop(action="quit")
 
-    def stop(self, timeout_seconds: float = 5.0, *, action: str = "stop") -> bool:
+    def stop(self, timeout_seconds: float | None = None, *, action: str = "stop") -> bool:
         """Ask the daemon to stop itself; confirm exit before reporting success."""
         self._control_note = ""
+        response_limit = 10.0 if timeout_seconds is None else min(10., max(.1, float(timeout_seconds)))
+        exit_limit = 5.0 if timeout_seconds is None else max(.1, float(timeout_seconds))
         if self.controls_locked():
             self._control_event("control_blocked", action, "locked")
             return False
@@ -489,27 +588,30 @@ class Supervisor:
                         return self._shutdown_unconfirmed(action, "identity_changed")
                     children = adopted.children(recursive=True)
                 worker = process if process is not None else adopted
-                result = request_shutdown(pid, action)
-                if result != "accepted":
+                result = request_shutdown(
+                    pid, action, timeout=response_limit,
+                    is_alive=lambda: self._control_worker() == (state, pid, process),
+                )
+                if result not in ("accepted", None):
+                    self._control_note = "Protection is busy or locked. Try again after the check or lock ends."
+                    return False
+                if result is None:
+                    # A committed shutdown can close its pipe before the reply
+                    # arrives. Only confirmed process exit can resolve that race.
                     try:
-                        worker.wait(timeout=0)
+                        worker.wait(timeout=min(1.5, exit_limit))
                     except (subprocess.TimeoutExpired, psutil.TimeoutExpired):
-                        if result is None:
-                            return self._shutdown_unconfirmed(action)
-                        self._control_note = "Protection is busy or locked. Try again after the check or lock ends."
-                        return False
-                    if self._control_worker()[0] != process_identity.STALE:
-                        return self._shutdown_unconfirmed(action, "identity_changed")
+                        return self._shutdown_unconfirmed(action)
                 else:
-                    worker.wait(timeout=max(0.1, float(timeout_seconds)))
-                    if self._control_worker()[0] != process_identity.STALE:
-                        return self._shutdown_unconfirmed(action, "exit_not_confirmed")
-            deadline = time.monotonic() + max(0.1, float(timeout_seconds))
+                    worker.wait(timeout=exit_limit)
+            deadline = time.monotonic() + exit_limit
             for child in children:
                 try:
                     child.wait(timeout=max(0.1, deadline - time.monotonic()))
                 except psutil.NoSuchProcess:
                     pass
+            if self._control_worker()[0] != process_identity.STALE:
+                return self._shutdown_unconfirmed(action, "exit_not_confirmed")
         except (subprocess.TimeoutExpired, psutil.TimeoutExpired):
             self._control_event("control_exit_unconfirmed", action, "exit_timeout")
             self._control_note = "Shutdown was requested, but exit is not confirmed. Sign out of Windows if it stays stuck."
@@ -519,14 +621,14 @@ class Supervisor:
             return self._shutdown_unconfirmed(action, "worker_error")
         self._process = None
         self._worker_children.clear()
+        self._waiting_for_children = False
         self._resume_after_enrollment = False
         self._resume_retry_pending = False
         self._crashes.clear()
         self._gave_up = False
         self._noted_dead = None
         self._last_recovery_at = None
-        if state == process_identity.STALE:
-            self._clear_lock_state()
+        self._clear_lock_state()
         return True
 
     def _shutdown_unconfirmed(self, action: str, reason: str = "worker_unreachable") -> bool:
@@ -565,6 +667,8 @@ class Supervisor:
         return False
 
     def resume(self) -> bool:
+        if self.controls_locked() or self.enrollment_running():
+            return False
         settings = load_settings(self._settings_path)
         if not self._save_settings(
             replace(settings, paused=False),

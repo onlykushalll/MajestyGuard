@@ -6,6 +6,31 @@ from types import SimpleNamespace
 from app import uac
 
 
+def test_shared_data_is_not_a_default_admin_executable_root(monkeypatch):
+    monkeypatch.setenv("ProgramData", "C:/ProgramData")
+    assert Path("C:/ProgramData/MajestyGuard") not in uac._default_trusted_roots()
+
+
+def test_admin_wait_requires_confirmed_success_and_releases_handle():
+    for wait_result, exit_code in [(258, 0), (0, 9), (0, None), (0, 0)]:
+        closed = []
+
+        def read_exit(handle, output):
+            if exit_code is None:
+                return False
+            output._obj.value = exit_code
+            return True
+
+        api = SimpleNamespace(WaitForSingleObject=lambda *_: wait_result,
+                              GetExitCodeProcess=read_exit, CloseHandle=closed.append)
+        result = uac._map_elevation_launch_result(
+            "security_cleanup", ok=True, err=0, h_process=42, wait=True,
+            timeout_ms=1000, k32=api)
+        assert result.ok == (wait_result == 0 and exit_code == 0)
+        assert result.exit_code == (exit_code if wait_result == 0 else None)
+        assert closed == [42]
+
+
 def test_routine_actions_never_require_or_allow_auto_elevation():
     assert uac.should_auto_elevate_startup() is False
     for action in uac.ROUTINE_USER_ACTIONS:

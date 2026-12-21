@@ -139,3 +139,27 @@ def test_main_exits_cleanly_when_single_instance_mutex_already_exists(monkeypatc
     monkeypatch.setattr(app_main, "_focus_existing_window", lambda: focused.append(True))
     assert main([]) == 0
     assert focused == [True]
+
+
+@pytest.mark.parametrize("marker", ["LOCKED", "VERIFYING", "malformed"])
+def test_launch_during_lock_neither_restores_a_window_nor_shows_a_splash(monkeypatch, tmp_path, marker):
+    from app import main as app_main, launch, process_identity
+
+    settings = tmp_path / "settings.json"
+    (tmp_path / "lock_state.txt").write_text(marker, encoding="ascii")
+    assert process_identity.write_own_record(tmp_path / "daemon.proc")
+    monkeypatch.setattr(app_main, "default_paths", lambda: (tmp_path, settings))
+    monkeypatch.setattr(app_main, "_acquire_control_center_mutex", lambda: (None, 183))
+    monkeypatch.setattr(app_main, "_focus_existing_window", lambda: pytest.fail("requested foreground"))
+    monkeypatch.setattr(launch, "LaunchPanel", lambda *_: pytest.fail("showed splash"))
+    assert main([]) == 0
+    assert launch.open_foreground(None, tmp_path, settings, None) == 0
+
+
+def test_dead_worker_record_does_not_block_foreground(tmp_path, monkeypatch):
+    from app import activation, process_identity
+
+    (tmp_path / "lock_state.txt").write_text("LOCKED", encoding="ascii")
+    (tmp_path / "daemon.proc").write_text("304:654", encoding="ascii")
+    monkeypatch.setattr(process_identity, "classify", lambda *a, **kw: process_identity.STALE)
+    assert not activation.foreground_blocked(tmp_path, tmp_path / "settings.json")

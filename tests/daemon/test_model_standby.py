@@ -1,7 +1,48 @@
 """Camera-free tests of the persistent worker's model residency policy."""
 import threading
+import pytest
+import model_standby
 
 from model_standby import ModelStandby
+
+
+@pytest.fixture(autouse=True)
+def normal_budget(monkeypatch):
+    monkeypatch.setattr(model_standby, "_free_mib", lambda: 4096)
+
+
+def test_low_memory_releases_early_does_not_thrash_and_keeps_demand_load(monkeypatch):
+    engine = Engine()
+    models = ModelStandby(engine, now=0)
+    free = 800
+    monkeypatch.setattr(model_standby, "_free_mib", lambda: free)
+    models.idle(remaining=28, now=1, quiet_owner=True)
+    assert models.parked
+    free = 1250
+    models.idle(remaining=4, now=25)
+    assert models._thread is None
+    engine.resume.set()
+    assert models.require(now=29) == "warming"
+    models._thread.join(1)
+    assert models.require(now=30) == "ready"
+    assert engine.loads == engine.installs == 1
+    free = 1800
+    models.idle(remaining=28, now=31, quiet_owner=True)
+    assert not models.parked
+
+
+def test_critical_memory_never_creates_loader_and_recovers(monkeypatch):
+    engine = Engine()
+    models = ModelStandby(engine, now=0)
+    monkeypatch.setattr(model_standby, "_free_mib", lambda: 200)
+    models.idle(remaining=60, now=2)
+    assert models.require(now=10) == "unavailable"
+    assert models._thread is None
+    monkeypatch.setattr(model_standby, "_free_mib", lambda: 4096)
+    engine.resume.set()
+    assert models.require(now=26) == "warming"
+    models._thread.join(1)
+    assert models.require(now=27) == "ready"
 
 
 class Engine:

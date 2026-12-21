@@ -1,4 +1,5 @@
 import json
+from datetime import datetime
 
 import pytest
 
@@ -7,6 +8,7 @@ from attack_tester import (
     AttackResult,
     classify_attack_result,
     parse_frame_metrics,
+    summarize_lines,
     validate_attack_result_schema,
 )
 
@@ -66,6 +68,23 @@ def test_parse_frame_metrics_extracts_scores_and_liveness_flag():
 
 def test_classify_marks_active_attack_as_bypassed():
     assert classify_attack_result("printed_photo", ["SCANNING", "ACTIVE"], True) == "BYPASSED"
+
+
+def test_absent_or_inconclusive_evidence_does_not_count_as_blocked():
+    for scenario in ATTACK_SCENARIOS:
+        assert classify_attack_result(scenario.attack, [], None) not in ("PASS", "BLOCKED")
+    for name in ("printed_photo", "phone_screen_replay", "virtual_camera_injection"):
+        assert classify_attack_result(name, ["IDLE", "SCANNING"], None) == "PARTIAL"
+        assert classify_attack_result(name, ["LOCKED"], True) == "PARTIAL"
+    assert classify_attack_result("printed_photo", ["LOCKED"], False) == "BLOCKED"
+
+
+def test_summary_uses_timestamp_not_report_generation_time():
+    lines = ["2026-06-08 15:00:01,230 STATE: IDLE -> SCANNING", "STATE: SCANNING -> SOFT_LOCK"]
+    result = summarize_lines(ATTACK_SCENARIOS[0], lines, started_at=datetime(2026, 6, 8, 15))
+    assert result.seconds_to_response == pytest.approx(1.23)
+    assert result.daemon_response == "LOCKED" and result.result == "PARTIAL"
+    assert summarize_lines(ATTACK_SCENARIOS[0], lines, start_monotonic=0).seconds_to_response is None
 
 
 def test_all_required_attack_scenarios_are_declared():

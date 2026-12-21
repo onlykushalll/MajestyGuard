@@ -486,6 +486,8 @@ class FrameResult:
     comparison_missing: bool = False
     similar_crops: bool = False
     identical_crop: bool = False
+    ambiguous_crop: bool = False
+    liveness_missing: bool = False
 
 
 class _OwnerBoxKalman:
@@ -1002,6 +1004,8 @@ class FaceEngine:
                 )
                 return FrameResult(
                     face_count=face_count,
+                    comparison_missing=True,
+                    liveness_missing=True,
                     primary_user_present=False,
                     recognition_score=0.0,
                     liveness_score=0.0,
@@ -1025,7 +1029,10 @@ class FaceEngine:
             match_started = time.perf_counter() if profile else 0.0
             replay = self._replay_suspected()
             identical = getattr(self._liveness, "identical_crop", False) is True
-            liveness_passed = liveness_score >= self.liveness_threshold and not (replay or identical)
+            ambiguous = getattr(self._liveness, "ambiguous_crop", False) is True
+            missing = getattr(self._liveness, "liveness_missing", False) is True
+            liveness_passed = (liveness_score >= self.liveness_threshold
+                               and not (replay or identical or ambiguous or missing))
 
             # Track consecutive liveness passes for consensus
             if liveness_passed:
@@ -1191,6 +1198,8 @@ class FaceEngine:
                 comparison_missing=best_template_index < 0,
                 similar_crops=getattr(self._liveness, "similar_crops", False) is True,
                 identical_crop=identical,
+                ambiguous_crop=ambiguous,
+                liveness_missing=missing,
             )
         except Exception:
             self._break_match_streak()

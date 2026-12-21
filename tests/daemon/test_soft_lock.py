@@ -40,6 +40,86 @@ def test_cold_start_camera_time_excludes_idle_wait(monkeypatch):
     assert daemon._open_camera.call_args.kwargs['max_attempts'] == 2
 
 
+def test_manual_once_publishes_shield_before_load_and_never_probes_on_start(monkeypatch):
+    from unittest.mock import Mock
+
+    daemon = Mock(state=State.SOFT_LOCK, _idle_check_mode=True, _persistent_idle_loop=False,
+                  _manual_once=True, face_eng=None)
+    monkeypatch.setattr(daemon_main, "WHCDF_IPC_ENABLED", False)
+    monkeypatch.setattr(daemon_main, "SERVICE_IPC_ENABLED", False)
+    monkeypatch.setattr(daemon_main, "CMDServer", Mock())
+    daemon._should_open_camera_on_start.side_effect = lambda: MajestyGuardDaemon._should_open_camera_on_start(daemon)
+    daemon._is_soft_lock_verifying.return_value = False
+    calls = []
+    daemon._launch_ui.side_effect = lambda: calls.append("ui")
+    daemon.ipc.broadcast_state.side_effect = lambda name, detail: calls.append((name, detail))
+    daemon._load_cv_engine.side_effect = lambda: calls.append("engine")
+    daemon._load_for_start.side_effect = lambda: MajestyGuardDaemon._load_for_start(daemon)
+    MajestyGuardDaemon._start_and_run(daemon)
+    assert calls == ["ui", ("locked_passive", "manual_lock"), "engine"]
+    daemon._publish_lock_marker.assert_called_once_with("LOCKED")
+    daemon._start_idle_probe.assert_not_called()
+    daemon._open_camera.assert_not_called()
+    daemon._run_loop.assert_called_once()
+
+
+def test_manual_lock_load_failure_keeps_recovery_and_bounds_retry(monkeypatch):
+    from unittest.mock import Mock
+
+    partial = Mock()
+    daemon = Mock(state=State.SOFT_LOCK, _idle_check_mode=True, _persistent_idle_loop=False,
+                  _manual_once=True, face_eng=partial, _standby=None)
+    monkeypatch.setattr(daemon_main, "WHCDF_IPC_ENABLED", False)
+    monkeypatch.setattr(daemon_main, "SERVICE_IPC_ENABLED", False)
+    monkeypatch.setattr(daemon_main, "CMDServer", Mock())
+    daemon._should_open_camera_on_start.return_value = False
+    daemon._load_cv_engine.side_effect = MemoryError
+    daemon._load_for_start.side_effect = lambda: MajestyGuardDaemon._load_for_start(daemon)
+    MajestyGuardDaemon._start_and_run(daemon)
+    partial.shutdown.assert_called_once()
+    assert daemon.face_eng is None and daemon._models_unavailable is True
+    daemon._open_camera.assert_not_called()
+    daemon._run_loop.assert_called_once()
+    daemon._state_gate.return_value = TransitionGate()
+    daemon._stop.is_set.return_value = False
+    daemon._pending_session_count.return_value = 0
+    daemon._windows_lock_exit_pending = False
+    assert not MajestyGuardDaemon._ensure_inference_ready(daemon)
+    daemon._load_cv_engine.assert_called_once()
+    daemon._boot_retry_at = 0.
+    daemon._load_cv_engine.side_effect = lambda: setattr(daemon, "face_eng", Mock())
+    assert MajestyGuardDaemon._ensure_inference_ready(daemon)
+    assert daemon._standby is not None and not daemon._models_unavailable
+    assert daemon.state is State.SOFT_LOCK
+
+
+def test_lock_now_routes_to_shortcut_without_requesting_shutdown():
+    daemon = _bare_daemon(State.IDLE)
+    daemon._control_ready = True
+    events = []
+    daemon._queue_session_event = events.append
+    daemon._pending_session_count = lambda: len(events)
+    assert daemon._handle_control_request("lock_now") == "lock_queued"
+    assert daemon._handle_control_request("lock_now") == "state_pending"
+    assert events == [SessionEvent.MANUAL_PRIVACY_LOCK]
+    events.clear()
+    daemon.state = State.SHUTTING_DOWN
+    assert daemon._handle_control_request("lock_now") == "locked"
+    assert daemon._handle_control_request("invalid") == "state_unknown"
+    assert not events
+
+
+def test_manual_once_ends_on_observed_windows_lock(monkeypatch):
+    from unittest.mock import Mock
+
+    daemon = _bare_daemon(State.SOFT_LOCK)
+    daemon._manual_once = True
+    daemon.schedule_exit = Mock()
+    daemon._handle_session_event(SessionEvent.SESSION_LOCK)
+    assert daemon.state is State.SYSTEM_LOCKED
+    daemon.schedule_exit.assert_called_once()
+
+
 def test_late_idle_opens_camera_during_warmup_but_never_scans_early(monkeypatch):
     from unittest.mock import Mock
     daemon = Mock()
@@ -159,6 +239,42 @@ def _bare_daemon(state=State.ACTIVE, face_engine=None):
     return daemon
 
 
+def test_input_desktop_change_during_inference_cancels_without_strike(monkeypatch):
+    daemon = _bare_daemon(State.SOFT_LOCK)
+    daemon.session_monitor = SimpleNamespace(desktop_interruptions=0)
+    monkeypatch.setattr(daemon_main, "input_desktop_available", lambda: True)
+    daemon._handle_ui_command("verify_requested", "overlay_key")
+    daemon._soft_lock_fast_pass_frames = 1
+
+    def interrupted(*args, **kwargs):
+        daemon.session_monitor.desktop_interruptions += 1
+        return _result(score=.98, liveness=.99, quality=.96)
+
+    daemon.face_eng.process_frame = interrupted
+    daemon._tick_soft_lock(None, 1)
+    assert daemon.state is State.SOFT_LOCK
+    assert daemon._soft_lock_verify_until == daemon._soft_lock_fast_pass_frames == 0
+    assert not getattr(daemon, "_verify_fail_streak", 0)
+    assert daemon.ipc.states[-1][0] == "locked_passive"
+    daemon._handle_ui_command("verify_requested", "overlay_key")
+    assert daemon._is_soft_lock_verifying()
+
+
+def test_secure_desktop_denies_start_and_late_unlock(monkeypatch):
+    daemon = _bare_daemon(State.SOFT_LOCK)
+    available = False
+    monkeypatch.setattr(daemon_main, "input_desktop_available", lambda: available)
+    daemon._handle_ui_command("verify_requested", "overlay_key")
+    assert not daemon._is_soft_lock_verifying()
+    available = True
+    daemon._handle_ui_command("verify_requested", "overlay_key")
+    assert daemon._is_soft_lock_verifying()
+    available = False
+    daemon._clear_soft_lock(confidence=.99, liveness=.97)
+    assert daemon.state is State.SOFT_LOCK
+    assert not daemon._is_soft_lock_verifying()
+
+
 def _result(
     *,
     score=0.0,
@@ -223,6 +339,49 @@ def test_replay_hold_outlasts_ordinary_retry_delay(monkeypatch):
     d._handle_ui_command("verify_requested", "space")
     assert d.ipc.states[-1] == ("verify_failed", {"detail": "repeated_frames:217"})
     assert not d._is_soft_lock_verifying()
+
+
+def test_good_match_with_marginal_fast_liveness_switches_to_full_without_accepting(monkeypatch):
+    frame = _result(score=.811, liveness=.741, quality=.91, height=.60, center=.11)
+    engine = FakeFaceEngine([frame, frame, _result(liveness=.62, score=.95)])
+    d = _bare_daemon(State.SOFT_LOCK, engine)
+    monkeypatch.setattr(daemon_main.time, "monotonic", lambda: 100.)
+    d._start_soft_lock_verification("overlay_key")
+    for n in range(3):
+        d._tick_soft_lock(object(), n)
+    assert engine.liveness_modes == ["fast", "fast", "full"]
+    assert d.state is State.SOFT_LOCK
+    d._start_soft_lock_verification("overlay_key")
+    assert d._soft_lock_liveness_mode() == "fast"
+
+
+@pytest.mark.parametrize("flag", ["ambiguous_crop", "liveness_missing", "camera_obstructed", "virtual_camera_detected"])
+def test_unusable_frame_cannot_finish_a_strong_match_or_count_as_stranger(flag):
+    frame = _result(score=.95, liveness=.96, quality=.91, height=.60)
+    setattr(frame, flag, True)
+    d = _bare_daemon(State.SOFT_LOCK, FakeFaceEngine([frame]))
+    d._soft_lock_verify_until = float("inf")
+    d._soft_lock_fast_pass_frames = 2
+    d._tick_soft_lock(object(), 1)
+    assert d.state is State.SOFT_LOCK
+    assert d._soft_lock_fast_pass_frames == 0
+    assert d._stranger_frames == 0
+
+
+@pytest.mark.parametrize("solo_required", [False, True])
+def test_repetitive_full_path_evidence_cannot_complete_verification(solo_required):
+    frame = _result(score=.96, liveness=.94, quality=.91, height=.6)
+    frame.similar_crops = True
+    d = _bare_daemon(State.SOFT_LOCK, FakeFaceEngine([frame]))
+    d._soft_lock_verify_until = float("inf")
+    d._require_full_burst = True
+    d._multiple_faces_hold = solo_required
+    d._solo_confirmed_frames = daemon_main.SOLO_RECOVERY_FRAMES - 1
+    d._verify_hint = "Hold steady"
+    d._tick_soft_lock(object(), 1)
+    assert d.state is State.SOFT_LOCK
+    assert d._solo_confirmed_frames == 0
+    assert d.ipc.states[-1] == ("verifying_lock", {"detail": "Turn slightly"})
 
 
 def test_idle_timeout_enters_soft_lock_without_calling_windows_lock(monkeypatch):

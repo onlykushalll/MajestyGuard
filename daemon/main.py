@@ -52,7 +52,7 @@ _ACTIVE_DAEMON: Optional[MajestyGuardDaemon] = None
 
 from companion_ipc import FaceState, start_companion_ipc_thread
 from face_engine import FaceEngine
-from model_standby import ModelStandby
+from model_standby import ModelStandby, RETRY_S as MODEL_RETRY_S
 from camera_io import configure_capture, read_bgr_frame, release_capture
 from cmd_server import CMDServer
 from camera_health import (
@@ -71,7 +71,7 @@ from presence import MotionFilter, PresenceDetector
 from virtual_camera_detector import keep_virtual_camera_check_warm
 from loop_watchdog import LoopStallGuard, should_idle_lock_while_stalled
 from pipe_security import build_user_pipe_security_attributes, verify_client_identity
-from session_monitor import SessionEvent, SessionMonitor, windows_session_locked
+from session_monitor import SessionEvent, SessionMonitor, input_desktop_available, windows_session_locked
 from state_gate import TransitionGate
 from verification_attempts import VerificationAttempts
 
@@ -338,6 +338,9 @@ def lock_workstation() -> None:
 
 class MajestyGuardDaemon:
     def __init__(self):
+        self._manual_once = (IDLE_CHECK_MODE and not PERSISTENT_IDLE_LOOP
+                             and os.environ.get("MG_MANUAL_LOCK_ONCE") == "1"
+                             and os.environ.get("MG_FORCE_LOCK_STARTUP") == "1")
         if os.environ.get("MG_FORCE_LOCK_STARTUP") == "1":
             self.state = State.SOFT_LOCK
         else:
@@ -371,6 +374,7 @@ class MajestyGuardDaemon:
         self.session_monitor = SessionMonitor(
             self._queue_session_event, manual_lock_hotkey=IDLE_CHECK_MODE and PERSISTENT_IDLE_LOOP,
             on_shortcut_status=self._report_shortcut_status,
+            watching_verification=self._is_soft_lock_verifying,
         )
         self._session_events: "queue.Queue[SessionEvent]" = queue.Queue()
         self._ui_commands: "queue.Queue[tuple[str, str]]" = queue.Queue()
@@ -436,7 +440,7 @@ class MajestyGuardDaemon:
         # The daemon owns the only UI process permitted to consume state and
         # submit commands. Starting it here covers ordinary daily-use startup,
         # not just the special idle-check and locked watchdog paths.
-        if not self._idle_check_mode:
+        if not self._idle_check_mode or self.state == State.SOFT_LOCK:
             self._launch_ui()
         self.command_ipc = CMDServer(
             self._queue_ui_command,
@@ -451,11 +455,11 @@ class MajestyGuardDaemon:
             except (RuntimeError, OSError):
                 log.exception("Could not open the protection control channel; shutdown requests will be denied")
         if self.state == State.SOFT_LOCK:
-            try:
-                (_MG_STATE_DIR / "lock_state.txt").write_text("LOCKED\n", encoding="utf-8")
-            except OSError:
-                pass
-            self.ipc.broadcast_state("locked_passive", detail="Force lock startup")
+            self._publish_lock_marker("LOCKED")
+            manual = getattr(self, "_manual_once", False)
+            self.ipc.broadcast_state("locked_passive", detail="manual_lock" if manual else "Force lock startup")
+            if manual:
+                audit_log.record("soft_lock", reason="manual_lock")
         else:
             self.ipc.broadcast_state("idle")
         self._current_idle_timeout()  # seed the preferred shortcut before Windows registration
@@ -477,7 +481,10 @@ class MajestyGuardDaemon:
             log.info("Service DetectionResult IPC disabled (set MG_ENABLE_SERVICE_IPC=1 to enable)")
 
         t0 = time.perf_counter()
-        self._load_cv_engine()
+        if self.state is State.SOFT_LOCK:
+            self._load_for_start()
+        else:
+            self._load_cv_engine()
         t_model = time.perf_counter()
         open_begin = open_end = t_model
 
@@ -485,7 +492,8 @@ class MajestyGuardDaemon:
             self._warmup_inference()
             return time.perf_counter()
 
-        if self._idle_check_mode and not getattr(self, "_persistent_idle_loop", False):
+        if (self.state is State.IDLE and self._idle_check_mode
+                and not getattr(self, "_persistent_idle_loop", False)):
             # Only synthetic inference runs on the worker. The daemon thread
             # owns camera open/read/release throughout, including on driver faults.
             with ThreadPoolExecutor(max_workers=1, thread_name_prefix="mg-warmup") as pool:
@@ -538,7 +546,7 @@ class MajestyGuardDaemon:
                 _atomic_write_file(_MG_STATE_DIR / "startup.status", f"{token} {result}")
             except OSError as exc:
                 log.warning("Could not report startup status: %s", exc)
-        if self._persistent_idle_loop and self.face_eng is not None:
+        if (self._persistent_idle_loop or getattr(self, "_manual_once", False) is True) and self.face_eng is not None:
             self._standby = ModelStandby(self.face_eng, now=time.monotonic(),
                                          report=lambda value: self._report_worker_status("models", value))
         self._control_ready = True
@@ -560,6 +568,29 @@ class MajestyGuardDaemon:
             log.info("Warmup inference complete (Phase-1 ONNX arenas ready)")
         except Exception as exc:
             log.warning("Warmup inference failed (non-fatal): %s", exc)
+
+    def _load_for_start(self) -> bool:
+        """A shield already on screen must retain the Windows recovery path."""
+        try:
+            self._load_cv_engine()
+        except Exception:
+            log.exception("Model startup failed while locked; keeping the shield active")
+            partial, self.face_eng = self.face_eng, None
+            if partial is not None:
+                try:
+                    partial.shutdown()
+                except Exception:
+                    log.exception("Partial engine cleanup failed")
+            self._models_unavailable = True
+            self._boot_retry_at = time.monotonic() + MODEL_RETRY_S
+            try:
+                self._report_worker_status("models", "unavailable")
+            except OSError:
+                log.warning("Could not report unavailable models")
+            return False
+        self._models_unavailable = False
+        self._boot_retry_at = None
+        return True
 
     def _load_cv_engine(self) -> None:
         log.info("Loading FaceEngine from %s", INSIGHTFACE_MODEL_DIR)
@@ -664,9 +695,7 @@ class MajestyGuardDaemon:
             return None
 
     def _read_enrolled_embeddings_from_disk(self, out: dict) -> None:
-        """Read the gallery; if the live file is unusable, self-heal from our own newest valid
-        backup once (backups are DPAPI-protected copies this app made of an earlier good gallery,
-        so this cannot install a stranger's face) and read again."""
+        """Read the gallery, allowing one proven same-owner backup on corruption."""
         self._read_enrolled_embeddings_once(out)
         if out.get("kind") not in ("none_plaintext_refused", "error"):
             return
@@ -674,7 +703,7 @@ class MajestyGuardDaemon:
             import enrollment_gate
 
             v2_path = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local"))) / "MajestyGuard" / "embeddings_v2.npy"
-            used = enrollment_gate.restore_latest_valid_backup(
+            used = enrollment_gate.restore_confirmed_backup(
                 v2_path, v2_path.with_name("embeddings_v2_meta.json"))
         except Exception:
             log.exception("Gallery self-heal failed")
@@ -696,10 +725,18 @@ class MajestyGuardDaemon:
         v2_path = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local"))) / "MajestyGuard" / "embeddings_v2.npy"
         if v2_path.exists():
             try:
-                raw = v2_path.read_bytes()
+                from enrollment_metadata import MAX_GALLERY_BYTES, compatible_gallery
+                with v2_path.open("rb") as stream:
+                    raw = stream.read(MAX_GALLERY_BYTES + 1)
+                if len(raw) > MAX_GALLERY_BYTES:
+                    out["kind"] = "incompatible"
+                    return
                 try:
                     import win32crypt
-                    decrypted = win32crypt.CryptUnprotectData(raw, None, None, None, 0)[1]
+                    description, decrypted = win32crypt.CryptUnprotectData(raw, None, None, None, 1)
+                    if not compatible_gallery(description):
+                        out["kind"] = "incompatible"
+                        return
                     data = np.load(io.BytesIO(decrypted), allow_pickle=False)
                 except Exception as dpapi_exc:
                     # MG-A-03/C-03/D-03: FAIL CLOSED. A plaintext fallback
@@ -799,6 +836,9 @@ class MajestyGuardDaemon:
 
         if kind == "none":
             log.warning("No biometric found — run: python daemon/enroll_v2.py")
+            return
+        if kind == "incompatible":
+            log.error("Face profile is incompatible with the installed recognizer. No templates loaded.")
             return
         if kind == "none_plaintext_refused":
             log.error(
@@ -1184,7 +1224,7 @@ class MajestyGuardDaemon:
             self._windows_lock_exit_pending = False
             self._windows_lock_pending_until = 0.0
             self._transition(State.SYSTEM_LOCKED)
-            if event == SessionEvent.SESSION_LOCK and pending:
+            if event == SessionEvent.SESSION_LOCK and (pending or getattr(self, "_manual_once", False)):
                 # Windows lock was requested from the overlay and has now actually engaged.
                 self._complete_windows_lock_handoff()
             return
@@ -1263,7 +1303,8 @@ class MajestyGuardDaemon:
             remaining = max(1, math.ceil(self._camera_health_tracker().seconds_until_retry()))
             self.ipc.broadcast_state("camera_fault", detail=f"Camera unavailable. Retry in {remaining}s")
             return
-        self._start_soft_lock_verification(detail or "ui")
+        if input_desktop_available():
+            self._start_soft_lock_verification(detail or "ui")
 
     def _begin_windows_lock_confirmation(self) -> None:
         """The overlay asked Windows to lock. That request is not yet a lock.
@@ -1337,6 +1378,17 @@ class MajestyGuardDaemon:
             return False
 
     def _handle_control_request(self, action: str) -> str:
+        if action == "lock_now":
+            with self._state_gate().lock:
+                if self._stop.is_set() or not self._control_ready or self._pending_session_count():
+                    return "state_pending"
+                if (getattr(self, "_windows_lock_exit_pending", False) or self.state not in
+                        (State.IDLE, State.SCANNING, State.ACTIVE, State.CAMERA_UNAVAILABLE)):
+                    return "locked"
+                self._queue_session_event(SessionEvent.MANUAL_PRIVACY_LOCK)
+                return "lock_queued"
+        if action not in ("pause", "stop", "quit"):
+            return "state_unknown"
         result = self._commit_control_shutdown()
         audit_log.record("control_committed" if result == "accepted" else "control_denied",
                          action=action, reason=result)
@@ -1530,6 +1582,9 @@ class MajestyGuardDaemon:
             self._drain_session_events()
             self._drain_ui_commands()
             self._expire_windows_lock_confirmation()
+            if self._cancel_interrupted_verification():
+                self._release_camera()
+                continue
             if self.state is State.SHUTTING_DOWN:
                 continue
             if self._claim_scheduled_exit():
@@ -1538,7 +1593,7 @@ class MajestyGuardDaemon:
                 break
             if self._stop_after_time_limit(run_started_at):
                 break
-            if self.state == State.ACTIVE and self._idle_check_mode and hasattr(self, "_exit_at"):
+            if self.state in (State.ACTIVE, State.IDLE) and self._idle_check_mode and hasattr(self, "_exit_at"):
                 # Only the Island's confirmation is still running. Do not reopen
                 # the camera or interpret the same idle interval as a new lock.
                 self._stop.wait(0.05)
@@ -1675,9 +1730,15 @@ class MajestyGuardDaemon:
 
     def _ensure_inference_ready(self) -> bool:
         standby = getattr(self, "_standby", None)
-        if standby is None:
+        retry_at = getattr(self, "_boot_retry_at", None)
+        if standby is None and retry_at is None:
             return True
-        status = standby.require(now=time.monotonic())
+        # The passive loop never gets here. Retry on a deliberate request only.
+        if standby is None and time.monotonic() >= retry_at and self._load_for_start():
+            self._standby = standby = ModelStandby(
+                self.face_eng, now=time.monotonic(),
+                report=lambda value: self._report_worker_status("models", value))
+        status = standby.require(now=time.monotonic()) if standby is not None else "unavailable"
         if status == "ready":
             self._models_unavailable = False
             self._mark_verification_phase("models_ready")
@@ -1835,7 +1896,7 @@ class MajestyGuardDaemon:
             if (now < getattr(self, "_warm_locked_until", 0.0)
                     and not getattr(self, "_windows_lock_exit_pending", False)
                     and not getattr(self, "_models_unavailable", False)):
-                self._models_unavailable = standby.require(now=now) == "unavailable"
+                self._models_unavailable = standby.require(now=now, speculative=True) == "unavailable"
             else:
                 standby.idle(remaining=float("inf"), now=now)
         self._loop_wake.wait(PASSIVE_LOOP_SLEEP_S)
@@ -2045,6 +2106,7 @@ class MajestyGuardDaemon:
 
     def _break_owner_consensus(self) -> None:
         """A gap cannot bridge two runs of supposedly consecutive evidence."""
+        self._marginal_fast_frames = 0
         self._stranger_frames = 0
         self._scanning_owner_candidate_frames = 0
         self._soft_lock_owner_candidate_frames = 0
@@ -2428,7 +2490,7 @@ class MajestyGuardDaemon:
         return True
 
     def _tick_soft_lock(self, frame: np.ndarray, frame_no: int) -> None:
-        if self._expire_soft_lock_verification_if_needed():
+        if self._cancel_interrupted_verification() or self._expire_soft_lock_verification_if_needed():
             return
         if not self._is_soft_lock_verifying():
             if (not getattr(self, "_windows_lock_exit_pending", False)
@@ -2445,7 +2507,7 @@ class MajestyGuardDaemon:
         liveness_mode = self._soft_lock_liveness_mode()
         self._mark_verification_phase(f"{liveness_mode}_started")
         result = self._require_face_engine().process_frame(frame, liveness_mode=liveness_mode)
-        if self._discard_stale_result():
+        if self._discard_stale_result() or self._cancel_interrupted_verification():
             return
         self._note_attempt_frame(result)
         self._mark_verification_phase("first_result")
@@ -2471,7 +2533,13 @@ class MajestyGuardDaemon:
         self._absent_frames = 0
         if not self._fresh_comparison(result):
             self._break_owner_consensus()
-            hint = "Waiting for video" if getattr(result, "identical_crop", False) else "Look at camera"
+            if getattr(result, "identical_crop", False):
+                hint = "Waiting for video"
+            elif getattr(result, "ambiguous_crop", False) or getattr(result, "similar_crops", False):
+                self._require_full_burst = True
+                hint = "Turn slightly"
+            else:
+                hint = "Check lighting" if getattr(result, "liveness_missing", False) else "Look at camera"
             self._show_verify_hint(hint)
             return
         score = result.recognition_score
@@ -2482,6 +2550,18 @@ class MajestyGuardDaemon:
         liveness_ok = result.liveness_score >= liveness_threshold
         solo_required = getattr(self, "_multiple_faces_hold", False)
         matched = score >= RECOGNITION_THRESHOLD and liveness_ok and not getattr(result, "replay_suspected", False)
+        if liveness_mode == "fast":
+            # Start the full temporal window early instead of spending five
+            # seconds recycling marginal per-frame scores. Never promote them.
+            marginal = (score >= RECOGNITION_THRESHOLD and not liveness_ok
+                        and LIVENESS_THRESHOLD <= result.liveness_score
+                        and not getattr(result, "replay_suspected", False))
+            self._marginal_fast_frames = getattr(self, "_marginal_fast_frames", 0) + 1 if marginal else 0
+            if self._marginal_fast_frames >= 2:
+                self._require_full_burst = True
+                self._break_owner_consensus()
+                self._show_verify_hint("Hold steady")
+                return
         if solo_required:
             # One missed bystander detection must not immediately undo the hold.
             self._solo_confirmed_frames = self._solo_confirmed_frames + 1 if matched else 0
@@ -2498,8 +2578,6 @@ class MajestyGuardDaemon:
                 hint = "Center your face"
             elif result.frame_quality < STRANGER_MIN_FRAME_QUALITY:
                 hint = "Check lighting"
-            elif getattr(result, "similar_crops", False):
-                hint = "Turn slightly"
             self._show_verify_hint(hint)
 
         if solo_required:
@@ -2564,7 +2642,8 @@ class MajestyGuardDaemon:
         # Only guidance is debounced. A decision, a group, or a safety hold
         # always replaces it immediately, without waiting for another frame.
         current = getattr(self, "_verify_hint", "")
-        if current and hint != current and hint != getattr(self, "_pending_hint", ""):
+        urgent = hint in {"Turn slightly", "Waiting for video"}
+        if not urgent and current and hint != current and hint != getattr(self, "_pending_hint", ""):
             self._pending_hint = hint
         else:
             self._pending_hint = ""
@@ -2573,7 +2652,7 @@ class MajestyGuardDaemon:
         self.ipc.broadcast_state("verifying_lock", detail=self._verify_hint)
 
     def _soft_lock_liveness_mode(self) -> str:
-        if getattr(self, "_multiple_faces_hold", False):
+        if getattr(self, "_multiple_faces_hold", False) or getattr(self, "_require_full_burst", False):
             return "full"
         started_at = getattr(self, "_soft_lock_verification_started_at", 0.0)
         if started_at <= 0.0:
@@ -2631,8 +2710,27 @@ class MajestyGuardDaemon:
             wait,
         )
 
+    def _desktop_interruptions(self) -> int:
+        return getattr(getattr(self, "session_monitor", None), "desktop_interruptions", 0)
+
+    def _cancel_interrupted_verification(self) -> bool:
+        if (self.state not in (State.SOFT_LOCK, State.SOCIAL_LOCK)
+                or not getattr(self, "_soft_lock_verify_until", 0.0)):
+            return False
+        if (self._desktop_interruptions() == getattr(self, "_verify_desktop_epoch", 0)
+                and input_desktop_available()):
+            return False
+        self._finish_verification_timing("desktop_interrupted")
+        self._soft_lock_verify_until = self._soft_lock_verification_started_at = 0.0
+        self._break_owner_consensus()
+        self.ipc.broadcast_state(self._lock_overlay_state_name(), detail="Press Space to verify")
+        return True
+
     def _start_soft_lock_verification(self, detail: str) -> None:
         now = time.monotonic()
+        self._verify_desktop_epoch = self._desktop_interruptions()
+        self._require_full_burst = False
+        self._marginal_fast_frames = 0
         # Retain the stronger solo recovery rule, not the last attempt's diagnosis.
         self._last_check_reason = ""
         self._verify_hint = self._pending_hint = ""
@@ -2754,7 +2852,8 @@ class MajestyGuardDaemon:
             if self._discard_stale_result() or gate.urgent_pending or getattr(self, "_windows_lock_exit_pending", False):
                 return
             if from_overlay:
-                if self.state not in (State.SOFT_LOCK, State.SOCIAL_LOCK) or self._expire_soft_lock_verification_if_needed():
+                if (self.state not in (State.SOFT_LOCK, State.SOCIAL_LOCK)
+                        or self._cancel_interrupted_verification() or self._expire_soft_lock_verification_if_needed()):
                     return
                 self._finish_verification_timing("owner_verified")
                 self._multiple_faces_hold = False
@@ -2849,7 +2948,10 @@ class MajestyGuardDaemon:
     def _fresh_comparison(result) -> bool:
         # The liveness detector still processes every crop for replay history.
         # A missing comparison or an exact repeat is evidence of neither identity.
-        return not (getattr(result, "comparison_missing", False) or getattr(result, "identical_crop", False))
+        return not any(getattr(result, flag, False) for flag in (
+            "comparison_missing", "identical_crop", "ambiguous_crop", "similar_crops", "liveness_missing",
+            "camera_obstructed", "virtual_camera_detected",
+        ))
 
     def _stranger_evidence_reason(self, result, liveness_ok: bool) -> str:
         if not self._fresh_comparison(result):

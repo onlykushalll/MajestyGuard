@@ -100,3 +100,54 @@ def test_focus_recovery_ends_at_unlock_not_at_end_of_fade(qapp, hook_calls, monk
     overlay.event(QEvent(QEvent.Type.WindowDeactivate))
     assert not calls
     overlay.hide()
+
+
+def test_security_screen_round_trip_discards_chords_and_restores_actions(qapp, hook_calls, monkeypatch):
+    calls = []
+    overlay = soft_lock.SoftLockOverlay(on_verify_requested=calls.append)
+    overlay.apply_state(get_state("locked_passive"))
+    monkeypatch.setattr(soft_lock, "_blocked_keydowns", {soft_lock.VK_CTRL, soft_lock.VK_ALT})
+    monkeypatch.setattr(soft_lock, "_held_allowlist_keys", {soft_lock.VK_SPACE})
+    monkeypatch.setattr(overlay, "_use_windows_lock", lambda: calls.append("fallback"))
+    monkeypatch.setattr(overlay, "_force_topmost", lambda: calls.append("topmost"))
+    monkeypatch.setattr(overlay, "activateWindow", lambda: calls.append("focus"))
+    overlay._on_tab_pressed()
+    overlay._widget_keys.add(soft_lock.VK_SPACE)
+    overlay._sync_input_desktop(False)
+    overlay._on_space_pressed()
+    overlay._on_tab_pressed()
+    assert calls == []
+    assert not soft_lock._blocked_keydowns and not soft_lock._held_allowlist_keys
+    assert not overlay._widget_keys
+    overlay._sync_input_desktop(True)
+    assert calls == ["topmost", "focus"]
+    overlay._on_space_pressed()
+    overlay._on_tab_pressed()
+    assert calls[-1] == "overlay_key"
+    overlay._on_tab_pressed()
+    assert calls[-1] == "fallback"
+    overlay.hide()
+
+
+def test_shell_panel_coverage_probes_include_each_display_and_start_area():
+    points = soft_lock._coverage_points((-1920, 0, 0, 1080))
+    assert all(-1920 <= x < 0 and 0 <= y < 1080 for x, y in points)
+    assert any(x > -150 and y > 850 for x, y in points)
+    assert any(-1100 < x < -800 and y > 850 for x, y in points)
+    assert any(x < -1800 and y < 200 for x, y in points)
+
+
+def test_persistent_obstruction_warns_but_transient_panel_does_not_lock(qapp, hook_calls, monkeypatch):
+    overlay = soft_lock.SoftLockOverlay(guarded_overlay=True)
+    overlay.apply_state(get_state("locked_passive"))
+    monkeypatch.setattr(soft_lock, "_gesture_guard", type("Guard", (), {"unconfirmed": False})())
+    calls = []
+    monkeypatch.setattr(overlay, "_use_windows_lock", lambda: calls.append("fallback"))
+    for now, obscured in [(1., True), (1.5, False), (4., True), (5.9, True)]:
+        overlay._surface_obscured = obscured
+        overlay._check_guarded_handoff(now)
+    assert not calls
+    assert "window" in overlay._input_warning().lower()
+    overlay._check_guarded_handoff(6.1)
+    assert calls == ["fallback"]
+    overlay.hide()

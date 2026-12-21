@@ -1,6 +1,10 @@
 """PID + creation-time identity: a recycled PID is not the daemon, and 'cannot tell' keeps protection."""
 import ctypes
 import os
+import subprocess
+import sys
+
+import pytest
 
 from app import process_identity as pi
 
@@ -42,6 +46,31 @@ def test_only_missing_process_error_proves_absence_on_windows(monkeypatch):
 def test_recycled_pid_is_stale_not_live():
     # same PID, but the process now running there started later than the recorded daemon
     assert pi.classify(10, 555, probe=_probe({10: 999})) == pi.STALE
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Checks Windows process object lifetime")
+@pytest.mark.parametrize("code", [0, 1, 259])
+def test_exited_process_with_a_held_handle_is_stale(code):
+    # Block on our private pipe until the running identity has been observed.
+    with subprocess.Popen(
+        [sys.executable, "-I", "-S", "-c", f"import sys; sys.stdin.read(); sys.exit({code})"],
+        stdin=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW,
+    ) as child:
+        created = pi.creation_time(child.pid)
+        child.stdin.close()
+        assert created and child.wait(timeout=5) == code
+        assert pi.classify(child.pid, created) == pi.STALE
+
+
+def test_process_wait_failure_is_not_proof_of_exit(monkeypatch):
+    from types import SimpleNamespace
+    closed = []
+    api = SimpleNamespace(OpenProcess=lambda *_: 42, CloseHandle=lambda handle: closed.append(handle),
+                          WaitForSingleObject=lambda handle, timeout: 0xffffffff)
+    monkeypatch.setattr(ctypes, "windll", object(), raising=False)
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *a, **kw: api, raising=False)
+    assert not pi._pid_absent(1234)
+    assert closed == [42]
 
 
 def test_missing_process_is_stale_and_no_record_is_unknown(monkeypatch):

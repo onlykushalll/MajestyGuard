@@ -320,3 +320,45 @@ def test_cmos_noise_cannot_reset_tripped_replay_or_excuse_sustained_replay():
     p = det._replay_detection(noisy_again)
     assert det._duplicate_frame_count > prev_dups
     assert p < 0.3
+
+
+def test_different_vertical_patterns_are_not_a_replay_of_a_horizontal_hash():
+    detector = LivenessDetector(model_dir="", defer_heavy_models=True)
+    # Every horizontal gradient is identical. The vertical information differs.
+    # Balanced rows with every pair differing on exactly half of the pixels.
+    rows = np.array([[200 if (row & pattern).bit_count() % 2 else 40 for row in range(16)]
+                     for pattern in range(1, 13)], dtype=np.uint8)
+    frames = np.broadcast_to(rows[:, :, None, None], (12, 16, 16, 3)).copy()
+    assert {detector._dhash(frame) for frame in frames} == {bytes(8)}
+    for frame in frames:
+        penalty = detector._replay_detection(frame)
+        assert penalty >= .3
+    assert detector.ambiguous_crop
+    assert not detector.identical_crop
+    # A real loop of the same images must still trip the existing hold.
+    assert min(detector._replay_detection(frame) for frame in frames) < .3
+    detector._flag_repeated_frames("fast")
+    detector.reset_temporal_buffers()
+    assert detector.replay_flagged_this_session()
+
+
+def test_explicitly_identical_frames_never_look_ambiguous():
+    detector = LivenessDetector(model_dir="", defer_heavy_models=True)
+    image = np.full((144, 144, 3), 120, np.uint8)
+    for _ in range(8):
+        penalty = detector._replay_detection(image)
+    assert detector.identical_crop and not detector.ambiguous_crop and penalty < .3
+
+
+def test_repetitive_crop_hint_clears_on_fresh_or_unusable_sample():
+    detector = LivenessDetector(model_dir="", defer_heavy_models=True)
+    image = np.full((96, 96, 3), 120, np.uint8)
+    for _ in range(6):
+        detector._replay_detection(image)
+    assert detector.similar_crops
+    detector._begin_sample()
+    assert not detector.similar_crops and not detector.identical_crop
+    fresh = np.broadcast_to(np.arange(96, dtype=np.uint8)[None, :, None], image.shape).copy()
+    detector._replay_detection(fresh)
+    assert not detector.similar_crops
+    assert detector._duplicate_frame_count == 4

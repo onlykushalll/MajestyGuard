@@ -5,6 +5,8 @@ import numpy as np
 import pytest
 
 from daemon.main import MajestyGuardDaemon
+from pathlib import Path
+import json
 
 
 class FakeEngine:
@@ -127,3 +129,67 @@ def test_daemon_reports_count_accepted_by_face_engine(tmp_path, monkeypatch):
     daemon._load_enrolled_embeddings()
 
     assert np.allclose(np.asarray(engine.loaded, dtype=np.float32), matrix)
+
+
+def test_gallery_model_id_matches_the_package():
+    from enrollment_metadata import RECOGNIZER_SHA256
+    manifest = Path(__file__).resolve().parents[2] / "models" / "model_hashes.reference.json"
+    assert RECOGNIZER_SHA256 == json.loads(manifest.read_text())["w600k_r50.onnx"]
+
+
+def test_unrelated_recognizer_does_not_replace_or_load_gallery(tmp_path, monkeypatch):
+    import win32crypt
+    from enrollment_metadata import GALLERY_DESCRIPTION
+
+    root = tmp_path / "MajestyGuard"
+    root.mkdir()
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    matrix = np.eye(2, 512, dtype=np.float32)
+    buffer = io.BytesIO()
+    np.save(buffer, matrix)
+    payload = win32crypt.CryptProtectData(buffer.getvalue(), GALLERY_DESCRIPTION + "-other", None, None, None, 1)
+    target = root / "embeddings_v2.npy"
+    target.write_bytes(payload)
+    engine = FakeEngine(accepted_count=2)
+    _daemon_with_engine(engine)._load_enrolled_embeddings()
+    assert engine.loaded is None and target.read_bytes() == payload
+
+
+@pytest.mark.parametrize("recovery", ["same", "reset", "tampered", "unsigned_meta"])
+def test_recovery_requires_explicit_protected_same_owner_link(tmp_path, monkeypatch, recovery):
+    from enrollment_commit import commit_gallery
+    from enrollment_metadata import load_enrollment_metadata
+    from enrollment_gate import check_continuity
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setenv("MG_ENROLL_CONTINUITY", "0" if recovery == "reset" else "1")
+    root = tmp_path / "MajestyGuard"
+    root.mkdir()
+    gallery, meta = root / "embeddings_v2.npy", root / "embeddings_v2_meta.json"
+    original = np.eye(2, 512, dtype=np.float32)
+    _save_encrypted(root, original)
+    current = np.roll(original, 40, axis=1) if recovery == "reset" else original.copy()
+
+    def check():
+        verdict = check_continuity(current, gallery, authorize_reset=lambda: True)
+        return None if verdict.allowed else verdict.reason
+
+    result = commit_gallery(current, {}, gallery_path=gallery, meta_path=meta, pre_commit_check=check)
+    assert result.ok
+    protected_meta = load_enrollment_metadata(meta, allow_plaintext=False)
+    assert ("recovery_sha256" in protected_meta) == (recovery != "reset")
+    if recovery == "tampered":
+        result.backups[gallery].write_bytes(gallery.read_bytes())
+    if recovery == "unsigned_meta":
+        meta.write_text(json.dumps(protected_meta))
+    engine = FakeEngine(accepted_count=2)
+    daemon = _daemon_with_engine(engine)
+    daemon._load_enrolled_embeddings()
+    np.testing.assert_allclose(engine.loaded, current)
+    engine.loaded = None
+    gallery.write_bytes(b"corrupt")
+    daemon._load_enrolled_embeddings()
+    if recovery == "same":
+        np.testing.assert_allclose(engine.loaded, original)
+    else:
+        assert engine.loaded is None and gallery.read_bytes() == b"corrupt"

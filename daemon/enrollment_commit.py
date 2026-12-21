@@ -10,6 +10,7 @@ Windows nor win32crypt.
 from __future__ import annotations
 
 import io
+import hashlib
 import json
 import os
 import shutil
@@ -24,13 +25,16 @@ import numpy as np
 
 try:
     from .enrollment_coverage import CoverageConfig, CoverageResult
+    from .enrollment_metadata import GALLERY_DESCRIPTION
+    from .enrollment_gate import continuity_required
 except ImportError:  # run as a script from daemon/
     from enrollment_coverage import CoverageConfig, CoverageResult
+    from enrollment_metadata import GALLERY_DESCRIPTION
+    from enrollment_gate import continuity_required
 
 SELECTION_POLICY = "continuous_coverage_then_quality_diversity"
 METADATA_VERSION = 6
 EXPECTED_EMBEDDING_DIM = 512
-GALLERY_DESCRIPTION = "MajestyGuard biometric embeddings"
 META_DESCRIPTION = "MajestyGuard enrollment metadata"
 
 
@@ -225,7 +229,13 @@ def commit_gallery(
                         return CommitOutcome(False, f"encryption_failed:{exc}", backups=backups)
                     payload = raw
                 tmp_gallery.write_bytes(payload)
-                meta_bytes = json.dumps(metadata, indent=2).encode("utf-8")
+                # Only a successful *same-owner* replacement can authorize the
+                # exact preceding backup. Start over must break this lineage.
+                protected_meta = dict(metadata)
+                protected_meta.pop("recovery_sha256", None)
+                if pre_commit_check is not None and continuity_required() and gallery_path in backups:
+                    protected_meta["recovery_sha256"] = hashlib.sha256(backups[gallery_path].read_bytes()).hexdigest()
+                meta_bytes = json.dumps(protected_meta, indent=2).encode("utf-8")
                 tmp_meta.write_bytes(protect(meta_bytes, META_DESCRIPTION))
 
                 # Stage both encrypted files before either live path changes.

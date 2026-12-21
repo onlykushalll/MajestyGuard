@@ -18,6 +18,17 @@ MIN_PARK_S = 5.0
 WARM_GRACE_S = 12.0
 LOAD_TIMEOUT_S = 10.0
 RETRY_S = 15.0
+LOW_RAM_MIB = 1024
+RECOVERED_RAM_MIB = 1536
+CRITICAL_RAM_MIB = 384
+
+
+def _free_mib() -> int | None:
+    try:
+        import psutil
+        return psutil.virtual_memory().available // (1024 * 1024)
+    except (OSError, ImportError, RuntimeError, MemoryError):
+        return None
 
 
 class ModelStandby:
@@ -33,7 +44,24 @@ class ModelStandby:
         self._load_seconds = 0.0
         self._thread: threading.Thread | None = None
         self._prepared = None
+        self._next_memory_check = 0.
+        self._constrained = False
+        self._critical = False
         self._status("ready")
+
+    def _sample_memory(self, now: float) -> None:
+        if now < self._next_memory_check:
+            return
+        self._next_memory_check = now + 1.
+        free = _free_mib()
+        if free is None:
+            self._critical = False
+            return
+        # Different entry and recovery levels prevent repeated load/release
+        # when releasing our own models moves RAM across the boundary.
+        threshold = RECOVERED_RAM_MIB if self._constrained else LOW_RAM_MIB
+        self._constrained = free < threshold
+        self._critical = free < CRITICAL_RAM_MIB
 
     def _status(self, status):
         if self._report is not None and status != self._last_report:
@@ -80,7 +108,12 @@ class ModelStandby:
         log.info("Recognition models ready after %.0f ms (loader %.0f ms, next lead %.1fs)",
                  (now - self._started) * 1000, self._load_seconds * 1000, self._prepare_ahead)
 
-    def require(self, *, now: float) -> str:
+    def require(self, *, now: float, speculative: bool = False) -> str:
+        if speculative:
+            self._sample_memory(now)
+            if self._constrained:
+                self.idle(remaining=float("inf"), now=now)
+                return "parked" if self.parked else "ready"
         self._collect(now)
         if not self.parked:
             self._keep_until = now + WARM_GRACE_S
@@ -88,11 +121,17 @@ class ModelStandby:
         if now < self._retry_at:
             return "unavailable"
         if self._thread is None:
+            self._sample_memory(now)
+            if self._critical:
+                # Preserve the running overlay and its Windows recovery path.
+                self._retry_at = now + RETRY_S
+                log.warning("Deferring model load: critical memory pressure")
+                return self._status("unavailable")
             self._started = now
-            self._thread = threading.Thread(target=self._load, name="mg-prewarm", daemon=True)
             try:
+                self._thread = threading.Thread(target=self._load, name="mg-prewarm", daemon=True)
                 self._thread.start()
-            except RuntimeError:
+            except (RuntimeError, MemoryError):
                 self._thread = None
                 self._retry_at = now + RETRY_S
                 log.exception("Could not start model preparation")
@@ -101,12 +140,15 @@ class ModelStandby:
         return self._status("warming" if now - self._started < LOAD_TIMEOUT_S else "unavailable")
 
     def idle(self, *, remaining: float, now: float, quiet_owner: bool = False) -> None:
-        if remaining <= self._prepare_ahead:
+        self._sample_memory(now)
+        if not self._constrained and remaining <= self._prepare_ahead:
             self.require(now=now)
             return
         self._collect(now)
-        if (self.parked or now < self._keep_until or quiet_owner
-                or remaining < self._prepare_ahead + MIN_PARK_S):
+        if self.parked or remaining < MIN_PARK_S:
+            return
+        if not self._constrained and (
+                now < self._keep_until or quiet_owner or remaining < self._prepare_ahead + MIN_PARK_S):
             return
         if self._engine.release_idle_models():
             self.parked = True

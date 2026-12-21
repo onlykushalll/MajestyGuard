@@ -25,8 +25,8 @@ from typing import Any
 logger = logging.getLogger("MajestyGuard.Attention")
 
 # MediaPipe landmark indices
-_LEFT_IRIS   = [468, 469, 470, 471]
-_RIGHT_IRIS  = [472, 473, 474, 475]
+_LEFT_IRIS   = 468
+_RIGHT_IRIS  = 473
 _L_EAR_V     = [(159, 145), (158, 153)]
 _L_EAR_H     = (33, 133)
 _R_EAR_V     = [(386, 374), (385, 380)]
@@ -52,6 +52,7 @@ class AttentionDetector:
         self._kps_gaze_hist: deque[tuple[float, float]] = deque(maxlen=_HISTORY_LEN)
 
         # Blink tracking
+        self._blink_hist: deque[bool] = deque(maxlen=_HISTORY_LEN)
         self._blink_count    = 0
         self._was_blinking   = False
         self._frames_watched = 0
@@ -87,25 +88,28 @@ class AttentionDetector:
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         result = self._mesh.process(rgb)
 
-        if not result.multi_face_landmarks:
+        if not result.multi_face_landmarks or len(result.multi_face_landmarks) != 1:
+            self.reset()
             if face is not None:
                 return self._score_kps_gaze(face)
             return 0.5   # no face — neutral, not a penalty
 
         lm = result.multi_face_landmarks[0].landmark
-        self._frames_watched += 1
-
-        # ── Iris position (normalised to eye width) ───────────────────
-        iris_x, iris_y = self._iris_position(lm)
-        if iris_x is not None:
-            self._iris_x_hist.append(iris_x)
-            self._iris_y_hist.append(iris_y)
-
-        # ── EAR blink detection ───────────────────────────────────────
-        ear = self._ear(lm)
+        aspect = frame.shape[0] / frame.shape[1]
+        iris_x, iris_y = self._iris_position(lm, aspect)
+        if iris_x is None:
+            self.reset()
+            return 0.5
+        ear = self._ear(lm, aspect)
+        if not math.isfinite(ear):
+            self.reset()
+            return 0.5
+        self._iris_x_hist.append(iris_x)
+        self._iris_y_hist.append(iris_y)
+        self._frames_watched = len(self._iris_x_hist)
         is_blinking = ear < _EAR_BLINK_THRESH
-        if is_blinking and not self._was_blinking:
-            self._blink_count += 1
+        self._blink_hist.append(self._was_blinking and not is_blinking)
+        self._blink_count = sum(self._blink_hist)
         self._was_blinking = is_blinking
 
         # ── Score computation ─────────────────────────────────────────
@@ -113,39 +117,43 @@ class AttentionDetector:
 
     # ── Internal ──────────────────────────────────────────────────────
 
-    def _iris_position(self, lm):
+    def _iris_position(self, lm, aspect=1.0):
         """
         Compute mean iris position normalised by eye width.
         Returns (x, y) or (None, None) if landmarks missing.
         """
         try:
-            # Left iris centre
-            l_iris_x = np.mean([lm[k].x for k in _LEFT_IRIS])
-            l_iris_y = np.mean([lm[k].y for k in _LEFT_IRIS])
-            l_eye_w  = abs(lm[_L_EAR_H[1]].x - lm[_L_EAR_H[0]].x) + 1e-6
-
-            # Right iris centre
-            r_iris_x = np.mean([lm[k].x for k in _RIGHT_IRIS])
-            r_iris_y = np.mean([lm[k].y for k in _RIGHT_IRIS])
-            r_eye_w  = abs(lm[_R_EAR_H[1]].x - lm[_R_EAR_H[0]].x) + 1e-6
-
-            # Normalise by eye width so position is scale-invariant
-            x = (l_iris_x / l_eye_w + r_iris_x / r_eye_w) / 2
-            y = (l_iris_y / l_eye_w + r_iris_y / r_eye_w) / 2
-            if not (math.isfinite(x) and math.isfinite(y)):
-                return None, None
-            return x, y
-        except Exception:
+            # Project onto each eye's own axes in square-pixel units. Image
+            # translation, roll and zoom must not look like eye movement.
+            positions = []
+            for center, (start, end) in ((_LEFT_IRIS, _L_EAR_H), (_RIGHT_IRIS, _R_EAR_H)):
+                iris, a, b = lm[center], lm[start], lm[end]
+                dx, dy = b.x - a.x, (b.y - a.y) * aspect
+                width_sq = dx * dx + dy * dy
+                if not math.isfinite(width_sq) or width_sq < 1e-10:
+                    return None, None
+                ox = iris.x - (a.x + b.x) * .5
+                oy = (iris.y - (a.y + b.y) * .5) * aspect
+                x = (ox * dx + oy * dy) / width_sq
+                y = (oy * dx - ox * dy) / width_sq
+                if not (abs(x) <= .65 and abs(y) <= .65):
+                    return None, None
+                positions.append((x, y))
+            (lx, ly), (rx, ry) = positions
+            return (lx + rx) * .5, (ly + ry) * .5
+        except (AttributeError, IndexError, TypeError, ValueError):
             return None, None
 
-    def _ear(self, lm) -> float:
+    def _ear(self, lm, aspect=1.0) -> float:
         """Eye Aspect Ratio — averaged left + right."""
+        def distance(a, b):
+            return math.hypot(lm[a].x - lm[b].x, (lm[a].y - lm[b].y) * aspect)
+
         def _single(v_pairs, h_pair):
-            v_sum = sum(
-                abs(lm[a].y - lm[b].y)
-                for a, b in v_pairs
-            )
-            h = abs(lm[h_pair[0]].x - lm[h_pair[1]].x) + 1e-6
+            v_sum = sum(distance(a, b) for a, b in v_pairs)
+            h = distance(*h_pair)
+            if h < 1e-5:
+                return math.nan
             return v_sum / (len(v_pairs) * h)
 
         l = _single(_L_EAR_V, _L_EAR_H)
@@ -179,17 +187,9 @@ class AttentionDetector:
             )
 
         # ── Blink score ────────────────────────────────────────────────
-        # Expected: ~1 blink per 5s = ~3 blinks per 45 frames.
-        # Zero blinks in 45 frames is suspicious. Many blinks is fine.
-        # Only meaningful after 45 frames of observation.
+        # Blink evidence expires with the corresponding gaze window.
         if self._frames_watched >= _HISTORY_LEN:
-            blink_rate = self._blink_count / (self._frames_watched / _HISTORY_LEN)
-            if blink_rate >= 1:
-                blink_score = 1.0        # at least 1 blink per observation window
-            elif blink_rate > 0:
-                blink_score = 0.5 + 0.5 * blink_rate
-            else:
-                blink_score = 0.4        # no blinks yet — mild suspicion
+            blink_score = 1.0 if self._blink_count else 0.4
         else:
             blink_score = 0.5            # not enough frames — neutral
 
@@ -226,12 +226,8 @@ class AttentionDetector:
             std = float(np.mean([np.std(arr[:, 0]), np.std(arr[:, 1])]))
             if not math.isfinite(std):
                 return 0.5
-            if std >= 0.008:
-                return 0.85
-            elif std <= 0.0015:
-                return 0.35
-            else:
-                return float(0.35 + 0.50 * ((std - 0.0015) / (0.008 - 0.0015)))
+            # Five face landmarks describe pose, not iris motion.
+            return 0.35 if std <= 0.0015 else 0.5
         except Exception:
             return 0.5
 
@@ -239,6 +235,7 @@ class AttentionDetector:
         self._iris_x_hist.clear()
         self._iris_y_hist.clear()
         self._kps_gaze_hist.clear()
+        self._blink_hist.clear()
         self._blink_count    = 0
         self._was_blinking   = False
         self._frames_watched = 0

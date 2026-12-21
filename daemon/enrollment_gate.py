@@ -16,6 +16,7 @@ Pure logic (numpy + stdlib; DPAPI is injected) so it is testable without Windows
 from __future__ import annotations
 
 import io
+import hashlib
 import json
 import os
 import time
@@ -24,6 +25,11 @@ from pathlib import Path
 from typing import Callable, Mapping, Optional
 
 import numpy as np
+
+try:
+    from .enrollment_metadata import MAX_GALLERY_BYTES, compatible_gallery, load_enrollment_metadata
+except ImportError:
+    from enrollment_metadata import MAX_GALLERY_BYTES, compatible_gallery, load_enrollment_metadata
 
 CONTINUITY_ENV = "MG_ENROLL_CONTINUITY"
 RESULT_FILE = "enroll_result.json"
@@ -141,7 +147,10 @@ def prepare_enrollment(path: Path) -> bool:
 def _default_unprotect(data: bytes) -> bytes:
     import win32crypt  # type: ignore
 
-    return win32crypt.CryptUnprotectData(data, None, None, None, 0)[1]
+    description, payload = win32crypt.CryptUnprotectData(data, None, None, None, 1)
+    if not compatible_gallery(description):
+        raise ValueError("Incompatible face profile")
+    return payload
 
 
 def _normalised(arr: np.ndarray) -> Optional[np.ndarray]:
@@ -165,7 +174,10 @@ def read_gallery(path: Path, unprotect: Optional[Unprotect] = None) -> tuple[str
     path = Path(path)
     unprotect = unprotect or _default_unprotect
     try:
-        blob = path.read_bytes()
+        with path.open("rb") as stream:
+            blob = stream.read(MAX_GALLERY_BYTES + 1)
+        if len(blob) > MAX_GALLERY_BYTES:
+            return "unreadable", None
     except FileNotFoundError:
         return ("unreadable" if path.is_symlink() else "none"), None
     except OSError:
@@ -257,12 +269,31 @@ def prune_backups(paths: list[Path], keep: int = KEEP_BACKUPS) -> list[Path]:
     return removed
 
 
+def restore_confirmed_backup(gallery_path: Path, meta_path: Path) -> Optional[Path]:
+    """Automatic rollback needs a link in the current protected profile metadata."""
+    try:
+        from .enrollment_commit import _enrollment_write_mutex
+    except ImportError:
+        from enrollment_commit import _enrollment_write_mutex
+
+    with _enrollment_write_mutex():
+        try:
+            metadata = load_enrollment_metadata(meta_path, allow_plaintext=False)
+        except (OSError, ValueError):
+            return None
+        expected = metadata.get("recovery_sha256")
+        if not isinstance(expected, str) or len(expected) != 64 or not gallery_path.is_file():
+            return None
+        return restore_latest_valid_backup(gallery_path, meta_path, expected_sha256=expected)
+
+
 def restore_latest_valid_backup(
     gallery_path: Path,
     meta_path: Optional[Path] = None,
     *,
     unprotect: Optional[Unprotect] = None,
     expected_dim: int = EXPECTED_EMBEDDING_DIM,
+    expected_sha256: Optional[str] = None,
 ) -> Optional[Path]:
     """Bring back the newest backup that decrypts and validates (512-dim), but only if the live
     gallery is unusable. Returns the backup used, or None (live gallery fine / no good backup)."""
@@ -282,7 +313,10 @@ def restore_latest_valid_backup(
             continue
         tmp = gallery_path.with_name(gallery_path.name + f".restore-{os.getpid()}.tmp")
         try:
-            tmp.write_bytes(candidate.read_bytes())
+            payload = candidate.read_bytes()
+            if expected_sha256 is not None and hashlib.sha256(payload).hexdigest() != expected_sha256:
+                continue
+            tmp.write_bytes(payload)
             os.replace(tmp, gallery_path)
         except OSError:
             tmp.unlink(missing_ok=True)

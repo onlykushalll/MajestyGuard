@@ -8,6 +8,7 @@ import re
 import threading
 import time
 import uuid
+from collections import OrderedDict
 
 
 log = logging.getLogger(__name__)
@@ -16,8 +17,9 @@ _RIGHTS = 0x00100083  # read data, write data, read attributes, synchronize; not
 _FIRST = 0x00080000
 _LOCAL_ONLY = 0x00000008
 _NONCE = re.compile(r"[0-9a-f]{32}")
-_ACTIONS = {"pause", "stop", "quit"}
-_RESULTS = {"accepted", "starting", "probe_active", "locked", "windows_lock_pending",
+_SHUTDOWN_ACTIONS = {"pause", "stop", "quit"}
+_ACTIONS = _SHUTDOWN_ACTIONS | {"lock_now"}
+_RESULTS = {"accepted", "lock_queued", "starting", "probe_active", "locked", "windows_lock_pending",
             "state_pending", "state_unknown"}
 
 
@@ -73,7 +75,17 @@ def _receive(file_api, pipe_api, handle, deadline, stop=None):
     return b""
 
 
-def request_shutdown(pid, action, *, timeout=10.0):
+def request_shutdown(pid, action, *, timeout=10.0, is_alive=None):
+    if action not in _SHUTDOWN_ACTIONS:
+        return None
+    return _request(pid, action, timeout=timeout, is_alive=is_alive)
+
+
+def request_lock(pid, *, is_alive):
+    return _request(pid, "lock_now", timeout=2., is_alive=is_alive) == "lock_queued"
+
+
+def _request(pid, action, *, timeout, is_alive):
     import pywintypes
     import win32file
     import win32pipe
@@ -81,9 +93,10 @@ def request_shutdown(pid, action, *, timeout=10.0):
     if type(pid) is not int or pid <= 0 or action not in _ACTIONS:
         return None
     deadline = time.monotonic() + timeout
-    nonce = uuid.uuid4().hex
     path = _pipe(pid)
     while time.monotonic() < deadline:
+        if is_alive is not None and not is_alive():
+            return None
         try:
             # Don't allow the server to impersonate this client.
             handle = win32file.CreateFile(path, _RIGHTS, 0, None, win32file.OPEN_EXISTING,
@@ -91,19 +104,26 @@ def request_shutdown(pid, action, *, timeout=10.0):
         except pywintypes.error as exc:
             if getattr(exc, "winerror", None) not in (2, 231):
                 return None
-            time.sleep(0.04)
+            time.sleep(max(0., min(.04, deadline - time.monotonic())))
             continue
         try:
-            if win32pipe.GetNamedPipeServerProcessId(handle) != pid:
+            if (win32pipe.GetNamedPipeServerProcessId(handle) != pid
+                    or (is_alive is not None and not is_alive())):
                 return None
+            nonce = uuid.uuid4().hex
             status, _ = win32file.WriteFile(handle, _encode(action=action, nonce=nonce))
             if status:
                 return None
-            return parse_reply(_receive(win32file, win32pipe, handle, deadline), nonce)
+            result = parse_reply(_receive(win32file, win32pipe, handle, deadline), nonce)
+            if result != "starting":
+                return result
         except pywintypes.error:
             return None
         finally:
             win32file.CloseHandle(handle)
+        # A launch may still be loading the models. Never retry a lock denial
+        # or an ambiguous write: the daemon may already have committed.
+        time.sleep(max(0., min(.15, deadline - time.monotonic())))
     return None
 
 
@@ -112,6 +132,7 @@ class ShutdownServer:
         self._callback = callback
         self._verify_peer = verify_peer
         self._security = security_attributes
+        self._recent = OrderedDict()
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._serve, name="mg-control-ipc", daemon=True)
 
@@ -121,6 +142,14 @@ class ShutdownServer:
     def stop(self):
         self._stop.set()
         self._thread.join(timeout=1.5)
+
+    def _remember(self, nonce):
+        if nonce in self._recent:
+            return False
+        self._recent[nonce] = None
+        if len(self._recent) > 4096:
+            self._recent.popitem(last=False)
+        return True
 
     def _serve(self):
         import pywintypes
@@ -136,7 +165,6 @@ class ShutdownServer:
         except pywintypes.error:
             log.exception("Could not start the shutdown request listener")
             return
-        nonce_cache = set()
         try:
             while not self._stop.is_set():
                 try:
@@ -159,14 +187,13 @@ class ShutdownServer:
                     if request is None or win32pipe.GetNamedPipeClientProcessId(handle) != pid:
                         continue
                     action, nonce = request
-                    if nonce in nonce_cache or len(nonce_cache) >= 4096:
+                    if not self._remember(nonce):
                         continue
-                    nonce_cache.add(nonce)
                     answer = self._callback(action)
                     win32file.WriteFile(handle, _encode(result=answer, nonce=nonce))
                     # The client's close acknowledges receipt; disconnecting earlier discards the reply.
                     deadline = time.monotonic() + 1
-                    while time.monotonic() < deadline:
+                    while not self._stop.is_set() and time.monotonic() < deadline:
                         win32pipe.PeekNamedPipe(handle, 0)
                         time.sleep(0.015)
                 except pywintypes.error:

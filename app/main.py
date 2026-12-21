@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Sequence
 
 from app import __version__
+from app.activation import foreground_blocked, request_open as _focus_existing_window
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run the MajestyGuard Control Center.")
@@ -83,25 +84,6 @@ def _release_mutex(handle) -> None:
         pass
 
 
-def _focus_existing_window() -> None:
-    if not hasattr(ctypes, "windll"):
-        return
-    try:
-        user32 = ctypes.WinDLL("user32", use_last_error=True)
-        user32.FindWindowW.argtypes = [ctypes.wintypes.LPCWSTR, ctypes.wintypes.LPCWSTR]
-        user32.FindWindowW.restype = ctypes.wintypes.HWND
-        user32.ShowWindow.argtypes = [ctypes.wintypes.HWND, ctypes.c_int]
-        user32.ShowWindow.restype = ctypes.wintypes.BOOL
-        user32.SetForegroundWindow.argtypes = [ctypes.wintypes.HWND]
-        user32.SetForegroundWindow.restype = ctypes.wintypes.BOOL
-        hwnd = user32.FindWindowW(None, "MajestyGuard")
-        if hwnd:
-            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-            user32.SetForegroundWindow(hwnd)
-    except Exception:
-        pass
-
-
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     if args.ui_self_test:
@@ -134,9 +116,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return 1
         return 0
 
+    root, settings_path = default_paths()
+    if not args.background and foreground_blocked(root, settings_path):
+        return 0
     mutex_handle, mutex_err = _acquire_control_center_mutex()
     if mutex_err in (5, 183):
-        if not args.background:
+        if not args.background and mutex_err == 183:
             _focus_existing_window()
         return 0
     if mutex_handle is None and hasattr(ctypes, "windll"):
@@ -146,7 +131,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         from PyQt6.QtCore import QTimer
         from PyQt6.QtWidgets import QApplication
 
-        root, settings_path = default_paths()
         app = QApplication([sys.argv[0]])
         app.setApplicationName("MajestyGuard")
         app.setApplicationVersion(__version__)

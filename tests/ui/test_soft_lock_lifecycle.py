@@ -182,6 +182,19 @@ def test_group_countdown_never_requests_a_check_until_rearmed(qapp):
     assert requests == ["overlay_key"]
 
 
+def test_repeated_frames_show_camera_guidance_not_a_second_person(qapp):
+    requests = []
+    overlay = soft_lock.SoftLockOverlay(on_verify_requested=requests.append)
+    overlay._state = get_state("verify_failed", detail="repeated_frames:217")
+    assert overlay._state.repeated_frames and not overlay._state.multiple_faces
+    assert overlay._state.detail == "Try again in 3:37"
+    title, guidance = overlay._lock_message()
+    assert title == "Repeated frames"
+    assert "slightly" in guidance and "TAB" in guidance
+    overlay._on_space_pressed()
+    assert not requests
+
+
 def test_windows_handoff_holds_verification_until_daemon_returns(qapp):
     requests = []
     overlay = soft_lock.SoftLockOverlay(on_verify_requested=requests.append)

@@ -74,6 +74,54 @@ def qapp(qt_app):
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
 
+@pytest.mark.parametrize("status", [RuntimeStatus.RUNNING, RuntimeStatus.PAUSED])
+def test_lock_now_does_not_toggle_protection(qapp, tmp_path, monkeypatch, status):
+    supervisor = FakeSupervisor(status)
+    calls = []
+    supervisor.lock_now = lambda: calls.append("lock") or True
+    monkeypatch.setattr(control_center_module, "windows_session_locked", lambda: False)
+    monkeypatch.setattr(control_center_module, "input_desktop_available", lambda: True)
+    view = ControlCenter(supervisor, tmp_path / "settings.json")
+    view._lock_button.click()
+    view._quick.lock_now.click()
+    assert calls == ["lock", "lock"]
+    assert supervisor.status() is status
+    assert supervisor.start_calls == supervisor.stop_calls == 0
+
+
+def test_paused_shortcut_checks_freshness_and_only_launches_one_session(qapp, tmp_path, monkeypatch):
+    supervisor = FakeSupervisor(RuntimeStatus.PAUSED)
+    calls = []
+    supervisor.lock_once = lambda: calls.append("once") or True
+    view = ControlCenter(supervisor, tmp_path / "settings.json")
+    view._paused_key = "G"
+    monkeypatch.setattr(control_center_module, "windows_session_locked", lambda: False)
+    monkeypatch.setattr(control_center_module, "input_desktop_available", lambda: False)
+    view._lock_while_paused("G")
+    monkeypatch.setattr(control_center_module, "input_desktop_available", lambda: True)
+    view._lock_while_paused("L")
+    assert calls == []
+    view._lock_while_paused("G")
+    view._lock_while_paused("G")
+    assert calls == ["once"] and supervisor.start_calls == supervisor.stop_calls == 0
+    assert supervisor.status() == RuntimeStatus.PAUSED
+
+
+def test_paused_binding_and_activity_match_the_actual_key(qapp, tmp_path, monkeypatch):
+    view = ControlCenter(FakeSupervisor(RuntimeStatus.PAUSED), tmp_path / "settings.json")
+    monkeypatch.setattr(view, "_sync_paused_shortcut", lambda ok: "ready:G" if ok else None)
+    view.refresh()
+    view.resize(720, 510)
+    view.show_diagnostics()
+    qapp.processEvents()
+    assert view._health_values["Lock shortcut"].text() == "Ctrl+Alt+Shift+G"
+    assert "Lock once" in view._shortcut_note.text()
+    assert view._stack.currentWidget().horizontalScrollBar().maximum() == 0
+    assert "Ctrl+Alt+Shift+G" in view._tray.toolTip()
+    view._activity_modes.button(0).click()
+    assert view._events_view.isVisible()
+
+
 def test_control_center_start_action_starts_stopped_supervisor(qapp, tmp_path):
     supervisor = FakeSupervisor(RuntimeStatus.STOPPED)
     view = ControlCenter(supervisor, tmp_path / "settings.json")
@@ -116,6 +164,25 @@ def test_session_close_accepts_without_minimizing_or_stopping_protection(qapp, t
 
     assert event.isAccepted()
     assert minimized == [] and supervisor.stop_calls == 0
+    assert not view._refresh_timer.isActive() and not view._operation_poll.isActive()
+    assert not view._history_poll.isActive()
+
+
+def test_title_bar_and_client_fit_after_moving_to_a_smaller_monitor(qapp, tmp_path):
+    from PyQt6.QtCore import QRect
+
+    view = ControlCenter(FakeSupervisor(RuntimeStatus.RUNNING), tmp_path / "settings.json")
+    try:
+        view.show()
+        qapp.processEvents()
+        work = QRect(-800, 20, 800, 400)
+        view._fit_work_area(work)
+        assert work.contains(view.frameGeometry())
+        view._fit_work_area(QRect(0, 0, 1920, 1040))
+        assert view.minimumHeight() == 510
+        assert view.frameGeometry().left() >= 0
+    finally:
+        view.hide()
 
 
 def test_control_center_lock_blocks_tray_actions_until_windows_verifies(qapp, tmp_path, monkeypatch):
@@ -653,7 +720,7 @@ def test_waiting_for_pause_keeps_event_loop_alive_and_blocks_duplicate_commands(
         view._run_primary_action()
         view.quit_application()
         view._quick_timeout(120)
-        view.show_page(5)
+        view.show_page(2, diagnostics=True)
         assert callbacks == ["paintable"] and sup.stop_calls == 0
         assert "Pausing" in view._detail_label.text()
         assert not view._quick.primary.isEnabled()
@@ -912,7 +979,7 @@ def test_enrollment_page_shows_writer_result(qapp, tmp_path):
 
 def test_tabs_switch_by_click_and_shortcut_index(qapp, tmp_path):
     view = ControlCenter(FakeSupervisor(RuntimeStatus.RUNNING), tmp_path / "settings.json")
-    titles = ["Overview", "Protection", "Activity", "Enrollment", "Appearance", "Diagnostics"]
+    titles = ["Overview", "Protection", "Activity", "Enrollment", "Appearance"]
     assert [b.text() for b in view._nav] == titles
     for index, title in enumerate(titles):
         view._nav[index].click()
@@ -1103,7 +1170,8 @@ def test_copy_diagnostics_shares_status_and_metrics_without_raw_logs(qapp, tmp_p
     (tmp_path / "daemon.log").write_text("private local diagnostic line\n", encoding="utf-8")
     view = ControlCenter(sup, tmp_path / "settings.json")
     view._resource_sampler.sample = lambda _: (ProcessReading("Control Center", 42, 24 * 1024 ** 2, 0.1, 60),)
-    view._nav[-1].click()
+    view._nav[2].click()
+    view._activity_modes.button(1).click()
     assert clipboard == []
     view._copy_diagnostics_button.click()
     assert len(clipboard) == 1
@@ -1111,6 +1179,10 @@ def test_copy_diagnostics_shares_status_and_metrics_without_raw_logs(qapp, tmp_p
     assert "Worker RAM: 0 MiB" in clipboard[0] and "App RAM: 24.0 MiB" in clipboard[0]
     assert "private local diagnostic line" not in clipboard[0] and str(tmp_path) not in clipboard[0]
     assert "PID" not in clipboard[0]
+    report = tmp_path / "support.txt"
+    monkeypatch.setattr(control_center_module.QFileDialog, "getSaveFileName", lambda *_: (str(report), ""))
+    view._save_report.click()
+    assert report.read_text(encoding="utf-8") == clipboard[0]
     view.close()
 
 
@@ -1253,7 +1325,7 @@ def test_active_shortcut_is_reported_consistently_and_fallback_does_not_change_p
     sup.model_reading = lambda: "parked"
     sup.set_lock_shortcut = lambda key: key == "M"
     view = ControlCenter(sup, tmp_path / "settings.json")
-    view._nav[-1].click()
+    view.show_diagnostics()
     view.refresh()
     view.show_about()
     combo = "Ctrl+Alt+Shift+G"
@@ -1289,7 +1361,7 @@ def test_diagnostics_distinguishes_worker_ram_from_control_center(qapp, tmp_path
     ui = ProcessReading("Control Center", 42, 24 * mib, 0.1, 60)
     worker = ProcessReading("Protection", 84, 64 * mib, 1.5, 12, private_bytes=320 * mib)
     view._resource_sampler.sample = lambda _groups: (ui, worker)
-    view._nav[-1].click()
+    view.show_diagnostics()
     assert view._worker_ram.text() == "64.0 MiB"
     assert view._private_commit.text() == "Private commit: 320.0 MiB"
     assert view._center_ram.text() == "24.0 MiB"
@@ -1319,7 +1391,7 @@ def test_diagnostics_reports_latest_measured_verify_and_camera_open(qapp, tmp_pa
         encoding="utf-8",
     )
     view = ControlCenter(FakeSupervisor(RuntimeStatus.RUNNING), tmp_path / "settings.json")
-    view._nav[-1].click()
+    view.show_diagnostics()
     assert view._verify_time.text() == "2.66 s"
     assert view._camera_open_time.text() == "1.89 s"
     view.close()
@@ -1338,7 +1410,7 @@ def test_diagnostics_shows_confirmed_health_and_historical_timings(qapp, tmp_pat
         "[VerifyTiming] outcome=timeout decision_ms=13000\n", encoding="utf-8",
     )
     view = ControlCenter(sup, tmp_path / "settings.json")
-    view.show_page(5)
+    view.show_page(2, diagnostics=True)
     assert view._health_values["Engine"].text() == "Loading"
     assert view._health_values["Camera"].text() == "Awaiting worker"
     assert view._startup_breakdown.text() == "Models 0.83 s  |  Warmup 0.20 s  |  Total 1.03 s"
@@ -1373,7 +1445,7 @@ def test_latest_timing_reader_rejects_partial_records(tmp_path):
 def test_diagnostics_stop_button_stops_degraded_worker(qapp, tmp_path):
     supervisor = FakeSupervisor(RuntimeStatus.DEGRADED)
     view = ControlCenter(supervisor, tmp_path / "settings.json")
-    view._nav[-1].click()
+    view.show_diagnostics()
     view._stop_button.click()
     assert supervisor.stop_calls == 1
     assert view.status_text() == "Protection stopped"
@@ -1419,13 +1491,18 @@ def test_quick_controls_share_primary_state_and_reject_stale_actions(qapp, tmp_p
 def test_quick_routes_work_and_locked_session_does_not_raise_center(qapp, tmp_path):
     sup = FakeSupervisor(RuntimeStatus.RUNNING)
     view = ControlCenter(sup, tmp_path / "settings.json")
-    for key, index in (("activity", 2), ("protection", 1), ("diagnostics", 5)):
+    assert "diagnostics" not in view._quick.routes
+    for key, index in (("activity", 2), ("protection", 1)):
         view._quick.routes[key].click()
         assert view.current_page() == index and view.isVisible()
+    view.show_diagnostics()
+    assert view.current_page() == 2 and view._diagnostics_view.isVisible()
+    view._quick.routes["activity"].click()
+    assert view._events_view.isVisible() and view._diagnostics_view.isHidden()
     view.hide()
     sup.controls_locked = lambda: True
     view._quick.open_center.click()
-    assert not view.isVisible() and view.current_page() == 5
+    assert not view.isVisible() and view.current_page() == 2
 
 
 def test_tray_position_uses_logical_coordinates_of_taskbar_monitor():
@@ -1461,6 +1538,11 @@ def test_activity_filter_uses_cached_recent_events_and_survives_refresh(qapp, tm
     log.record("camera_fault", fault="black_frames")
     view = ControlCenter(FakeSupervisor(RuntimeStatus.RUNNING), tmp_path / "settings.json")
     finish_history(view)
+    view._event_kind.setCurrentText("Face checks")
+    assert len(view._activity_list._times) == 1
+    view._event_kind.setCurrentText("Enrollment")
+    assert not view._activity_list._times
+    view._event_kind.setCurrentIndex(0)
     view._activity_search.setText("LENS")
     assert len(view._activity_list._times) == 1
     view._alerts_only.click()
@@ -1589,6 +1671,50 @@ def test_worker_starting_can_be_paused_and_never_implies_ready(qapp, tmp_path):
         view.refresh()
         assert view.status_text() == title
         assert view._primary_button.isEnabled() and view.primary_action_text() == "Pause protection"
+
+
+def test_loading_daemon_never_reuses_a_parked_snapshot(qapp, tmp_path):
+    sup = FakeSupervisor(RuntimeStatus.RUNNING)
+    sup.startup_reading = lambda: "loading"
+    snapshot = tmp_path / "camera_health.json"
+    for age in (0, 3600):
+        snapshot.write_text(json.dumps({"updated_at": time.time()-age, "capture_open": False}))
+        view = ControlCenter(sup, tmp_path / "settings.json")
+        assert view._stat_camera.text() == "Not reported"
+        assert view._camera_caption.text() == "Not reported"
+        view.close()
+
+
+def test_enrollment_rechecks_worker_after_pin(qapp, tmp_path, monkeypatch):
+    sup = FakeSupervisor(RuntimeStatus.DEGRADED)
+    view = ControlCenter(sup, tmp_path / "settings.json")
+    actions = []
+    def authorize(_):
+        sup.status = lambda: RuntimeStatus.RUNNING
+        return True
+    monkeypatch.setattr(view, "_confirm_pin_action", authorize)
+    monkeypatch.setattr(sup, "start_enrollment", lambda **kw: actions.append(kw) or True)
+    view.start_reenrollment()
+    assert actions == [{"start_over": False, "allow_pause": True}]
+
+
+def test_minimize_parks_dashboard_animation_and_restore_resumes(qapp, tmp_path, monkeypatch):
+    from PyQt6.QtGui import QMovie
+    monkeypatch.delenv("MG_UI_REDUCE_MOTION", raising=False)
+    view = ControlCenter(FakeSupervisor(RuntimeStatus.RUNNING), tmp_path / "settings.json")
+    try:
+        view.show()
+        qapp.processEvents()
+        movie = view._aperture._movie
+        assert movie.state() == QMovie.MovieState.Running
+        view.showMinimized()
+        qapp.processEvents()
+        assert movie.state() == QMovie.MovieState.NotRunning
+        view.showNormal()
+        qapp.processEvents()
+        assert movie.state() == QMovie.MovieState.Running
+    finally:
+        view.hide()
 
 def test_resume_animates_while_worker_is_pending_then_recovers_on_failure(qapp, tmp_path, monkeypatch):
     import threading

@@ -338,6 +338,7 @@ class CameraHealth:
             "backends": self.backends(),
             "last_backend": self.last_backend,
             "updated_at": round(time.time(), 1),
+            "sample_tick": time.monotonic(),
             "events": list(self._events)[-10:],
         }
 
@@ -355,7 +356,10 @@ class CameraHealth:
         except OSError:
             return False
         finally:
-            tmp.unlink(missing_ok=True)
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     # ----------------------------------------------------------- internals
     def _schedule_retry(self) -> None:

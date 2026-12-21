@@ -29,7 +29,18 @@ _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _PROCESS_TERMINATE = 0x0001
 _SYNCHRONIZE = 0x00100000
 _ERROR_INVALID_PARAMETER = 87
-_STILL_ACTIVE = 259
+_WAIT_OBJECT_0 = 0
+_WAIT_TIMEOUT = 258
+
+
+def _wait_status(kernel32, handle) -> int:
+    """Poll an existing process handle. A process may even exit with code 259."""
+    from ctypes import wintypes
+
+    wait = kernel32.WaitForSingleObject
+    wait.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    wait.restype = wintypes.DWORD
+    return wait(handle, 0)
 
 
 def creation_time(pid: int) -> Optional[int]:
@@ -53,16 +64,13 @@ def _creation_time_windows(pid: int) -> Optional[int]:
         kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
         kernel32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
         kernel32.GetProcessTimes.restype = wintypes.BOOL
-        kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
-        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
         kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-        handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION | _SYNCHRONIZE, False, int(pid))
         if not handle:
             return None
         try:
-            code = wintypes.DWORD()
-            if kernel32.GetExitCodeProcess(handle, ctypes.byref(code)) and code.value != _STILL_ACTIVE:
-                return None  # exited, handle only kept open by someone else
+            if _wait_status(kernel32, handle) != _WAIT_TIMEOUT:
+                return None
             created, exited, kernel, user = (wintypes.FILETIME() for _ in range(4))
             if not kernel32.GetProcessTimes(
                 handle, ctypes.byref(created), ctypes.byref(exited), ctypes.byref(kernel), ctypes.byref(user)
@@ -158,7 +166,7 @@ def classify(
 
 
 def _pid_absent(pid: int) -> bool:
-    """True only when the OS says there is no such process (not merely 'cannot open it')."""
+    """True only for a missing or positively exited process, never on access denial."""
     if hasattr(ctypes, "windll"):
         try:
             kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -167,10 +175,13 @@ def _pid_absent(pid: int) -> bool:
             kernel32.OpenProcess.restype = wintypes.HANDLE
             kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
             kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-            handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            handle = kernel32.OpenProcess(_SYNCHRONIZE, False, int(pid))
             if handle:
-                kernel32.CloseHandle(handle)
-                return False  # exists (exited-but-held handles were already mapped to None above)
+                try:
+                    # Popen may still hold the kernel object after the worker exited.
+                    return _wait_status(kernel32, handle) == _WAIT_OBJECT_0
+                finally:
+                    kernel32.CloseHandle(handle)
             return ctypes.get_last_error() == _ERROR_INVALID_PARAMETER
         except Exception:
             return False

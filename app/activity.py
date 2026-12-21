@@ -114,6 +114,7 @@ class Activity:
     title: str
     detail: str
     tone: str
+    event: str = ""
 
 
 def _digest(prev: str, body: dict) -> str:
@@ -231,7 +232,7 @@ def read_recent(path: Path, limit: int = 40) -> list[Activity]:
             continue
         detail = rec.get("detail") if isinstance(rec.get("detail"), dict) else {}
         title, note, tone = _describe(event, detail)
-        out.append(Activity(ts, title, note, tone))
+        out.append(Activity(ts, title, note, tone, event))
         if len(out) >= limit:
             break
     return out
@@ -289,19 +290,26 @@ class CameraInfo:
     capture_open: Optional[bool] = None
     fault: str = ""
     updated_at: float = 0.0
+    sample_tick: float = 0.0
 
 
 def read_camera_health(path: Path, now: Optional[float] = None) -> Optional[CameraInfo]:
     try:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        with Path(path).open("rb") as handle:
+            raw = handle.read(65537)
+        if len(raw) > 65536:
+            return None
+        data = json.loads(raw.decode("utf-8"))
         if not isinstance(data, dict):
             return None
         updated = float(data.get("updated_at", 0.0))
+        tick = float(data.get("sample_tick", 0.0))
         retry = float(data.get("next_retry_in_s", 0.0))
         status = data.get("status", "healthy")
         events = data.get("events") or []
         if (status not in ("healthy", "degraded", "recovering", "failed")
-                or not math.isfinite(updated) or not math.isfinite(retry)
+                or not math.isfinite(updated) or not math.isfinite(retry) or not math.isfinite(tick)
+                or tick < 0 or tick > time.monotonic() + 1
                 or not isinstance(events, list)):
             return None
         return CameraInfo(
@@ -313,10 +321,12 @@ def read_camera_health(path: Path, now: Optional[float] = None) -> Optional[Came
             open_failures=int(data.get("open_failures", 0)),
             next_retry_s=max(0.0, retry),
             events=tuple(str(e) for e in events[-6:]),
-            age_s=max(0.0, (time.time() if now is None else now) - updated) if updated else 1e9,
+            age_s=(max(0., time.monotonic() - tick) if tick else
+                   max(0., (time.time() if now is None else now) - updated) if updated else 1e9),
             capture_open=data.get("capture_open") if isinstance(data.get("capture_open"), bool) else None,
             fault=data.get("fault") if isinstance(data.get("fault"), str) else "",
             updated_at=updated,
+            sample_tick=tick,
         )
     except (OSError, ValueError, TypeError, OverflowError, RecursionError):
         return None

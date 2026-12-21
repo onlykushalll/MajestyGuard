@@ -20,6 +20,50 @@ def test_request_and_reply_are_bound_to_nonce_and_fixed_fields():
     assert parse_reply(encoded(result="maybe", nonce=TOKEN), TOKEN) is None
 
 
+def test_long_lived_server_keeps_accepting_fresh_requests():
+    server = ShutdownServer(None, None, None)
+    for n in range(5000):
+        nonce = f"{n:032x}"
+        assert server._remember(nonce)
+        assert not server._remember(nonce)
+    assert len(server._recent) <= 4096
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows named pipes")
+def test_dead_worker_never_waits_the_entire_pipe_timeout(monkeypatch):
+    import win32file
+    monkeypatch.setattr(win32file, "CreateFile", lambda *_: pytest.fail("contacted an exited worker"))
+    assert request_shutdown(445, "pause", timeout=1, is_alive=lambda: False) is None
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows named pipes")
+def test_worker_exits_before_connect_without_reusing_deadline(monkeypatch):
+    import pywintypes
+    import win32file
+    calls = []
+    def not_created(*args):
+        calls.append(True)
+        raise pywintypes.error(2, "CreateFile", "Not found")
+    monkeypatch.setattr(win32file, "CreateFile", not_created)
+    assert request_shutdown(445, "pause", timeout=1, is_alive=lambda: not calls) is None
+    assert calls == [True]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows named pipes")
+def test_request_while_loading_retries_only_until_the_first_decision():
+    from pipe_security import build_user_pipe_security_attributes
+
+    replies = iter(["starting", "probe_active", "accepted"])
+    server = ShutdownServer(lambda _: next(replies), lambda pid: pid == os.getpid(),
+                            build_user_pipe_security_attributes("0x00100083"))
+    server.start()
+    try:
+        assert request_shutdown(os.getpid(), "pause", timeout=2) == "probe_active"
+        assert next(replies) == "accepted"
+    finally:
+        server.stop()
+
+
 @pytest.mark.parametrize("packet", [
     encoded(action="start", nonce=TOKEN),
     encoded(action="pause", nonce=40),

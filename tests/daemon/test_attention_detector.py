@@ -11,12 +11,11 @@ class MockLandmark:
 def make_mock_landmarks(eye_h_width: float, iris_x_offset: float = 0.0, iris_y_offset: float = 0.0, ear_y_val: float = 0.25):
     # Left Eye Horizontal coordinates: 33 and 133
     # Right Eye Horizontal coordinates: 362 and 263
-    # Left Iris coordinates: 468, 469, 470, 471
-    # Right Iris coordinates: 472, 473, 474, 475
+    # Iris centers: 468, 473. Each center is followed by four ring landmarks.
     # Left Eye Vertical: (159, 145), (158, 153)
     # Right Eye Vertical: (386, 374), (385, 380)
 
-    landmarks = [MockLandmark(0.0, 0.0) for _ in range(476)]
+    landmarks = [MockLandmark(0.0, 0.0) for _ in range(478)]
 
     # Left eye horizontal width
     landmarks[33] = MockLandmark(0.10, 0.50)
@@ -29,13 +28,13 @@ def make_mock_landmarks(eye_h_width: float, iris_x_offset: float = 0.0, iris_y_o
     # Left Iris Center (around eye center)
     left_center_x = 0.10 + eye_h_width / 2.0 + iris_x_offset
     left_center_y = 0.50 + iris_y_offset
-    for idx in [468, 469, 470, 471]:
+    for idx in range(468, 473):
         landmarks[idx] = MockLandmark(left_center_x, left_center_y)
 
     # Right Iris Center
     right_center_x = 0.50 + eye_h_width / 2.0 + iris_x_offset
     right_center_y = 0.50 + iris_y_offset
-    for idx in [472, 473, 474, 475]:
+    for idx in range(473, 478):
         landmarks[idx] = MockLandmark(right_center_x, right_center_y)
 
     # Left eye vertical coordinates
@@ -214,3 +213,44 @@ def test_kps_gaze_rejects_nonfinite_and_close_resets_histories():
     assert len(detector._kps_gaze_hist) == 0
     assert len(detector._iris_x_hist) == 0
     assert detector._blink_count == 0
+
+
+def test_whole_frame_motion_is_not_iris_motion():
+    detector = AttentionDetector()
+    detector._mesh = MockMesh()
+    detector._ready = True
+    frame = np.zeros((120, 160, 3), dtype=np.uint8)
+    for n in range(15):
+        landmarks = make_mock_landmarks(.05, iris_x_offset=.004, iris_y_offset=.001)
+        # A constant local gaze with only a change of image origin, scale and roll.
+        angle = .07 * (-1) ** n
+        scale = 1 + .01 * (n % 4)
+        for pt in landmarks:
+            x, y = pt.x * 160, pt.y * 120
+            pt.x = scale * (np.cos(angle)*x - np.sin(angle)*y) / 160 + n * .0006
+            pt.y = scale * (np.sin(angle)*x + np.cos(angle)*y) / 120 - n * .0006
+        detector._mesh.result = MockMeshResult(landmarks)
+        score = detector.score(frame)
+    assert score <= .35
+
+
+def test_blink_evidence_expires_and_bad_geometry_cannot_reuse_it():
+    detector = AttentionDetector()
+    detector._mesh = MockMesh()
+    detector._ready = True
+    frame = np.zeros((80, 80, 3), dtype=np.uint8)
+    for n in range(51):
+        landmarks = make_mock_landmarks(.05, ear_y_val=.1 if n == 4 else .25)
+        detector._mesh.result = MockMeshResult(landmarks)
+        detector.score(frame)
+    assert detector._blink_count == 0
+    detector._mesh.result = MockMeshResult(make_mock_landmarks(0.0))
+    assert detector.score(frame) == .5
+    assert not detector._iris_x_hist
+
+
+def test_five_landmarks_alone_never_prove_eye_motion():
+    detector = AttentionDetector()
+    for shift in (0, 2) * 8:
+        face = SimpleNamespace(kps=[[10, 10], [30, 10], [20+shift, 20], [15, 30], [25, 30]])
+        assert detector._score_kps_gaze(face) <= .5

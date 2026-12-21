@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from PyQt6.QtCore import QEasingCurve, QPoint, QPropertyAnimation, QRect, QSize, Qt, pyqtSignal
-from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import QApplication, QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from app.aperture import Aperture
 from app.cc_widgets import InstrumentPlate, RouteMark, TransportButton
@@ -62,13 +62,17 @@ class QuickControls(QFrame):
         self.primary = TransportButton(self)
         self.primary.setObjectName("primary")
         self.primary.clicked.connect(self.primaryRequested)
-        box.addWidget(self.primary)
+        actions = QHBoxLayout()
+        actions.addWidget(self.primary, 1)
+        self.lock_now = QPushButton("Lock now", self)
+        self.lock_now.setObjectName("secondary")
+        actions.addWidget(self.lock_now)
+        box.addLayout(actions)
         self._rule(box)
         self.routes = {}
         self.readings = {}
         self.presets = {}
-        for key, caption in (("activity", "Camera & activity"), ("protection", "Idle check"),
-                             ("diagnostics", "Diagnostics")):
+        for key, caption in (("activity", "Activity & health"), ("protection", "Idle check")):
             button = QPushButton(self)
             button.setObjectName("quickRoute")
             row = QHBoxLayout(button)
@@ -123,9 +127,18 @@ class QuickControls(QFrame):
         layout.addWidget(rule)
 
     def fit_to_anchor(self):
-        self.adjustSize()
         if self._placement is not None:
-            position = popup_position(*self._placement, self.size())
+            anchor, work = self._placement
+            screen = QApplication.screenAt(anchor.center()) or self.screen() or QApplication.primaryScreen()
+            if screen is not None and screen.availableGeometry().isValid():
+                work = screen.availableGeometry()
+            self._placement = (anchor, work)
+            compact = work.height() < 480
+            self.layout().setSpacing(5 if compact else 10)
+            margins = (14, 8, 14, 8) if compact else (20, 16, 20, 14)
+            self.layout().setContentsMargins(*margins)
+            self.adjustSize()
+            position = popup_position(anchor, work, self.size())
             if self.pos() != position:
                 self.move(position)
 

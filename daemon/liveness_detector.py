@@ -79,6 +79,8 @@ class LivenessDetector:
 
         # Anti-replay: frame fingerprint history
         self._frame_hashes: deque[bytes] = deque(maxlen=300)
+        self.ambiguous_crop = False
+        self.liveness_missing = True
         self._duplicate_frame_count = 0
         # Set to the timestamp of the most recent replay/duplicate-frame
         # gate firing; None means "never flagged" or "decayed since". This
@@ -219,6 +221,7 @@ class LivenessDetector:
 
     def _clear_last_raw_roi(self) -> None:
         self._previous_crop_comparison = "not_comparable"
+        self._current_crop_repeated = False
         roi = getattr(self, "_last_raw_roi", None)
         if isinstance(roi, np.ndarray) and roi.flags.writeable:
             roi.fill(0)
@@ -236,9 +239,7 @@ class LivenessDetector:
         device (e.g. the soft-lock "Verify Now" burst check) -- clearing
         anti-replay evidence there would hand an attacker a clean slate on
         demand: hold up a replay, get caught, click Verify Now, try again
-        with the duplicate-frame history wiped. A legitimate face never
-        produces near-duplicate frames in the first place, so this buys a
-        real retry nothing and costs an attacker's retry everything.
+        with the duplicate-frame history wiped.
         reset_session() remains correct for genuinely new sessions
         (enrollment angle changes, a fresh SCANNING approach) where
         starting over completely is the actual intent."""
@@ -276,6 +277,8 @@ class LivenessDetector:
         self._in_blink = False
         self._face_center_history.clear()
         self._frame_hashes.clear()
+        self.ambiguous_crop = False
+        self.liveness_missing = True
         self._duplicate_frame_count = 0
         self._replay_flagged_at = None
         self._landmark_ratios.clear()
@@ -404,6 +407,12 @@ class LivenessDetector:
             logger.warning("Failed to load anti-spoof model: %s", e)
             self._antispoof_session = None
 
+    def _begin_sample(self) -> None:
+        self._previous_crop_comparison = "not_comparable"
+        self._current_crop_repeated = False
+        self.ambiguous_crop = False
+        self.liveness_missing = True
+
     def score_fast(self, frame: np.ndarray, face: Any) -> float:
         """
         Fast-path liveness for burst verification.
@@ -412,7 +421,7 @@ class LivenessDetector:
         MiDaS, and histogram temporal consistency. The daemon applies a
         stricter threshold to this score before clearing the soft lock.
         """
-        self._previous_crop_comparison = "not_comparable"
+        self._begin_sample()
         quality = getattr(face, '_cached_face_quality', None) or measure_face_quality(frame, face)
         if quality.score < self._MIN_USABLE_FACE_QUALITY:
             logger.debug(
@@ -434,6 +443,9 @@ class LivenessDetector:
         if replay_penalty < 0.3:
             self._flag_repeated_frames("fast")
             return 0.1
+        if self.ambiguous_crop or self.identical_crop or self.similar_crops:
+            return 0.0
+        self.liveness_missing = False
 
         lbp_score = self._lbp_texture_score(roi)
         specular_score = self._specular_score(roi)
@@ -484,7 +496,7 @@ class LivenessDetector:
         return float(np.clip(combined, 0.0, 1.0))
 
     def score_full(self, frame: np.ndarray, face: Any) -> float:
-        self._previous_crop_comparison = "not_comparable"
+        self._begin_sample()
         quality = getattr(face, '_cached_face_quality', None) or measure_face_quality(frame, face)
         if quality.score < self._MIN_USABLE_FACE_QUALITY:
             logger.debug(
@@ -521,6 +533,9 @@ class LivenessDetector:
         if replay_penalty < 0.3:
             self._flag_repeated_frames("full")
             return 0.1
+        if self.ambiguous_crop or self.identical_crop or self.similar_crops:
+            return 0.0
+        self.liveness_missing = False
 
         # Layer 1: LBP texture
         lbp_score = self._lbp_texture_score(roi)
@@ -1270,22 +1285,15 @@ class LivenessDetector:
         small = cv2.resize(roi, (9, 8))
         gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
         diff = gray[:, 1:] > gray[:, :-1]
-        hash_bytes = bytearray(8)
-        for i in range(8):
-            val = 0
-            for j in range(8):
-                if diff[i, j]:
-                    val |= (1 << j)
-            hash_bytes[i] = val
-        return bytes(hash_bytes)
+        return np.packbits(diff, bitorder="little").tobytes()
 
     def _hamming_distance(self, h1: bytes, h2: bytes) -> int:
         return (int.from_bytes(h1, "little") ^ int.from_bytes(h2, "little")).bit_count()
 
     @property
     def similar_crops(self) -> bool:
-        """A framing cue only. Never changes the replay decision."""
-        return 3 <= self._duplicate_frame_count <= 5
+        """A repeated sample isn't fresh evidence, even before a replay hold."""
+        return getattr(self, "_current_crop_repeated", False) and 3 <= self._duplicate_frame_count <= 5
 
     @property
     def identical_crop(self) -> bool:
@@ -1303,12 +1311,18 @@ class LivenessDetector:
 
     def _replay_detection(self, roi: np.ndarray) -> float:
         frame_hash = self._dhash(roi)
+        self.ambiguous_crop = False
+        # A 9x8 horizontal gradient alone cannot distinguish very different
+        # vertical patterns. Corroborate against the *matching historical crop*,
+        # not just the immediately preceding one (loops are non-consecutive).
+        small = cv2.cvtColor(cv2.resize(roi, (16, 16), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
+        structure = np.packbits(small > small.mean()).tobytes()
 
         # Check raw sensor noise floor between consecutive frames
         cmos_noise = False
         comparison = "not_comparable"
         if hasattr(self, "_last_raw_roi") and self._last_raw_roi is not None and self._last_raw_roi.shape == roi.shape:
-            diff_val = float(np.mean(np.abs(roi.astype(np.int16) - self._last_raw_roi.astype(np.int16))))
+            diff_val = cv2.norm(roi, self._last_raw_roi, cv2.NORM_L1) / roi.size
             comparison = "identical" if diff_val == 0 else "different"
             if 0.8 <= diff_val <= 12.0:
                 # Characteristic microscopic CMOS shot/thermal noise of live sensor
@@ -1322,8 +1336,17 @@ class LivenessDetector:
         if hashes is None:
             self._frame_hashes = deque(maxlen=30)
             hashes = self._frame_hashes
-        matches = sum(1 for h in hashes if self._hamming_distance(h, frame_hash) < 3)
-        hashes.append(frame_hash)
+        coarse = [h for h in hashes if self._hamming_distance(h[:8], frame_hash) < 3]
+        hashes.append(frame_hash + structure)
+        matches = len(coarse)
+        self._current_crop_repeated = bool(matches)
+        if (coarse and comparison != "identical" and not self.replay_flagged_this_session()
+                and small.std() >= 8 and all(len(h) == 40 and
+                    self._hamming_distance(h[8:], structure) > 64 for h in coarse)):
+            # A gross disagreement is inconclusive, never evidence of life.
+            # Neither increase nor forgive the accumulated replay evidence.
+            self.ambiguous_crop = True
+            return 0.5
 
         if matches == 0:
             self._duplicate_frame_count = max(0, self._duplicate_frame_count - 1)

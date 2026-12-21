@@ -9,6 +9,7 @@ non-Windows tooling can import it without side effects.
 from __future__ import annotations
 
 import logging
+import sys
 import threading
 import time
 from enum import Enum
@@ -50,6 +51,63 @@ _WTS_EVENT_MAP = {
 
 def decode_wts_session_event(wparam: int) -> Optional[SessionEvent]:
     return _WTS_EVENT_MAP.get(int(wparam))
+
+
+def register_lock_shortcut(win32gui, hwnd, shortcut_id: int, preferred: str, first=None):
+    """Use the same modifier order and conflict rules for tray and daemon."""
+    for key in dict.fromkeys((first or preferred, preferred, *LOCK_KEYS)):
+        try:
+            result = win32gui.RegisterHotKey(hwnd, shortcut_id, _MANUAL_LOCK_MODIFIERS | _MOD_NOREPEAT, ord(key))
+            return None if result == 0 else key  # pywin32 normally returns None on success
+        except Exception as exc:
+            code = getattr(exc, "winerror", None) or (exc.args[0] if exc.args else None)
+            if code != _ERROR_HOTKEY_ALREADY_REGISTERED:
+                log.warning("Cannot register privacy shortcut: %s", exc)
+                return None
+    return None
+
+
+def matches_lock_shortcut(lparam: int, key: str | None) -> bool:
+    return (key in LOCK_KEYS and (lparam & 0xFFFF & ~_MOD_NOREPEAT) == _MANUAL_LOCK_MODIFIERS
+            and (lparam >> 16) == ord(key))
+
+
+def input_desktop_available() -> bool:
+    """Whether input belongs to this thread's desktop, NOT proof of a WTS lock."""
+    if sys.platform != "win32":
+        return True
+    import ctypes
+    from ctypes import wintypes
+
+    try:
+        user = ctypes.windll.user32
+        user.OpenInputDesktop.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        user.OpenInputDesktop.restype = wintypes.HANDLE
+        user.GetThreadDesktop.argtypes = [wintypes.DWORD]
+        user.GetThreadDesktop.restype = wintypes.HANDLE
+        user.CloseDesktop.argtypes = [wintypes.HANDLE]
+        info = user.GetUserObjectInformationW
+        info.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                         wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+        info.restype = wintypes.BOOL
+
+        def name(handle):
+            buf, needed = ctypes.create_unicode_buffer(256), wintypes.DWORD()
+            if handle and info(handle, 2, buf, ctypes.sizeof(buf), ctypes.byref(needed)):  # UOI_NAME
+                return buf.value
+            return None
+
+        active = user.OpenInputDesktop(0, False, 0x0001)  # DESKTOP_READOBJECTS
+        if not active:
+            return False
+        try:
+            # GetThreadDesktop is borrowed; only close the handle we opened.
+            ours = name(user.GetThreadDesktop(ctypes.windll.kernel32.GetCurrentThreadId()))
+            return bool(ours) and ours == name(active)
+        finally:
+            user.CloseDesktop(active)
+    except (AttributeError, OSError, ValueError, ctypes.ArgumentError):
+        return False
 
 
 def windows_session_locked() -> Optional[bool]:
@@ -97,8 +155,11 @@ class SessionMonitor:
         *,
         manual_lock_hotkey: bool = False,
         on_shortcut_status: Optional[Callable[[str], None]] = None,
+        watching_verification: Optional[Callable[[], bool]] = None,
     ):
         self._callback = callback
+        self._watching_verification = watching_verification
+        self.desktop_interruptions = 0
         self._probe = probe if probe is not None else windows_session_locked
         self._last_locked: Optional[bool] = None   # what the daemon has been told so far
         self._lock_inferred = False                # last "locked" came from the probe, not a real event
@@ -204,6 +265,10 @@ class SessionMonitor:
                     break
                 if not win32gui.IsWindow(self._hwnd):
                     raise RuntimeError("session monitor window was destroyed")
+                # Inference may span an entire trip to and from a Windows prompt.
+                # Remember it even if the verifier sees the normal desktop again.
+                if self._watching_verification and self._watching_verification() and not input_desktop_available():
+                    self.desktop_interruptions += 1
                 if self._manual_lock_hotkey and (not self._manual_lock_registered
                                                  or self._preferred_key != self._applied_preference):
                     self._register_manual_lock_hotkey(win32gui)
@@ -273,19 +338,8 @@ class SessionMonitor:
         # On pump restart keep the last working key if possible. Do not
         # silently migrate a running binding when another application exits.
         first = preferred if changed or self._active_key is None else self._active_key
-        for key in dict.fromkeys((first, preferred, *LOCK_KEYS)):
-            try:
-                result = win32gui.RegisterHotKey(self._hwnd, _MANUAL_LOCK_HOTKEY_ID,
-                                                 _MANUAL_LOCK_MODIFIERS | _MOD_NOREPEAT, ord(key))
-                if result == 0:  # pywin32 normally returns None or raises
-                    break
-            except Exception as exc:
-                code = getattr(exc, "winerror", None) or (exc.args[0] if exc.args else None)
-                if code == _ERROR_HOTKEY_ALREADY_REGISTERED:
-                    continue
-                if self._shortcut_status != "unavailable":
-                    log.warning("Cannot register privacy shortcut: %s", exc)
-                break
+        key = register_lock_shortcut(win32gui, self._hwnd, _MANUAL_LOCK_HOTKEY_ID, preferred, first)
+        if key:
             self._shortcut_retry_at = 0.0
             self._manual_lock_registered = True
             self._active_key = key
@@ -360,8 +414,7 @@ class SessionMonitor:
         if msg == WM_HOTKEY and wparam == _MANUAL_LOCK_HOTKEY_ID:
             if (self._manual_lock_registered and not self._stop.is_set()
                     and not self._last_locked and hwnd == self._hwnd
-                    and (lparam & 0xFFFF & ~_MOD_NOREPEAT) == _MANUAL_LOCK_MODIFIERS
-                    and self._active_key is not None and (lparam >> 16) == ord(self._active_key)):
+                    and matches_lock_shortcut(lparam, self._active_key)):
                 self._callback(SessionEvent.MANUAL_PRIVACY_LOCK)
             return 0
         if msg == WM_WTSSESSION_CHANGE:

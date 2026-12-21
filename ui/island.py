@@ -202,6 +202,7 @@ class IslandWidget(QWidget):
             | Qt.WindowType.WindowTransparentForInput
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         # Use a fixed large canvas size to prevent OS-level window resize artifacts & DWM jitter
         self.setFixedSize(500, 120)
@@ -362,9 +363,6 @@ class IslandWidget(QWidget):
             self.apply_state(get_state("idle"))
             return
 
-        if self.isHidden():
-            self.show()
-
         # If we transition from verifying to a lock state (rejection), show stranger shake first!
         # (Skipped under reduced motion: no shake runs there, so the parked
         # target would never be consumed and the pill would stick on "stranger".)
@@ -414,7 +412,6 @@ class IslandWidget(QWidget):
         )
 
         self._state = state
-        self._route_pointer(state.name)
         # State geometry is part of the visual contract. Lock states need the
         # larger layouts declared in states.py for their guarded icon and
         # status label; collapsing them to the idle pill clips that feedback.
@@ -498,6 +495,10 @@ class IslandWidget(QWidget):
         else:
             self._anim_morph_active = True
             
+        if self.isHidden():
+            self._update_mask()
+            self.show()
+        self._route_pointer(state.name)
         self._start_animation_timer()
 
     def _apply_deferred_scan_result(self) -> None:
@@ -859,6 +860,9 @@ class IslandWidget(QWidget):
 
     def paintEvent(self, event) -> None:  # type: ignore[override]
         painter = QPainter(self)
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+        painter.fillRect(self.rect(), Qt.GlobalColor.transparent)
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
         painter.setRenderHint(
             QPainter.RenderHint.Antialiasing | QPainter.RenderHint.TextAntialiasing
         )
@@ -978,7 +982,8 @@ class IslandWidget(QWidget):
             backdrop = provider(self.mapToGlobal(rect.topLeft()))
             if backdrop is None:
                 return None
-            src, lx, ly = backdrop
+            src, lx, ly, *scales = backdrop
+            scale = scales[0] if scales else .5
             tint = QColor(state.bg_color)
             key = (lx, ly, rect.width(), rect.height(), round(radius, 1), tint.rgb())
             cache = getattr(self, "_lens_cache", None)
@@ -988,7 +993,7 @@ class IslandWidget(QWidget):
             img = cache.get(key)
             if img is None:
                 arr = _glass.render_lens(
-                    src, lx, ly, rect.width(), rect.height(), radius, scale=0.5,
+                    src, lx, ly, rect.width(), rect.height(), radius, scale=scale,
                     tint=(tint.red(), tint.green(), tint.blue()), tint_alpha=0.80,
                     saturation=1.35, spec_gain=0.95, bulge=0.04,
                 )
@@ -1610,7 +1615,7 @@ class IslandWidget(QWidget):
             self._paint_lock_line(painter, rect, state, "shield", "Requesting lock", state.detail, "")
             return
         if state.repeated_frames:
-            self._paint_lock_line(painter, rect, state, "camera", state.label, "Face check paused", "")
+            self._paint_lock_line(painter, rect, state, "camera", state.label, "Turn slightly on retry", "")
             return
         if state.multiple_faces:
             key = "Space" if state.name == "locked_passive" else ""

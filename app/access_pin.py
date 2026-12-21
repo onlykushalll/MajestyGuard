@@ -10,6 +10,7 @@ import os
 import time
 
 _KEY = "controlCenterPIN"
+_REQUIRED = "actionPINRequired"
 _ROUNDS = 600_000
 IDLE_SECONDS = 60
 
@@ -46,7 +47,8 @@ class AccessPin:
 
     @property
     def configured(self):
-        return self.settings.contains(_KEY)
+        # A missing verifier must not silently turn a configured PIN off.
+        return self.settings.contains(_KEY) or self.settings.contains(_REQUIRED)
 
     def _read(self):
         try:
@@ -56,27 +58,34 @@ class AccessPin:
             row = json.loads(self._unprotect(base64.b64decode(value, validate=True)))
             salt = bytes.fromhex(row["salt"])
             digest = bytes.fromhex(row["digest"])
-            if (row["v"] != 1 or len(salt) != 16 or len(digest) != 32
+            if (set(row) != {"v", "salt", "digest", "failures", "retry"}
+                    or type(row["v"]) is not int or row["v"] != 1
+                    or len(salt) != 16 or len(digest) != 32
+                    or salt.hex() != row["salt"] or digest.hex() != row["digest"]
                     or type(row["failures"]) is not int or not 0 <= row["failures"] <= 10
-                    or not math.isfinite(row["retry"])):
+                    or type(row["retry"]) not in (int, float)
+                    or not math.isfinite(row["retry"]) or row["retry"] < 0):
                 return None
             return row
         except Exception:
             return None
 
     def _sync(self, value):
-        previous = self.settings.value(_KEY)
+        previous = {key: self.settings.value(key) for key in (_KEY, _REQUIRED)}
         if value is None:
             self.settings.remove(_KEY)
+            self.settings.remove(_REQUIRED)
         else:
             self.settings.setValue(_KEY, value)
+            self.settings.setValue(_REQUIRED, True)
         self.settings.sync()
         if self.settings.status() == self.settings.Status.NoError:
             return True
-        if previous is None:
-            self.settings.remove(_KEY)
-        else:
-            self.settings.setValue(_KEY, previous)
+        for key, prior in previous.items():
+            if prior is None:
+                self.settings.remove(key)
+            else:
+                self.settings.setValue(key, prior)
         self.settings.sync()
         return False
 

@@ -13,7 +13,7 @@ from time import monotonic, time
 from typing import Protocol
 
 from concurrent.futures import ThreadPoolExecutor
-from PyQt6.QtCore import QEvent, QPoint, QRect, QSettings, QSize, Qt, QTimer, QUrl
+from PyQt6.QtCore import QEvent, QIODevice, QPoint, QRect, QSaveFile, QSettings, QSize, Qt, QTimer, QUrl
 from PyQt6.QtGui import QAction, QColor, QCursor, QDesktopServices, QIcon, QKeySequence, QPainter, QPixmap, QShortcut
 from PyQt6.QtWidgets import (
     QApplication,
@@ -21,6 +21,7 @@ from PyQt6.QtWidgets import (
     QBoxLayout,
     QComboBox,
     QDialog,
+    QFileDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -48,7 +49,10 @@ from app.cc_widgets import (
     Surface, TabStrip, Toggle, TransportButton, WorkspaceBackground, make_tray_icon,
 )
 from app.config import load_settings
-from daemon.session_monitor import LOCK_COMBOS, LOCK_KEYS
+from daemon.session_monitor import (
+    LOCK_COMBOS, LOCK_KEYS, WM_HOTKEY, input_desktop_available, matches_lock_shortcut,
+    register_lock_shortcut, windows_session_locked,
+)
 from app.diagnostics import ResourceSampler, TimingSnapshot, format_ms, read_timing_snapshot
 from app.motion_preview import MotionPreview
 from app.pin_cloud import PinCloud
@@ -68,6 +72,9 @@ class SupervisorProtocol(Protocol):
     def open_log_directory(self) -> Path: ...
     def pause(self) -> bool: ...
     def resume(self) -> bool: ...
+    def lock_once(self) -> bool: ...
+    def lock_now(self) -> bool: ...
+    def check_model_files(self) -> str: ...
     def set_idle_timeout(self, seconds: int) -> bool: ...
 
 
@@ -91,16 +98,14 @@ _SIDE_PILL = {
 _PAGES = (
     ("overview", "Overview", "Protection and activity on this device"),
     ("protection", "Protection", "How and when this PC locks"),
-    ("activity", "Activity", "Camera health and recent protection events"),
+    ("activity", "Activity", "Camera, protection events and system health"),
     ("enrollment", "Enrollment", "Your face profile"),
     ("appearance", "Appearance", "Control Center theme"),
-    ("diagnostics", "Diagnostics", "Live process and resource usage"),
 )
 _ACTIVITY_PAGE = 2
 _ENROLLMENT_PAGE = 3
 _PAUSE_REMINDERS = (5, 15, 30, 60)
-_HISTORY_WORKER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mg-history")
-_LIFECYCLE_WORKER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mg-lifecycle")
+_PAUSED_HOTKEY_ID = 0x4D47
 
 def _palette_icon(p) -> QIcon:
     pix = QPixmap(112, 64)
@@ -233,6 +238,13 @@ class ControlCenter(QMainWindow):
         self._pin_retry_note = False
         self._async_actions = async_actions
         self._operation = None
+        self._maintenance = None
+        self._lifecycle_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mg-lifecycle")
+        self._history_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mg-history")
+        self._paused_key = None
+        self._paused_binding = None
+        self._paused_retry_at = 0.
+        QApplication.instance().aboutToQuit.connect(self._end_session)
         self._operation_poll = QTimer(self, interval=30)
         self._operation_poll.timeout.connect(self._complete_operation)
         self._resource_sampler = ResourceSampler()
@@ -554,13 +566,77 @@ class ControlCenter(QMainWindow):
         super().hideEvent(event)
 
     def changeEvent(self, event) -> None:  # type: ignore[override]
-        if self._app_lock_enabled and event.type() == QEvent.Type.WindowStateChange and self.isMinimized():
-            self._relock_control_center()
         super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange:
+            if self._app_lock_enabled and self.isMinimized():
+                self._relock_control_center()
+            if hasattr(self, "_aperture"):
+                self._aperture.sync_motion_preference()
+
+    def _release_paused_shortcut(self):
+        if self._paused_key and self._paused_binding:
+            try:
+                import win32gui
+                win32gui.UnregisterHotKey(self._paused_binding[0], _PAUSED_HOTKEY_ID)
+            except Exception:
+                pass  # an already destroyed HWND no longer owns a shortcut
+        self._paused_key = self._paused_binding = None
+        self._paused_retry_at = 0.
+
+    def _sync_paused_shortcut(self, eligible: bool):
+        if not eligible or not self._async_actions or QApplication.platformName() != "windows":
+            self._release_paused_shortcut()
+            return None
+        binding = (int(self.winId()), self._preferred_key)
+        if binding != self._paused_binding:
+            self._release_paused_shortcut()
+            self._paused_binding = binding
+        if self._paused_key is None and monotonic() >= self._paused_retry_at:
+            self._paused_retry_at = monotonic() + 15.
+            try:
+                import win32gui
+                self._paused_key = register_lock_shortcut(win32gui, binding[0], _PAUSED_HOTKEY_ID, binding[1])
+            except ImportError:
+                pass
+        return f"ready:{self._paused_key}" if self._paused_key else "unavailable"
+
+    def nativeEvent(self, event_type, message):
+        if getattr(self, "_paused_key", None) and bytes(event_type) == b"windows_generic_MSG":
+            from ctypes import wintypes
+            event = wintypes.MSG.from_address(int(message))
+            if (event.message == WM_HOTKEY and event.wParam == _PAUSED_HOTKEY_ID
+                    and self._paused_binding and event.hWnd == self._paused_binding[0]
+                    and matches_lock_shortcut(event.lParam, self._paused_key)):
+                # Never launch a process from inside the Windows message dispatch.
+                key = self._paused_key
+                QTimer.singleShot(0, lambda: self._lock_while_paused(key))
+                return True, 0
+        return super().nativeEvent(event_type, message)
+
+    def _lock_while_paused(self, key):
+        if (not key or key != self._paused_key or self._quitting or self._operation is not None
+                or self._app_auth_pending or self._controls_locked()
+                or self._supervisor.status() is not RuntimeStatus.PAUSED
+                or not input_desktop_available() or windows_session_locked() is True):
+            return
+        self._quick.hide()
+        self._dismiss_auxiliary_windows()
+        self._run_lifecycle("Locking this session", self._supervisor.lock_once,
+                            lambda ok: self._result_note(ok, "Could not lock. Protection is still paused."))
+
+    def _request_lock(self) -> None:
+        if (self._quitting or self._operation is not None or self._app_auth_pending
+                or self._controls_locked() or not self._lock_button.isEnabled()
+                or not input_desktop_available() or windows_session_locked() is True):
+            return
+        self._quick.hide()
+        self._dismiss_auxiliary_windows()
+        self._run_lifecycle("Requesting lock...", self._supervisor.lock_now,
+                            lambda ok: self._result_note(ok, "Could not request a lock. Try again."))
 
     def _setup_shortcuts(self) -> None:
         QShortcut(QKeySequence("Ctrl+R"), self, activated=self.start_reenrollment)
-        QShortcut(QKeySequence("Ctrl+D"), self, activated=lambda: self.show_page(len(_PAGES) - 1))
+        QShortcut(QKeySequence("Ctrl+D"), self, activated=self.show_diagnostics)
         for index in range(len(_PAGES)):
             QShortcut(QKeySequence(f"Ctrl+{index + 1}"), self, activated=lambda i=index: self.show_page(i))
 
@@ -583,7 +659,8 @@ class ControlCenter(QMainWindow):
         bar.addWidget(self._brand)
         bar.addWidget(_label("MajestyGuard", "mastBrand", header))
         bar.addSpacing(5)
-        bar.addWidget(_label("Control Center", "mastSub", header))
+        self._header_subtitle = _label("Control Center", "mastSub", header)
+        bar.addWidget(self._header_subtitle)
         bar.addStretch()
         self._compact_status = Dot(parent=header)
         bar.addWidget(self._compact_status)
@@ -635,8 +712,7 @@ class ControlCenter(QMainWindow):
         outer.addLayout(content, 1)
 
         for builder in (self._page_overview, self._page_protection,
-                        self._page_activity, self._page_enrollment, self._page_appearance,
-                        self._page_diagnostics):
+                        self._page_activity, self._page_enrollment, self._page_appearance):
             scroll = QScrollArea(self._stack)
             scroll.setObjectName("pageScroll")
             scroll.setWidgetResizable(True)
@@ -648,6 +724,8 @@ class ControlCenter(QMainWindow):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         if hasattr(self, "_nav"):
+            self._header_subtitle.setVisible(self.width() >= 790)
+            self._side_pill.setVisible(self.width() >= 640)
             for nav in self._nav:
                 nav.compact = self.width() < 820
                 nav.update()
@@ -693,7 +771,15 @@ class ControlCenter(QMainWindow):
         self._primary_button = TransportButton(plate)
         self._primary_button.setObjectName("plateAction")
         self._primary_button.clicked.connect(self._run_primary_action)
-        deck.addWidget(self._primary_button, 0, Qt.AlignmentFlag.AlignHCenter)
+        self._lock_button = QPushButton("Lock now", plate)
+        self._lock_button.setObjectName("secondary")
+        self._lock_button.clicked.connect(self._request_lock)
+        actions = QHBoxLayout()
+        actions.addStretch()
+        actions.addWidget(self._primary_button)
+        actions.addWidget(self._lock_button)
+        actions.addStretch()
+        deck.addLayout(actions)
         split.addWidget(plate, 4)
         journal = Surface(page)
         body = QVBoxLayout(journal)
@@ -977,10 +1063,6 @@ class ControlCenter(QMainWindow):
         health, health_box = _card(page)
         health_header = QHBoxLayout()
         health_header.addWidget(_label("Protection health", "cardTitle", health), 1)
-        camera_details = QPushButton("Camera activity", health)
-        camera_details.setObjectName("secondary")
-        camera_details.clicked.connect(lambda: self.show_page(_ACTIVITY_PAGE))
-        health_header.addWidget(camera_details)
         health_box.addLayout(health_header)
         self._health_values = {}
         self._health_dots = {}
@@ -1018,16 +1100,12 @@ class ControlCenter(QMainWindow):
         card, detail = _card(page)
         header = QHBoxLayout()
         header.addWidget(_label("Processes", "cardTitle", card), 1)
-        logs = QPushButton("Open logs", card)
-        logs.setObjectName("secondary")
-        logs.clicked.connect(self.open_diagnostics)
         self._stop_button = QPushButton("Stop", card)
         self._stop_button.setAccessibleName("Stop protection")
         self._stop_button.setToolTip("Stop protection and release its worker memory.")
         self._stop_button.setObjectName("secondary")
         self._stop_button.clicked.connect(self.stop_protection)
         header.addWidget(self._stop_button)
-        header.addWidget(logs)
         detail.addLayout(header)
         self._process_detail = _label("", "mono", card, True)
         self._process_detail.setTextFormat(Qt.TextFormat.PlainText)
@@ -1042,8 +1120,23 @@ class ControlCenter(QMainWindow):
         self._copy_diagnostics_button.setToolTip("Copy status and metrics, without logs or personal data.")
         self._copy_diagnostics_button.clicked.connect(self.copy_diagnostics)
         copy_row.addWidget(self._copy_diagnostics_button)
+        self._save_report = QPushButton("Save summary", card)
+        self._save_report.setObjectName("secondary")
+        self._save_report.clicked.connect(self._save_summary)
+        copy_row.addWidget(self._save_report)
+        self._check_models = QPushButton("Check models", card)
+        self._check_models.setObjectName("secondary")
+        self._check_models.setToolTip("Compare local files without opening the camera.")
+        self._check_models.clicked.connect(self._start_model_check)
+        copy_row.addWidget(self._check_models)
         copy_row.addStretch(1)
         detail.addLayout(copy_row)
+        self._model_check_note = _label("", "detail", card, True)
+        self._model_check_note.hide()
+        detail.addWidget(self._model_check_note)
+        self._check_timer = QTimer(self)
+        self._check_timer.setInterval(150)
+        self._check_timer.timeout.connect(self._collect_model_check)
         box.addWidget(card)
         timings, timing_box = _card(page)
         timing_box.addWidget(_label("Last recorded timings", "cardTitle", timings))
@@ -1115,14 +1208,15 @@ class ControlCenter(QMainWindow):
             "unavailable": ("Shortcut unavailable", "warn"),
             "restarting": ("Reconnecting", "warn"),
         }.get(getattr(self, "_shortcut_state", None), ("Not reported", "idle"))
-        if inactive:
+        if inactive and not (status is RuntimeStatus.PAUSED and self._shortcut_state):
             shortcut = "Off", "idle"
         for name, (text, tone) in zip(self._health_values, (worker, engine, camera, shortcut)):
             self._health_values[name].setText(text)
             self._health_dots[name].set_tone(tone)
 
     def _refresh_diagnostics(self) -> None:
-        if self._operation is not None or self.current_page() != len(_PAGES) - 1:
+        if (self._operation is not None or self.current_page() != _ACTIVITY_PAGE
+                or self._diagnostics_view.isHidden()):
             return
         status = self._supervisor.status()
         self._stop_button.setEnabled(
@@ -1181,6 +1275,43 @@ class ControlCenter(QMainWindow):
 
     def _page_activity(self) -> QWidget:
         page, box = self._page()
+        bar = QHBoxLayout()
+        bar.setSpacing(6)
+        self._activity_modes = QButtonGroup(page)
+        for index, label in enumerate(("Events", "Diagnostics")):
+            button = QPushButton(label, page)
+            button.setObjectName("filter")
+            button.setCheckable(True)
+            self._activity_modes.addButton(button, index)
+            bar.addWidget(button)
+        self._activity_modes.button(0).setChecked(True)
+        self._activity_modes.idClicked.connect(self._select_activity_view)
+        bar.addStretch(1)
+        folder = QPushButton("Open log folder", page)
+        folder.setObjectName("secondary")
+        folder.clicked.connect(self.open_diagnostics)
+        bar.addWidget(folder)
+        box.addLayout(bar)
+        self._events_view = self._page_events()
+        self._diagnostics_view = self._page_diagnostics()
+        for view in (self._events_view, self._diagnostics_view):
+            view.layout().setContentsMargins(0, 0, 0, 0)
+            box.addWidget(view, 1)
+        self._diagnostics_view.hide()
+        return page
+
+    def _select_activity_view(self, index: int, *, refresh: bool = True):
+        diagnostics = index == 1
+        self._activity_modes.button(int(diagnostics)).setChecked(True)
+        self._events_view.setVisible(not diagnostics)
+        self._diagnostics_view.setVisible(diagnostics)
+        scroll = self._stack.widget(_ACTIVITY_PAGE)
+        scroll.verticalScrollBar().setValue(0)
+        if refresh and self.current_page() == _ACTIVITY_PAGE:
+            self._refresh_pages()
+
+    def _page_events(self) -> QWidget:
+        page, box = self._page()
         card, cbox = _card(page, radius=28, margins=(26, 22, 26, 22))
         row = QHBoxLayout()
         row.setSpacing(16)
@@ -1223,10 +1354,6 @@ class ControlCenter(QMainWindow):
         col.addWidget(self._integrity_title)
         col.addWidget(self._integrity_meta)
         row.addLayout(col, 1)
-        folder = QPushButton("Open log folder", banner)
-        folder.setObjectName("secondary")
-        folder.clicked.connect(self.open_diagnostics)
-        row.addWidget(folder)
         bbox.addLayout(row)
         box.addWidget(banner)
         card, cbox = _card(page, margins=(22, 14, 22, 10), spacing=2)
@@ -1236,6 +1363,13 @@ class ControlCenter(QMainWindow):
         self._activity_search.setPlaceholderText("Search recent events")
         self._activity_search.setAccessibleName("Search the latest 40 events")
         self._activity_search.setClearButtonEnabled(True)
+        self._event_kind = QComboBox(card)
+        self._event_kind.setAccessibleName("Event type")
+        for title, prefixes in (("All events", ()), ("Face checks", ("verify_", "face_", "unlock_face")),
+                                ("Locks", ("soft_lock", "windows_lock")), ("Camera", ("camera_",)),
+                                ("Enrollment", ("enroll_", "gallery_")), ("Protection", ("control_", "daemon_"))):
+            self._event_kind.addItem(title, prefixes)
+        self._event_kind.currentIndexChanged.connect(self._filter_activity)
         self._alerts_only = QPushButton("Warnings only", card)
         self._alerts_only.setObjectName("filter")
         self._alerts_only.setCheckable(True)
@@ -1248,6 +1382,7 @@ class ControlCenter(QMainWindow):
         self._activity_search.textChanged.connect(self._filter_activity)
         self._alerts_only.toggled.connect(self._filter_activity)
         filters.addWidget(self._activity_search, 1)
+        filters.addWidget(self._event_kind)
         filters.addWidget(self._alerts_only)
         filters.addWidget(self._from_now)
         cbox.addLayout(filters)
@@ -1257,15 +1392,24 @@ class ControlCenter(QMainWindow):
         box.addWidget(card, 1)
         return page
 
+    def _current_camera(self):
+        if self._startup_reading(self._supervisor.status()) == "loading":
+            return None
+        cam = activity.read_camera_health(self._state_dir() / "camera_health.json")
+        current = getattr(self._supervisor, "current_camera_sample", None)
+        if cam is not None and callable(current) and not current(cam.sample_tick):
+            return None
+        return cam
+
     def _toggle_release_watch(self):
         if self._refuse_while_locked():
             return
-        cam = activity.read_camera_health(self._state_dir() / "camera_health.json")
+        cam = self._current_camera()
         running = self._supervisor.status() is RuntimeStatus.RUNNING
         if self._release_watch is not None:
             self._release_watch = None
         elif running and cam and cam.capture_open is True and cam.status == "healthy" and cam.age_s < 60:
-            self._release_watch = (cam.updated_at, monotonic() + 900)
+            self._release_watch = (cam.sample_tick or cam.updated_at, monotonic() + 900)
         self._update_release_watch(cam, running)
 
     def _update_release_watch(self, cam, running):
@@ -1274,7 +1418,7 @@ class ControlCenter(QMainWindow):
             if not running or monotonic() >= deadline:
                 self._release_watch = None
             elif (cam and cam.status == "healthy" and cam.capture_open is False and cam.age_s < 60
-                  and cam.updated_at > after and not self._controls_locked()):
+                  and (cam.sample_tick or cam.updated_at) > after and not self._controls_locked()):
                 self._release_watch = None
                 self._tray.showMessage("MajestyGuard", "MajestyGuard has released the camera.")
         waiting = self._release_watch is not None
@@ -1290,14 +1434,16 @@ class ControlCenter(QMainWindow):
     def _filter_activity(self, *_):
         query = self._activity_search.text().casefold().strip()
         alerts = self._alerts_only.isChecked()
+        prefixes = self._event_kind.currentData()
         items = [item for item in getattr(self, "_recent_events", ())
                  if (not alerts or item.tone in {"bad", "warn"})
+                 and (not prefixes or item.event.startswith(tuple(prefixes)))
                  and (self._activity_since is None or item.ts >= self._activity_since)
                  and query in (item.title + " " + item.detail).casefold()]
         if self._activity_since is not None:
-            empty = "No matching events since your marker." if query or alerts else "Waiting for the next event."
+            empty = "No matching events since your marker." if query or alerts or prefixes else "Waiting for the next event."
         else:
-            empty = "No matching events in the latest 40." if query or alerts else "No activity recorded yet."
+            empty = "No matching events in the latest 40." if query or alerts or prefixes else "No activity recorded yet."
         self._activity_list.set_items(items, empty)
 
     def _page_enrollment(self) -> QWidget:
@@ -1614,6 +1760,7 @@ class ControlCenter(QMainWindow):
         self._quick.setProperty("ccTheme", self.property("ccTheme"))
         self._quick.setProperty("ccReduceMotion", self.property("ccReduceMotion"))
         self._quick.primaryRequested.connect(self._run_primary_action)
+        self._quick.lock_now.clicked.connect(self._request_lock)
         self._quick.timeoutRequested.connect(self._quick_timeout)
         self._quick.destinationRequested.connect(self._open_destination)
         self._tray = QSystemTrayIcon(make_tray_icon("#7f8b9c"), self)
@@ -1637,8 +1784,10 @@ class ControlCenter(QMainWindow):
         self._tray.activated.connect(self._handle_tray_activation)
 
     # --------------------------------------------------------------- queries
-    def show_page(self, index: int) -> None:
+    def show_page(self, index: int, *, diagnostics: bool = False) -> None:
         index = max(0, min(len(_PAGES) - 1, int(index)))
+        if index == _ACTIVITY_PAGE:
+            self._select_activity_view(int(diagnostics), refresh=False)
         self._stack.setCurrentIndex(index)
         self._nav[index].setChecked(True)
         self._tab_bar.select(self._nav[index])
@@ -1657,8 +1806,11 @@ class ControlCenter(QMainWindow):
         if self._app_gate_locked():
             self.show_center()
             return
-        index = next(i for i, (key, _, _) in enumerate(_PAGES) if key == kind)
-        self.show_page(index)
+        if kind == "diagnostics":
+            self.show_page(_ACTIVITY_PAGE, diagnostics=True)
+        else:
+            index = next(i for i, (key, _, _) in enumerate(_PAGES) if key == kind)
+            self.show_page(index)
         self.show_center()
 
     def _quick_from_window(self):
@@ -1814,17 +1966,35 @@ class ControlCenter(QMainWindow):
         self._action_until = monotonic() + 8.
         self._pin_retry_note = False
 
+    def _maintain_protection(self):
+        maintain = getattr(self._supervisor, "maintain", None)
+        if not callable(maintain) or self._app_auth_pending:
+            return
+        if not self._async_actions:
+            maintain()
+            return
+        if self._maintenance is not None:
+            if not self._maintenance.done():
+                return
+            try:
+                self._maintenance.result()
+            except Exception:
+                import logging
+                logging.getLogger(__name__).exception("Protection recovery failed")
+                self._action_feedback("Could not check protection. See Activity for details.")
+        # Serialize recovery with explicit actions. Never launch a process or
+        # walk the worker tree on Qt's event thread.
+        self._maintenance = self._lifecycle_worker.submit(maintain)
+
     def refresh(self) -> None:
-        if self._operation is not None:
+        if self._quitting or self._operation is not None:
             return
         self._expire_app_access()
         self._change_pin_button.setVisible(self._app_lock_enabled)
         self._forgot_pin.setVisible(self._pin.configured)
         if self._pin.configured:
             self._change_pin_button.setText("Change PIN")
-        maintain = getattr(self._supervisor, "maintain", None)
-        if callable(maintain):
-            maintain()
+        self._maintain_protection()
         enrolled = self._supervisor.enrollment_present()
         status = self._supervisor.status()
         startup = self._startup_reading(status)
@@ -1885,21 +2055,31 @@ class ControlCenter(QMainWindow):
             self._tray.setIcon(make_tray_icon(color))
             self._tray_color = color
         self._enrolled = enrolled
+        locked = self._controls_locked()
+        lock_available = (enrolled and not locked and not enrolling and self._operation is None
+                          and status in (RuntimeStatus.RUNNING, RuntimeStatus.PAUSED))
+        for lock_button in (self._lock_button, self._quick.lock_now):
+            lock_button.setVisible(lock_available)
+            lock_button.setEnabled(lock_available)
+            lock_button.setToolTip("Lock once without resuming protection." if status is RuntimeStatus.PAUSED
+                                   else "Lock immediately without an idle check.")
+        paused_key = self._sync_paused_shortcut(
+            status is RuntimeStatus.PAUSED and enrolled and not enrolling and not locked and not self._quitting
+        )
         self._shortcut_state = (getattr(self._supervisor, "shortcut_reading", lambda: None)()
-                                if status is RuntimeStatus.RUNNING else None)
+                                if status is RuntimeStatus.RUNNING else paused_key)
         self._update_shortcut_note(status)
         artwork = ("starting" if status is RuntimeStatus.STARTING or startup == "loading" else
                    "running" if status is RuntimeStatus.RUNNING and startup in (None, "ready") else None)
         self._set_protection_art(artwork if enrolled and not enrolling else None)
         # Keep supervision and command guards alive in the tray. The hidden window
         # need not scan log tails, rebuild timelines or poll process memory.
-        if self.sender() is not self._refresh_timer or self.isVisible() or self._quick.isVisible():
+        if (self.sender() is not self._refresh_timer or (self.isVisible() and not self.isMinimized())
+                or self._quick.isVisible()):
             self._gallery_text = self._refresh_telemetry_chips(enrolled)
             self._refresh_pages()
         elif self._release_watch is not None:
-            self._update_release_watch(activity.read_camera_health(self._state_dir() / "camera_health.json"),
-                                       status is RuntimeStatus.RUNNING)
-        locked = self._controls_locked()
+            self._update_release_watch(self._current_camera(), status is RuntimeStatus.RUNNING)
         self._apply_lock_state(locked)
         self._refresh_pause_controls(status, locked, enrolling)
         self._camera_privacy_button.setEnabled(not (locked or enrolling))
@@ -1943,7 +2123,7 @@ class ControlCenter(QMainWindow):
         self._stat_timeout.setText(self._format_seconds(self._saved_timeout))
         self._refresh_history(state / "audit.log")
 
-        cam = activity.read_camera_health(state / "camera_health.json")
+        cam = self._current_camera()
         running = self._operation is None and self._supervisor.status() is RuntimeStatus.RUNNING
         self._update_release_watch(cam, running)
         parked = cam is not None and cam.capture_open is False and cam.status == "healthy"
@@ -2006,7 +2186,9 @@ class ControlCenter(QMainWindow):
         self._refresh_diagnostics()
 
     def _refresh_history(self, path: Path) -> None:
-        check_chain = self.current_page() == _ACTIVITY_PAGE
+        if self._quitting:
+            return
+        check_chain = self.current_page() == _ACTIVITY_PAGE and not self._events_view.isHidden()
         try:
             key = activity.history_key(path)
             if not key:
@@ -2040,7 +2222,7 @@ class ControlCenter(QMainWindow):
         self._filter_activity()
         if key != self._recent_key or (check_chain and key != self._integrity_key):
             if self._history_pending is None:
-                self._history_pending = (key, _HISTORY_WORKER.submit(activity.read_history_snapshot, path, check_chain))
+                self._history_pending = (key, self._history_worker.submit(activity.read_history_snapshot, path, check_chain))
             if not self._history_poll.isActive():
                 self._history_poll.start()
             self._integrity_dot.set_tone("idle")
@@ -2158,10 +2340,11 @@ class ControlCenter(QMainWindow):
         self._quick.aperture.set_protection_art(mode)
 
     def _run_lifecycle(self, label, work, done, *, protection_start=False):
+        self._release_paused_shortcut()
         if not self._async_actions:
             done(work())
             return
-        self._operation = (_LIFECYCLE_WORKER.submit(work), done)
+        self._operation = (self._lifecycle_worker.submit(work), done)
         self._brand.set_busy(True)
         self._quick.brand.set_busy(True)
         self._apply_lock_state(True, operation_pending=True)
@@ -2175,7 +2358,7 @@ class ControlCenter(QMainWindow):
         self._diagnostic_note.show()
         self._quick.note.setText(label)
         for control in (self._stop_button, self._copy_diagnostics_button, self._quick_button,
-                        self._quick.primary, *self._quick.presets.values()):
+                        self._lock_button, self._quick.lock_now, self._quick.primary, *self._quick.presets.values()):
             control.setEnabled(False)
         self._operation_poll.start()
 
@@ -2251,6 +2434,8 @@ class ControlCenter(QMainWindow):
         preferred = LOCK_COMBOS[f"ready:{self._preferred_key}"]
         if self._key_save_failed:
             note = "Could not save the shortcut."
+        elif current and status is RuntimeStatus.PAUSED:
+            note = f"Lock once: {current}. Protection stays paused after unlock."
         elif current:
             note = (f"Active: {current}" if current == preferred else
                     f"Active: {current}. Using an alternate shortcut for this session.")
@@ -2259,7 +2444,7 @@ class ControlCenter(QMainWindow):
         elif status in (RuntimeStatus.RUNNING, RuntimeStatus.STARTING):
             note = "Waiting for shortcut registration."
         else:
-            note = "Available while protection is running."
+            note = "Available while protection is running or paused in the tray."
         self._shortcut_note.setText(note)
         if (cap := getattr(self, "_about_lock_key", None)) is not None:
             cap.setText(current or ("Not registered" if status is RuntimeStatus.RUNNING else preferred))
@@ -2273,6 +2458,9 @@ class ControlCenter(QMainWindow):
         else:
             self._preferred_key = key
             self._shortcut_state = None
+            if self._supervisor.status() is RuntimeStatus.PAUSED:
+                self.refresh()
+                return
         self._update_shortcut_note(self._supervisor.status())
 
     def _save_background_activity(self, _index: int) -> None:
@@ -2306,15 +2494,16 @@ class ControlCenter(QMainWindow):
     def _open_enrollment(self, *, start_over=False):
         if self._refuse_while_locked():
             return
-        # Face setup takes exclusive camera ownership and stops the running worker.
-        running = self._supervisor.status() in (RuntimeStatus.RUNNING, RuntimeStatus.STARTING)
         action = "Replace face profile" if start_over else "Set up face recognition"
         if not self._confirm_pin_action(action) or self._refuse_while_locked():
             return
+        # The PIN prompt runs a nested event loop. Check again on the serialized
+        # worker, after any recovery that started before the prompt opened.
+        def begin():
+            running = self._supervisor.status() in (RuntimeStatus.RUNNING, RuntimeStatus.STARTING)
+            return self._supervisor.start_enrollment(start_over=start_over, allow_pause=running)
         self._run_lifecycle(
-            "Opening face setup...",
-            lambda: self._supervisor.start_enrollment(start_over=start_over, allow_pause=running),
-            self._enrollment_result,
+            "Opening face setup...", begin, self._enrollment_result,
         )
 
     def start_reenrollment(self) -> None:
@@ -2344,8 +2533,7 @@ class ControlCenter(QMainWindow):
             self._detail_label.setText(self._action_note)
 
     def show_diagnostics(self) -> None:
-        self.show_page(len(_PAGES) - 1)
-        self.show_center()
+        self._open_destination("diagnostics")
 
     def open_touchpad_settings(self) -> None:
         if self._refuse_while_locked():
@@ -2361,15 +2549,33 @@ class ControlCenter(QMainWindow):
         if not QDesktopServices.openUrl(QUrl("ms-settings:privacy-webcam")):
             self._camera_hint.setText("Open Windows Settings > Privacy & security > Camera.")
 
-    def copy_diagnostics(self) -> None:
-        if self._refuse_while_locked():
+    def _start_model_check(self):
+        if self._check_timer.isActive() or self._quitting or self._refuse_while_locked():
             return
+        self._check_models.setEnabled(False)
+        self._model_check_note.setText("Checking local files...")
+        self._model_check_note.show()
+        self._model_check = self._history_worker.submit(self._supervisor.check_model_files)
+        self._check_timer.start()
+
+    def _collect_model_check(self):
+        if not self._model_check.done():
+            return
+        self._check_timer.stop()
+        self._check_models.setEnabled(True)
+        try:
+            self._model_check_note.setText(self._model_check.result())
+        except Exception:
+            self._model_check_note.setText("Model check could not finish.")
+
+    def _diagnostics_summary(self) -> str:
         self._refresh_diagnostics()
         # Share curated fields only. Do not copy paths, logs, enrollment info,
         # process names or IDs, or free-form text from the camera driver.
         status = self.status_text()
-        QApplication.clipboard().setText("\n".join((
+        return "\n".join((
             "MajestyGuard diagnostics",
+            f"Version: {__version__}",
             f"Status: {status}",
             *(f"{name}: {label.text()}" for name, label in self._health_values.items()),
             f"Worker RAM: {self._worker_ram.text()}",
@@ -2380,7 +2586,25 @@ class ControlCenter(QMainWindow):
             f"Camera ready: {self._camera_open_time.text()}",
             f"First recognition result: {self._first_result_time.text()}",
             f"Protection startup: {self._startup_breakdown.text()}",
-        )))
+        ))
+
+    def _save_summary(self):
+        if self._refuse_while_locked():
+            return
+        name, _ = QFileDialog.getSaveFileName(self, "Save diagnostics", "MajestyGuard-summary.txt", "Text (*.txt)")
+        if not name or self._quitting or self._refuse_while_locked():
+            return
+        data = self._diagnostics_summary().encode("utf-8")
+        target = QSaveFile(name)
+        saved = (name.lower().endswith(".txt") and target.open(QIODevice.OpenModeFlag.WriteOnly)
+                 and target.write(data) == len(data) and target.commit())
+        self._diagnostic_note.setText("Summary saved." if saved else "Could not save the summary as a text file.")
+        self._diagnostic_note.show()
+
+    def copy_diagnostics(self) -> None:
+        if self._refuse_while_locked():
+            return
+        QApplication.clipboard().setText(self._diagnostics_summary())
         self._diagnostic_note.setText("Diagnostics summary copied.")
         self._diagnostic_note.show()
 
@@ -2419,25 +2643,54 @@ class ControlCenter(QMainWindow):
             self.start_protection()
             return
 
+    def _fit_work_area(self, available):
+        if not available.isValid() or self.isMaximized() or self.isMinimized():
+            return
+        # Client geometry alone excludes the native title bar and resize frame.
+        border = self.frameGeometry().size() - self.size()
+        maximum = available.size() - border.expandedTo(QSize(0, 0))
+        self.setMinimumSize(QSize(720, 510).boundedTo(maximum))
+        self.resize(self.size().boundedTo(maximum))
+        frame = self.frameGeometry()
+        if not available.contains(frame):
+            self.move(max(available.left(), min(frame.left(), available.right() - frame.width() + 1)),
+                      max(available.top(), min(frame.top(), available.bottom() - frame.height() + 1)))
+
+    def _adjust_to_screen(self, *_):
+        if self._quitting or not self.isVisible():
+            return
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is not None:
+            self._fit_work_area(screen.availableGeometry())
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        handle = self.windowHandle()
+        if handle is not None and getattr(self, "_fit_handle", None) is not handle:
+            self._fit_handle = handle
+            handle.screenChanged.connect(self._adjust_to_screen)
+
     def show_center(self) -> None:
-        if self._operation is not None or self._controls_locked():
+        if self._quitting or self._app_auth_pending or self._operation is not None or self._controls_locked():
             return
         self._quick.hide()
         self.refresh()
+        if self._controls_locked():
+            return
         if self.isMinimized():
             self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
         screen = self.screen() or QApplication.primaryScreen()
         if screen is not None:
-            available = screen.availableGeometry()
-            if available.isValid() and not available.contains(self.geometry()):
-                target_x = min(max(self.x(), available.x()), max(available.x(), available.right() - self.width() + 1))
-                target_y = min(max(self.y(), available.y()), max(available.y(), available.bottom() - self.height() + 1))
-                self.move(target_x, target_y)
+            self._fit_work_area(screen.availableGeometry())
         self.show()
+        self._adjust_to_screen()
         self.raise_()
         self.activateWindow()
 
     def show_tray(self) -> None:
+        from app.activation import listen
+
+        listen(self)
         self._tray.show()
 
     def quit_application(self) -> None:
@@ -2458,13 +2711,32 @@ class ControlCenter(QMainWindow):
                                   or "Could not stop protection. MajestyGuard is still open.")
             self.refresh()
             return
-        self._quitting = True
-        self._refresh_timer.stop()
-        self._tray.hide()
+        self._end_session()
         QApplication.instance().quit()
+
+    def _end_session(self):
+        if self._quitting:
+            return
+        self._quitting = True
+        for timer in (self._refresh_timer, self._history_poll, self._operation_poll, self._access_timer):
+            timer.stop()
+        self._release_paused_shortcut()
+        if hasattr(self, "_open_notifier"):
+            self._open_notifier.setEnabled(False)
+        app = QApplication.instance()
+        app.removeEventFilter(self)
+        for signal in (app.screenAdded, app.screenRemoved):
+            try:
+                signal.disconnect(self._fill_displays)
+            except (TypeError, RuntimeError):
+                pass
+        self._tray.hide()
+        self._history_worker.shutdown(wait=False, cancel_futures=True)
+        self._lifecycle_worker.shutdown(wait=False, cancel_futures=True)
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
         if self._quitting or QApplication.instance().isSavingSession():
+            self._end_session()
             event.accept()
             return
         if self._tray.isVisible() and QSystemTrayIcon.isSystemTrayAvailable():

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import uuid
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -74,7 +75,7 @@ def save_settings(path: Path, settings: RuntimeSettings) -> None:
     """Atomically persist settings after applying the same validation as reads."""
     normalized = _validated_settings(asdict(settings))
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary_path = path.with_name(f"{path.name}.tmp.{os.getpid()}")
+    temporary_path = path.with_name(f"{path.name}.tmp.{uuid.uuid4().hex}")
     try:
         data = asdict(normalized)
         # An older installer cannot pause. Keep it from defaulting to Stop on rollback.

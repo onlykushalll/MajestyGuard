@@ -160,11 +160,19 @@ def test_lock_intro_is_opaque_and_keys_interrupt_cosmetic_delay(overlay, monkeyp
     monkeypatch.setattr(soft_lock.time, "monotonic", lambda: 200.1)
     first = overlay.grab().toImage()
     assert first.pixelColor(1, 1).alpha() == 255
+    assert first.pixelColor(20, 20) != first.pixelColor(first.width()-20, first.height()-20)
     overlay._opacity_value = 1.
     before = overlay.grab().toImage()
     overlay._mark_key("SPACE")
     assert overlay._manual_intro_at is None
     assert before != overlay.grab().toImage()
+
+
+def test_high_dpi_background_preserves_aspect_and_bounds_memory():
+    for constrained, pixels in ((True, 800_000), (False, 3_000_000)):
+        width, height = soft_lock._field_size(7680, 2160, constrained=constrained)
+        assert width * height <= pixels
+        assert width / height == pytest.approx(7680 / 2160, rel=.005)
 
 
 def test_late_backdrop_fades_without_exposing_the_desktop(overlay, monkeypatch):

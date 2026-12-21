@@ -12,7 +12,7 @@ from collections import deque
 from app.cc_theme import reduced_motion, theme_for
 from ui.brand import brand_icon as make_tray_icon
 
-from PyQt6.QtCore import QEasingCurve, QPoint, QPointF, QPropertyAnimation, QRectF, QSize, Qt, QTimer, pyqtProperty
+from PyQt6.QtCore import QEasingCurve, QEvent, QPoint, QPointF, QPropertyAnimation, QRectF, QSize, Qt, QTimer, pyqtProperty
 from PyQt6.QtGui import (
     QColor,
     QFont,
@@ -452,6 +452,12 @@ class TransportButton(QPushButton):
         super().showEvent(event)
         if self._target is not None:
             self._draw(self._target)
+
+    def event(self, event):
+        if (event.type() == QEvent.Type.DevicePixelRatioChange
+                and getattr(self, "_target", None) is not None):
+            self._draw(self._phase)
+        return super().event(event)
 
     def hideEvent(self, event):
         self._tween.stop()

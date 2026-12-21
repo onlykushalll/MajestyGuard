@@ -74,6 +74,10 @@ def _prepare_supervisor(root, settings_path, daemon_executable):
 
 
 def open_foreground(app, root, settings_path, find_daemon):
+    from app.activation import foreground_blocked
+
+    if foreground_blocked(root, settings_path):
+        return 0
     panel = LaunchPanel(settings_path)
     screen = app.primaryScreen()
     if screen is not None:

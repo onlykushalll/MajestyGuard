@@ -342,29 +342,33 @@ def assess_runtime_scope(
 
 def _default_trusted_roots() -> tuple[Path, ...]:
     roots: list[Path] = []
-    for env_name in ("ProgramFiles", "ProgramFiles(x86)", "SystemRoot", "ProgramData"):
+    for env_name in ("ProgramFiles", "ProgramFiles(x86)", "SystemRoot"):
         raw = os.environ.get(env_name, "").strip()
         if raw:
             base = Path(raw)
-            if env_name == "ProgramData":
-                roots.append(base / "MajestyGuard")
-            elif env_name == "SystemRoot":
+            if env_name == "SystemRoot":
                 roots.append(base / "System32")
             else:
                 roots.append(base)
     return tuple(roots)
 
 
-def _has_reparse_component(path: Path) -> bool:
+def _has_reparse_component(path: Path, *, require_exists: bool = True) -> bool:
+    if os.name == "nt":
+        attributes = ctypes.WinDLL("kernel32", use_last_error=True).GetFileAttributesW
+        attributes.argtypes = [wintypes.LPCWSTR]
+        attributes.restype = wintypes.DWORD
     current = path
     while True:
         try:
             if current.is_symlink():
                 return True
             if os.name == "nt":
-                k32 = ctypes.windll.kernel32
-                attrs = k32.GetFileAttributesW(str(current))
-                if attrs != 0xFFFFFFFF and (attrs & _FILE_ATTRIBUTE_REPARSE_POINT):
+                attrs = attributes(str(current))
+                if attrs == 0xFFFFFFFF:
+                    if require_exists or ctypes.get_last_error() not in (2, 3):
+                        return True
+                elif attrs & _FILE_ATTRIBUTE_REPARSE_POINT:
                     return True
         except OSError:
             return True
@@ -412,7 +416,7 @@ def is_trusted_elevation_target(
         if _is_under_root(candidate, blocked):
             return False
 
-    if _has_reparse_component(candidate):
+    if _has_reparse_component(candidate, require_exists=require_exists):
         return False
 
     roots = tuple(Path(r) for r in trusted_roots) if trusted_roots is not None else _default_trusted_roots()
@@ -606,12 +610,20 @@ def _map_elevation_launch_result(
 
         exit_code: Optional[int] = None
         if wait and h_process and k32 is not None:
-            wait_rc = k32.WaitForSingleObject(h_process, max(0, int(timeout_ms)))
+            wait_rc = k32.WaitForSingleObject(h_process, min(0xFFFFFFFE, max(0, int(timeout_ms))))
             if wait_rc == _WAIT_OBJECT_0:
                 code = wintypes.DWORD(0)
                 if k32.GetExitCodeProcess(h_process, ctypes.byref(code)):
                     exit_code = int(code.value)
 
+        if wait and exit_code != 0:
+            return ElevationResult(
+                action=action, outcome=ElevationOutcome.ELEVATED_LAUNCHED,
+                ok=False, exit_code=exit_code,
+                fallback_message=("Administrator action started but completion was not confirmed."
+                                  if exit_code is None else
+                                  f"Administrator action failed with exit code {exit_code}."),
+            )
         return ElevationResult(
             action=action,
             outcome=ElevationOutcome.ELEVATED_LAUNCHED,

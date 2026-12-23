@@ -1224,14 +1224,21 @@ class MajestyGuardDaemon:
                 return
             self._handle_ui_command(command, detail)
 
-    def _handle_session_event(self, event: SessionEvent) -> None:
+    def _handle_session_event(self, event: SessionEvent, *, _from_resume_deadline: bool = False) -> None:
         if event in (SessionEvent.SYSTEM_SUSPEND, SessionEvent.SYSTEM_RESUME):
             self._loop_guard().beat()
+            if event == SessionEvent.SYSTEM_RESUME and not _from_resume_deadline:
+                if not getattr(self, "_suspended", False) and getattr(self, "_resumed_by_fallback", False):
+                    self._resumed_by_fallback = False
+                    return
             self._suspended = event == SessionEvent.SYSTEM_SUSPEND
             if self._suspended:
+                self._resumed_by_fallback = False
                 self._resume_deadline = time.monotonic() + 5.
-            elif getattr(self, "_standby", None) is not None:
-                self._standby.resumed(time.monotonic())
+            else:
+                self._resumed_by_fallback = _from_resume_deadline
+                if getattr(self, "_standby", None) is not None:
+                    self._standby.resumed(time.monotonic())
             self._break_owner_consensus()
             if self.state in (State.SOFT_LOCK, State.SOCIAL_LOCK) and self._soft_lock_verify_until:
                 self._finish_verification_timing("power_interrupted")
@@ -1599,7 +1606,7 @@ class MajestyGuardDaemon:
                     self._loop_wake.wait(.25)
                     continue
                 # The session listener can be rebuilt between the two notices.
-                self._handle_session_event(SessionEvent.SYSTEM_RESUME)
+                self._handle_session_event(SessionEvent.SYSTEM_RESUME, _from_resume_deadline=True)
             self._drain_ui_commands()
             self._expire_windows_lock_confirmation()
             if self._cancel_interrupted_verification():

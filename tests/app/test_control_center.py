@@ -2212,3 +2212,36 @@ def test_quick_controls_compact_mode_tightens_routes_and_hides_empty_lock_mode(q
     assert all(btn.minimumHeight() == 30 for btn in qc.routes.values())
     assert qc.height() <= 420
     view.close()
+
+
+def test_quit_cancels_pending_maintenance_and_end_session_closes_open_notifier(qapp, tmp_path):
+    sup = FakeSupervisor(RuntimeStatus.RUNNING, enrollment_present=True)
+    view = ControlCenter(sup, tmp_path / "settings.json")
+    events = []
+
+    class FakeFuture:
+        def cancel(self):
+            events.append("maintenance_cancelled")
+
+    class FakeEventHandle:
+        def Close(self):
+            events.append("event_closed")
+
+    class FakeNotifier:
+        event_handle = FakeEventHandle()
+
+        def setEnabled(self, enabled):
+            events.append(("notifier_enabled", enabled))
+
+    view._maintenance = FakeFuture()
+    view._open_notifier = FakeNotifier()
+    view._confirm_deactivation = lambda _label: True
+    view._run_lifecycle = lambda _msg, _work, _cb: events.append("quit_started")
+    view.quit_application()
+    assert view._maintenance is None
+    assert "maintenance_cancelled" in events and "quit_started" in events
+
+    view._end_session()
+    assert ("notifier_enabled", False) in events
+    assert "event_closed" in events
+    assert not hasattr(view, "_open_notifier")

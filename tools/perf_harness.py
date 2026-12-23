@@ -166,11 +166,6 @@ def _repo_root() -> Path:
 def _default_model_dirs(root: Path) -> tuple[Path, Path]:
     rec = root / "models_insightface"
     live = root / "models"
-    if not (rec / "models" / "buffalo_l" / "w600k_r50.onnx").is_file():
-        fallback = Path(r"C:\tmp\MajestyGuard")
-        if (fallback / "models_insightface" / "models" / "buffalo_l" / "w600k_r50.onnx").is_file():
-            rec = fallback / "models_insightface"
-            live = fallback / "models"
     return rec, live
 
 

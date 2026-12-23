@@ -328,19 +328,31 @@ class IslandWidget(QWidget):
                      or state.repeated_frames or state.windows_handoff_pending
                      or (self._in_exit_sequence and state.name in _OVERLAY_STATES))
         if state.name == self._state.name not in ("active", "welcome"):
+            prev_mode = self._state.mode
             self._state = state
+            self._target_w = float(state.width)
+            self._target_h = float(state.height)
+            if state.mode != prev_mode:
+                self._anim_shake_active = False
+                self._shake_offset = 0.0
             if immediate:
                 self._cancel_deferred_result()
                 self._visible_state = state
                 self._pending_state = None
                 self._anim_content_active = self._content_fading_out = False
                 self._content_alpha, self._content_slide_y = 1.0, 0.0
-                self.update()
             elif self._pending_state is not None:
                 self._pending_state = state
             elif self._visible_state.name == state.name:
                 self._visible_state = state
-                self.update()
+            if self._anim_w != self._target_w or self._anim_h != self._target_h:
+                if self._reduce_motion:
+                    self._snap_exit_geometry()
+                else:
+                    self._anim_morph_active = True
+                    self._start_animation_timer()
+            self._route_pointer(state.name)
+            self.update()
             return
 
         # If we are in the exit sequence and a non-active state arrives, abort

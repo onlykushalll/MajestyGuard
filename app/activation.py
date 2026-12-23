@@ -5,6 +5,7 @@ import logging
 import os
 from pathlib import Path
 import sys
+import time
 
 _NAME = r"Local\MajestyGuard.OpenControlCenter.v1"
 
@@ -20,14 +21,23 @@ def request_open() -> None:
         return
     import win32event
 
+    # The primary owns the mutex before Qt has built its tray. Wait only in
+    # the secondary process, and never retry an already submitted request.
+    deadline = time.monotonic() + 3.0
+    while True:
+        try:
+            event = win32event.OpenEvent(win32event.EVENT_MODIFY_STATE, False, _NAME)
+            break
+        except win32event.error as exc:
+            if exc.winerror != 2 or time.monotonic() >= deadline:
+                return
+            time.sleep(.05)
     try:
-        event = win32event.OpenEvent(win32event.EVENT_MODIFY_STATE, False, _NAME)
         try:
             win32event.SetEvent(event)
         finally:
             event.Close()
     except win32event.error:
-        # The first launch can still be starting or already shutting down.
         return
 
 

@@ -113,6 +113,8 @@ def test_paused_shortcut_is_one_shot_and_never_resumes_protection(tmp_path, monk
     save_settings(path, RuntimeSettings(paused=True))
     assert not sup.lock_once()
     (path.parent / "biometric.mgd").touch()
+    assert not sup.enrollment_present()
+    (path.parent / "biometric.mgd").write_bytes(b"profile")
     assert sup.lock_once()
     assert not sup.lock_once() and not sup.resume()
     assert sup.controls_locked() and not sup.stop()
@@ -134,6 +136,10 @@ def test_paused_shortcut_is_one_shot_and_never_resumes_protection(tmp_path, monk
     assert sup.controls_locked() and sup.status() == RuntimeStatus.DEGRADED
     assert marker.read_text().strip() == "LOCKED"
     helpers.clear()
+    monkeypatch.setattr(runtime_module, "_overlay_present", lambda: True)
+    assert sup.maintain() == "waiting"
+    assert marker.read_text().strip() == "LOCKED"
+    monkeypatch.setattr(runtime_module, "_overlay_present", lambda: False)
     sup.maintain()
     assert not sup.controls_locked() and marker.read_text().strip() == "UNLOCKED"
     assert "ended" in sup.control_note().lower() and load_settings(path).paused

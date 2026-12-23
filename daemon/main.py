@@ -1403,8 +1403,10 @@ class MajestyGuardDaemon:
     def _handle_control_request(self, action: str) -> str:
         if action == "lock_now":
             with self._state_gate().lock:
-                if self._stop.is_set() or not self._control_ready or self._pending_session_count():
+                if self._stop.is_set() or self._pending_session_count():
                     return "state_pending"
+                if not self._control_ready:
+                    return "starting"
                 if (getattr(self, "_windows_lock_exit_pending", False) or self.state not in
                         (State.IDLE, State.SCANNING, State.ACTIVE, State.CAMERA_UNAVAILABLE)):
                     return "locked"
@@ -3405,6 +3407,9 @@ if __name__ == "__main__":
         raise SystemExit(0 if "CPUExecutionProvider" in get_available_providers() else 1)
     if "--enroll" in sys.argv:
         sys.argv.remove("--enroll")
+        if "--self-test" not in sys.argv:
+            import win32event
+            _enrollment_lifetime = win32event.CreateMutex(None, False, r"Local\MajestyGuardEnrollment")
         _configure_logging()
         try:
             import enroll_continuous

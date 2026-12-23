@@ -113,6 +113,19 @@ def test_bound_reader_keeps_order_after_reconnect_and_drops_queued_old_generatio
     assert reader.is_current(sig.states[-1])
 
 
+def test_bound_reconnect_can_restore_only_the_identical_locked_snapshot_once():
+    sig = _Sig()
+    reader = _load_ui_main().PipeReader(sig, threading.Event(), expected_server_pid=999)
+    current = _line(state="locked_passive", generation=2, seq=5)
+    reader.feed(current)
+    reader.invalidate_state_cache()
+    reader.reset_stream()
+    reader.feed(_line(state="active", generation=2, seq=5))
+    reader.feed(current)
+    reader.feed(current)
+    assert [s.name for s in sig.states] == ["locked_passive", "locked_passive"]
+
+
 def test_monotonic_seq_and_generation_do_not_drop_reemitted_states():
     r, sig = _reader()
     r.feed(_line(state="locked_passive", detail="Press Space", seq=1, generation=1))

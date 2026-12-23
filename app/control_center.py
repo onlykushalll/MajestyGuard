@@ -622,7 +622,9 @@ class ControlCenter(QMainWindow):
                 key = self._paused_key
                 QTimer.singleShot(0, lambda: self._lock_while_paused(key))
                 return True, 0
-        return super().nativeEvent(event_type, message)
+        # Let Qt dispatch ordinary messages. Calling the PyQt base trampoline
+        # here can crash QtCore while Windows creates the first native HWND.
+        return False, 0
 
     def _lock_while_paused(self, key):
         if (not key or key != self._paused_key or self._quitting or self._operation is not None
@@ -1337,6 +1339,10 @@ class ControlCenter(QMainWindow):
         shortcut_text = self._health_values["Lock shortcut"].text()
         has_worker_reading = any(item.group == "Protection" for item in readings or ())
         shortcut_confirmed = shortcut_text not in ("Not reported", "Unknown", "Shortcut unavailable", "Reconnecting")
+        lock_mode_known = _cur not in ("Unknown", "Stopped", "Paused", "Inactive")
+        lock_mode_mismatch = self._destination_changed_while_active or (
+            lock_mode_known and _nxt != "Unknown" and _cur != _nxt
+        )
         if not enrolled:
             title, tone, detail = "Not ready", "warn", "Face profile missing. Enroll a face before starting protection."
         elif status is RuntimeStatus.DEGRADED:
@@ -1355,7 +1361,7 @@ class ControlCenter(QMainWindow):
             title, tone, detail = "Needs attention", "warn", "Face check engine is unavailable."
         elif camera_text == "Needs attention":
             title, tone, detail = "Needs attention", "warn", "Camera reported a problem."
-        elif self._destination_changed_while_active:
+        elif lock_mode_mismatch:
             title, tone, detail = "Restart pending", "warn", "Saved lock mode changed while running. Restart to apply."
         elif engine_text == "Preparing models":
             title, tone, detail = "Preparing", "info", "Recognition models are warming up."
@@ -1367,9 +1373,14 @@ class ControlCenter(QMainWindow):
             and has_worker_reading
             and shortcut_confirmed
         ):
-            title = "Running (lock mode Unknown)"
-            tone = "info"
-            detail = "Worker, engine, camera, and shortcut confirmed. Active lock mode is not reported by the worker."
+            if lock_mode_known:
+                title = "Ready"
+                tone = "ok"
+                detail = f"Worker, engine, camera, shortcut, and {_cur.lower()} lock mode confirmed."
+            else:
+                title = "Running (lock mode Unknown)"
+                tone = "info"
+                detail = "Worker, engine, camera, and shortcut confirmed. Active lock mode is not reported by the worker."
         elif startup == "ready" and camera_text in ("In use", "Parked"):
             title = "Partially confirmed"
             tone = "idle"
@@ -2326,8 +2337,8 @@ class ControlCenter(QMainWindow):
             detail = "Face setup is open. Protection cannot use the camera until it closes."
             if status is not RuntimeStatus.RUNNING:
                 action = "Face setup open"
-        elif self._action_note and status != RuntimeStatus.DEGRADED and startup not in (
-            "unconfirmed", "profile-unavailable",
+        elif self._action_note and status not in (RuntimeStatus.DEGRADED, RuntimeStatus.STARTING) and startup not in (
+            "loading", "unconfirmed", "profile-unavailable",
         ):
             detail = self._action_note
         self._status_label.setText(text)
@@ -3008,6 +3019,9 @@ class ControlCenter(QMainWindow):
             self.show_center()
             return
         if self._confirm_deactivation("Quit MajestyGuard"):
+            if self._maintenance is not None:
+                self._maintenance.cancel()
+                self._maintenance = None
             work = getattr(self._supervisor, "quit_protection", self._supervisor.stop)
             self._run_lifecycle("Closing MajestyGuard...", work, self._finish_quit)
 
@@ -3030,6 +3044,8 @@ class ControlCenter(QMainWindow):
         self._release_paused_shortcut()
         if hasattr(self, "_open_notifier"):
             self._open_notifier.setEnabled(False)
+            self._open_notifier.event_handle.Close()
+            del self._open_notifier
         app = QApplication.instance()
         app.removeEventFilter(self)
         for signal in (app.screenAdded, app.screenRemoved):

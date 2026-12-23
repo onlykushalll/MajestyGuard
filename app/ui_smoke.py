@@ -23,6 +23,32 @@ class PreviewSupervisor:
         return True
 
 
+def run_native() -> int:
+    """Exercise real HWND creation, without showing a tray, registering keys or starting workers."""
+    import ctypes
+    from PyQt6.QtWidgets import QApplication
+    from app.control_center import ControlCenter
+
+    ctypes.windll.kernel32.SetErrorMode(3)
+    os.environ["QT_QPA_PLATFORM"] = "windows"
+    app = QApplication([])
+    if app.platformName() != "windows":
+        return 1
+    with TemporaryDirectory(prefix="mg-native-") as data:
+        supervisor = PreviewSupervisor()
+        supervisor.runtime_status = RuntimeStatus.PAUSED
+        center = ControlCenter(supervisor, Path(data) / "settings.json")
+        try:
+            hwnd = int(center.winId())
+            center._paused_key = "G"
+            for _ in range(10):
+                ctypes.windll.user32.SendMessageW(ctypes.c_void_p(hwnd), 0, 0, 0)
+                app.processEvents()
+            return int(not hwnd or center.isVisible())
+        finally:
+            center._end_session()
+
+
 def run() -> int:
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
     os.environ["MG_UI_REDUCE_MOTION"] = "1"

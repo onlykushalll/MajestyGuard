@@ -99,10 +99,13 @@ def test_manual_lock_load_failure_keeps_recovery_and_bounds_retry(monkeypatch):
 
 def test_lock_now_routes_to_shortcut_without_requesting_shutdown():
     daemon = _bare_daemon(State.IDLE)
-    daemon._control_ready = True
+    daemon._control_ready = False
     events = []
     daemon._queue_session_event = events.append
     daemon._pending_session_count = lambda: len(events)
+    assert daemon._handle_control_request("lock_now") == "starting"
+    assert not events
+    daemon._control_ready = True
     assert daemon._handle_control_request("lock_now") == "lock_queued"
     assert daemon._handle_control_request("lock_now") == "state_pending"
     assert events == [SessionEvent.MANUAL_PRIVACY_LOCK]

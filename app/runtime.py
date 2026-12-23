@@ -28,6 +28,19 @@ from app.config import (
 )
 
 
+def _overlay_present() -> bool:
+    """Catch a recovery window whose parent exited before our first poll."""
+    if os.name != "nt":
+        return False
+    import win32event
+    try:
+        handle = win32event.OpenMutex(0x00100000, False, r"Local\MajestyGuardUI")
+    except win32event.error as exc:
+        return exc.winerror != 2  # only ERROR_FILE_NOT_FOUND confirms absence
+    handle.Close()
+    return True
+
+
 class RuntimeStatus(Enum):
     STOPPED = "stopped"
     STARTING = "starting"
@@ -144,7 +157,14 @@ class Supervisor:
 
     def enrollment_present(self) -> bool:
         state_dir = self._local_app_data / "MajestyGuard"
-        return (state_dir / "embeddings_v2.npy").is_file() or (state_dir / "biometric.mgd").is_file()
+        for name in ("embeddings_v2.npy", "biometric.mgd"):
+            path = state_dir / name
+            try:
+                if path.is_file() and path.stat().st_size > 0:
+                    return True
+            except OSError:
+                continue
+        return False
 
     def startup_reading(self):
         """Presentation only. Never use a UI readiness report to authorize access."""
@@ -284,7 +304,8 @@ class Supervisor:
                     self._waiting_for_children = bool(self._owned_daemon_children())
                 except psutil.Error:
                     self._waiting_for_children = True
-                if self._waiting_for_children or self._control_worker()[0] != process_identity.STALE:
+                if (self._waiting_for_children or _overlay_present()
+                        or self._control_worker()[0] != process_identity.STALE):
                     self._waiting_for_children = True
                     return "waiting"
                 self._clear_lock_state()
@@ -534,7 +555,7 @@ class Supervisor:
             return True
         if not self.session_locked():
             return False
-        return self._control_worker()[0] != process_identity.STALE
+        return self._control_worker()[0] != process_identity.STALE or _overlay_present()
 
     def _control_worker(self):
         """Return identity, PID, and the original Popen when this is our child."""

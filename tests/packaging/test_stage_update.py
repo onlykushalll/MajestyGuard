@@ -40,3 +40,18 @@ def test_removed_files_require_a_full_installer(builds):
     with pytest.raises(ValueError, match="paths were removed"):
         stage(before, after, output)
     assert not output.exists()
+
+
+def test_reuse_manifest_covers_dependencies_without_shipping_them(builds):
+    import hashlib
+    before, after, output = builds
+    for root in (before, after):
+        (root / "MajestyGuard" / "QtCore.pyd").write_bytes(b"native Qt")
+    (after / "MajestyGuard/MajestyGuard.exe").write_bytes(b"replacement")
+    manifest = output.parent / "reuse.sha256"
+    stage(before, after, output, manifest=manifest)
+    entries = {line[65:]: line[:64] for line in manifest.read_text(encoding="utf-8-sig").splitlines()}
+    assert entries[r"MajestyGuard\QtCore.pyd"] == hashlib.sha256(b"native Qt").hexdigest()
+    assert "model.onnx" in entries
+    assert r"MajestyGuard\MajestyGuard.exe" not in entries
+    assert not (output / manifest.name).exists()

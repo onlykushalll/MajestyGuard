@@ -24,6 +24,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--self-test", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--ui-self-test", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--native-self-test", action="store_true", help=argparse.SUPPRESS)
     return parser.parse_args(argv)
 
 
@@ -86,6 +87,10 @@ def _release_mutex(handle) -> None:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.native_self_test:
+        from app.ui_smoke import run_native
+
+        return run_native()
     if args.ui_self_test:
         from app.ui_smoke import run
 

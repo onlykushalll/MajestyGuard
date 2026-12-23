@@ -140,7 +140,7 @@ def test_failed_start_explains_missing_installed_component(qapp, tmp_path, monke
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     settings = tmp_path / "MajestyGuard" / "settings.json"
     settings.parent.mkdir()
-    (settings.parent / "embeddings_v2.npy").touch()
+    (settings.parent / "embeddings_v2.npy").write_bytes(b"profile")
     (tmp_path / "MajestyGuardDaemon.exe").touch()
     supervisor = Supervisor(tmp_path, tmp_path / "MajestyGuard.exe", settings, local_app_data=tmp_path)
     view = ControlCenter(supervisor, settings)
@@ -2150,3 +2150,65 @@ def test_helium_ui_geometry_at_720x510_and_340px_tray(qapp, tmp_path):
     qapp.processEvents()
     assert view._stack.currentWidget().horizontalScrollBar().maximum() == 0, "Enrollment unknown"
     view.hide()
+
+
+def test_readiness_confirms_worker_lock_mode_and_flags_external_mismatch(qapp, tmp_path):
+    (tmp_path / "settings.json").write_text(json.dumps({
+        "idle_timeout_seconds": 60,
+        "paused": False,
+        "windows_signin_on_overlay": False,
+        "guarded_overlay": False,
+    }), encoding="utf-8")
+    (tmp_path / "camera_health.json").write_text(json.dumps({
+        "status": "healthy", "capture_open": False, "updated_at": time.time(),
+    }), encoding="utf-8")
+    sup = FakeSupervisor(RuntimeStatus.RUNNING, enrollment_present=True)
+    sup.startup_reading = lambda: "ready"
+    sup.shortcut_reading = lambda: "ready:L"
+    sup.lock_mode_reading = lambda: "overlay"
+    sup.diagnostic_processes = lambda: {"Protection": [1234]}
+    view = ControlCenter(sup, tmp_path / "settings.json")
+    from app.diagnostics import ProcessReading
+    view._resource_sampler.sample = lambda *a, **kw: [ProcessReading("Protection", 1234, 100, 80, 0.1)]
+    view.show_diagnostics()
+    qapp.processEvents()
+    assert view._readiness_title.text() == "Ready"
+    assert "privacy overlay" in view._readiness_detail.text().lower()
+    assert view._readiness_values["Lock mode"].text() == "Current: Privacy overlay"
+
+    # Worker reports overlay while saved settings were updated externally to windows sign-in.
+    (tmp_path / "settings.json").write_text(json.dumps({
+        "idle_timeout_seconds": 60,
+        "paused": False,
+        "windows_signin_on_overlay": True,
+        "guarded_overlay": False,
+    }), encoding="utf-8")
+    view._refresh_diagnostics()
+    assert view._readiness_title.text() == "Restart pending"
+    assert view._readiness_values["Lock mode"].text() == "Current: Privacy overlay · Next start: Windows sign-in"
+    view.close()
+
+
+def test_startup_loading_detail_not_overwritten_by_stale_action_note(qapp, tmp_path):
+    sup = FakeSupervisor(RuntimeStatus.RUNNING, enrollment_present=True)
+    sup.startup_reading = lambda: "loading"
+    view = ControlCenter(sup, tmp_path / "settings.json")
+    view._action_feedback("Previous operation note")
+    view.refresh()
+    assert view._status_label.text() == "Starting protection"
+    assert view._detail_label.text() == "Loading the recognition engine and your face profile."
+    view.close()
+
+
+def test_quick_controls_compact_mode_tightens_routes_and_hides_empty_lock_mode(qapp, tmp_path):
+    from PyQt6.QtCore import QRect
+    sup = FakeSupervisor(RuntimeStatus.RUNNING, enrollment_present=True)
+    view = ControlCenter(sup, tmp_path / "settings.json")
+    qc = view._quick
+    qc.lock_mode.setText("")
+    qc._placement = (QRect(300, 380, 24, 24), QRect(0, 0, 800, 420))
+    qc.fit_to_anchor()
+    assert qc.lock_mode.isHidden()
+    assert all(btn.minimumHeight() == 30 for btn in qc.routes.values())
+    assert qc.height() <= 420
+    view.close()

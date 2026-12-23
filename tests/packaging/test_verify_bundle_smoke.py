@@ -48,4 +48,5 @@ def test_standby_requires_fresh_results_from_only_the_model_check(tmp_path, monk
     result = main(["--bundle-root", str(tmp_path), "--smoke-state", str(tmp_path), "--check-standby"])
     assert result == (0 if resume == 1250 else 1)
     assert calls[-1] == ("model-standby", "1")
-    assert len(calls) == 6 and all(flag is None for _, flag in calls[:-1])
+    assert ("native-window", None) in calls
+    assert len(calls) == 7 and all(flag is None for _, flag in calls[:-1])

@@ -46,6 +46,7 @@ class QuickControls(QFrame):
         plate = InstrumentPlate(self)
         plate.setObjectName("aperturePlate")
         main = QHBoxLayout(plate)
+        self._plate_layout = main
         main.setContentsMargins(10, 10, 12, 10)
         self.aperture = Aperture(plate, miniature=True)
         plate.lens = self.aperture
@@ -135,12 +136,17 @@ class QuickControls(QFrame):
             anchor, work = self._placement
             screen = QApplication.screenAt(anchor.center()) or self.screen() or QApplication.primaryScreen()
             if screen is not None and screen.availableGeometry().isValid():
-                work = screen.availableGeometry()
-            self._placement = (anchor, work)
+                available = screen.availableGeometry()
+                overlap = work.intersected(available)
+                work = overlap if overlap.isValid() and overlap.contains(anchor.center()) else available
             compact = work.height() < 480
-            self.layout().setSpacing(5 if compact else 10)
-            margins = (14, 8, 14, 8) if compact else (20, 16, 20, 14)
+            self.lock_mode.setVisible(bool(self.lock_mode.text().strip()))
+            self.layout().setSpacing(4 if compact else 10)
+            margins = (14, 7, 14, 7) if compact else (20, 16, 20, 14)
             self.layout().setContentsMargins(*margins)
+            self._plate_layout.setContentsMargins(*(8, 6, 10, 6) if compact else (10, 10, 12, 10))
+            for route in self.routes.values():
+                route.setMinimumHeight(30 if compact else 38)
             self.adjustSize()
             position = popup_position(anchor, work, self.size())
             if self.pos() != position:

@@ -16,6 +16,8 @@ def test_installer_is_current_user_only_and_requires_manual_start():
     assert 'Name: "{userstartup}\\MajestyGuard";' in text
     assert 'Parameters: "--background"; Tasks: startup' in text
     assert 'Type: files; Name: "{userstartup}\\MajestyGuard.lnk"; Tasks: not startup' in text
+    assert "Check: RemoveStartupShortcut" in text and "Result := not WizardSilent" in text
+    assert "Local\\MajestyGuardUI,Local\\MajestyGuardEnrollment" in text
     assert "ArchitecturesAllowed=x64os" in text
     assert "MinVersion=10.0.22000" in text
     assert "[Registry]" not in text

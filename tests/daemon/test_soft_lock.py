@@ -99,10 +99,13 @@ def test_manual_lock_load_failure_keeps_recovery_and_bounds_retry(monkeypatch):
 
 def test_lock_now_routes_to_shortcut_without_requesting_shutdown():
     daemon = _bare_daemon(State.IDLE)
-    daemon._control_ready = True
+    daemon._control_ready = False
     events = []
     daemon._queue_session_event = events.append
     daemon._pending_session_count = lambda: len(events)
+    assert daemon._handle_control_request("lock_now") == "starting"
+    assert not events
+    daemon._control_ready = True
     assert daemon._handle_control_request("lock_now") == "lock_queued"
     assert daemon._handle_control_request("lock_now") == "state_pending"
     assert events == [SessionEvent.MANUAL_PRIVACY_LOCK]
@@ -276,6 +279,31 @@ def test_suspend_releases_camera_and_forgets_partial_verification(monkeypatch):
     daemon._handle_session_event(SessionEvent.SYSTEM_RESUME)
     assert not daemon._suspended and daemon.state is State.SOFT_LOCK
     assert daemon.ipc.states[-1] == ("locked_passive", {"detail": "multiple_faces"})
+
+
+def test_delayed_os_resume_after_deadline_fallback_preserves_fresh_verification(monkeypatch):
+    daemon = _bare_daemon(State.SOFT_LOCK)
+    daemon._suspended = True
+    monkeypatch.setattr(daemon, "_write_camera_health_snapshot", lambda: None)
+    daemon._handle_session_event(SessionEvent.SYSTEM_RESUME, _from_resume_deadline=True)
+    assert not daemon._suspended and daemon._resumed_by_fallback
+
+    # User starts a fresh check and reopens camera after the fallback resume.
+    daemon._start_soft_lock_verification("space")
+    daemon._soft_lock_fast_pass_frames = 1
+    fresh_cap = daemon._cap = FakeCap()
+
+    # Delayed PBT_APMRESUMEAUTOMATIC must not cancel the new check or release the camera.
+    daemon._handle_session_event(SessionEvent.SYSTEM_RESUME)
+    assert not daemon._resumed_by_fallback
+    assert daemon._soft_lock_verify_until > 0
+    assert daemon._soft_lock_fast_pass_frames == 1
+    assert not fresh_cap.released
+
+    # A subsequent unpaired SYSTEM_RESUME (e.g. missed suspend) still fails safe.
+    daemon._handle_session_event(SessionEvent.SYSTEM_RESUME)
+    assert daemon._soft_lock_verify_until == 0
+    assert fresh_cap.released
 
 
 def test_input_desktop_change_during_inference_cancels_without_strike(monkeypatch):

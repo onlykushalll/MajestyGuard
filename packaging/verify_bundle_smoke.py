@@ -123,6 +123,7 @@ def main(argv=None):
         ("daemon-imports", [daemon, "--self-test"], 45),
         ("enrollment", [daemon, "--enroll", "--self-test"], args.enrollment_timeout),
         ("control-center", [center, "--self-test"], 90),
+        ("native-window", [center, "--native-self-test"], 30),
         ("studio-render", [center, "--ui-self-test"], 25),
         ("overlay", [base / "MajestyGuardUI" / "MajestyGuardUI.exe", "--self-test"], 45),
     ]

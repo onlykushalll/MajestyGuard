@@ -270,6 +270,7 @@ class PipeReader(threading.Thread):
         self._stop_event = stop_event
         self._state_lock = threading.Lock()
         self._last_state_dict: dict = {}
+        self._restore_snapshot = False
         self._last_seq: Optional[int] = None
         self._last_generation: Optional[int] = None
         self._pending = b""
@@ -282,15 +283,16 @@ class PipeReader(threading.Thread):
     def invalidate_state_cache(self) -> None:
         """Clear last-state dedup so a daemon re-emit after optimistic UI state is not dropped."""
         with self._state_lock:
-            self._last_state_dict = {}
+            self._restore_snapshot = True
 
     def reset_stream(self) -> None:
         with self._state_lock:
             self._pending = b""
             self._discard_line = False
-            self._last_state_dict = {}
+            self._restore_snapshot = True
             # A new connection to the same owned daemon is not a new session.
             if not self._expected_server_pid:
+                self._last_state_dict = {}
                 self._last_seq = None
                 self._last_generation = None
 
@@ -415,14 +417,22 @@ class PipeReader(threading.Thread):
                         self._last_state_dict = {}
 
                 if has_seq:
-                    if self._last_seq is not None and seq <= self._last_seq:
+                    if self._last_seq is not None and seq < self._last_seq:
+                        return
+                    # Repaint an identical locked snapshot once, without
+                    # accepting changed data at the same sequence number.
+                    if seq == self._last_seq and not (
+                        self._restore_snapshot and data == self._last_state_dict
+                        and name in ("locked_passive", "soft_locked", "social_lock", "verify_failed")
+                    ):
                         return
                     self._last_seq = seq
                     self._last_state_dict = data
                 else:
-                    if data == self._last_state_dict:
+                    if not self._restore_snapshot and data == self._last_state_dict:
                         return
                     self._last_state_dict = data
+                self._restore_snapshot = False
 
             self._sig.state_changed.emit(state)
             log.debug("State: %s", data.get("state"))
@@ -722,6 +732,10 @@ def _make_signal_shutdown_handler(
 
 
 def main() -> None:
+    if os.name == "nt":
+        import win32event
+        # Keep the installer and supervisor aware of recovery after parent exit.
+        _ui_lifetime = win32event.CreateMutex(None, False, r"Local\MajestyGuardUI")
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
 

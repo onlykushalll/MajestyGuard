@@ -535,7 +535,7 @@ class NavButton(QAbstractButton):
         hover = self.underMouse() and self.isEnabled()
         palette = theme_for(self)
         painter.setBrush(QColor(palette.selected) if hover else Qt.BrushStyle.NoBrush)
-        painter.setPen(QPen(QColor(palette.accent), 1) if self.hasFocus() else Qt.PenStyle.NoPen)
+        painter.setPen(QPen(QColor(palette.accent), 1.5) if self.hasFocus() else Qt.PenStyle.NoPen)
         painter.drawRoundedRect(rect, 6, 6)
         colour = QColor(palette.accent if selected else palette.muted)
         font = QFont(self.font())
@@ -902,8 +902,9 @@ class EnrollmentCoverageMap(QWidget):
         if self._counts is None:
             p.setFont(title_font)
             p.setPen(QColor(theme.text))
+            fm_title = p.fontMetrics()
             p.drawText(QRectF(rx, cy - 28, rw, 20), int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
-                       "Coverage: Unknown")
+                       fm_title.elidedText("Coverage: Unknown", Qt.TextElideMode.ElideRight, int(rw)))
             p.setFont(meta_font)
             p.setPen(QColor(theme.muted))
             p.drawText(QRectF(rx, cy - 4, rw, 44),

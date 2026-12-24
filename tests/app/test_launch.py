@@ -9,6 +9,22 @@ from app.control_center import ControlCenter
 from app.ui_smoke import PreviewSupervisor
 
 
+def test_hidden_windows_control_center_accepts_native_messages(tmp_path):
+    """Offscreen Qt never creates the Windows HWND used by the paused shortcut."""
+    import subprocess
+    import sys
+    import pytest
+
+    if os.name != "nt":
+        pytest.skip("Windows native message dispatch")
+    result = subprocess.run(
+        [sys.executable, "-X", "faulthandler", "-m", "app.main", "--native-self-test"],
+        env=dict(os.environ, LOCALAPPDATA=str(tmp_path), QT_QPA_PLATFORM="windows"),
+        capture_output=True, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    assert result.returncode == 0, result.stderr.decode(errors="replace")
+
+
 def test_panel_animates_only_while_visible_and_dissolves(tmp_path, monkeypatch):
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     app = QApplication.instance() or QApplication([])
@@ -22,6 +38,30 @@ def test_panel_animates_only_while_visible_and_dissolves(tmp_path, monkeypatch):
     assert panel.isVisible()
     panel._fade.setCurrentTime(panel._fade.duration())
     assert not panel.isVisible() and not panel.mark._timer.isActive()
+
+
+def test_secondary_launch_during_startup_waits_for_listener_once(monkeypatch):
+    import pytest
+    if os.name != "nt":
+        pytest.skip("Windows activation event")
+    import win32event
+    from app import activation
+    calls = []
+
+    class Event:
+        def Close(self):
+            calls.append("closed")
+
+    def opening(*args):
+        calls.append("open")
+        if calls.count("open") == 1:
+            raise win32event.error(2, "OpenEvent", "not ready")
+        return Event()
+
+    monkeypatch.setattr(win32event, "OpenEvent", opening)
+    monkeypatch.setattr(win32event, "SetEvent", lambda event: calls.append("sent"))
+    activation.request_open()
+    assert calls == ["open", "open", "sent", "closed"]
 
 
 def test_secondary_launch_uses_the_live_centers_show_gate(monkeypatch):

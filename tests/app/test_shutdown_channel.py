@@ -64,6 +64,30 @@ def test_request_while_loading_retries_only_until_the_first_decision():
         server.stop()
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows named pipes")
+def test_request_lock_retries_starting_once_and_never_retries_denial():
+    from app.shutdown_channel import request_lock
+    from pipe_security import build_user_pipe_security_attributes
+
+    replies = iter(["starting", "lock_queued", "locked"])
+    seen = []
+
+    def answer(action):
+        seen.append(action)
+        return next(replies)
+
+    server = ShutdownServer(answer, lambda pid: pid == os.getpid(),
+                            build_user_pipe_security_attributes("0x00100083"))
+    server.start()
+    try:
+        assert request_lock(os.getpid(), is_alive=lambda: True) is True
+        assert seen == ["lock_now", "lock_now"]
+        assert request_lock(os.getpid(), is_alive=lambda: True) is False
+        assert seen == ["lock_now", "lock_now", "lock_now"]
+    finally:
+        server.stop()
+
+
 @pytest.mark.parametrize("packet", [
     encoded(action="start", nonce=TOKEN),
     encoded(action="pause", nonce=40),

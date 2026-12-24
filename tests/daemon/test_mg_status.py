@@ -82,3 +82,10 @@ def test_smart_app_control_status_matches_exact_policy_state_line(monkeypatch):
             lambda *_a, _out=stdout, **_kw: type("Proc", (), {"returncode": 0, "stdout": _out})(),
         )
         assert mg_status._smart_app_control_status() == expected
+
+
+def test_format_status_displays_verifying_lock_state():
+    status = collect_status(env={}, process_lines=[])
+    status["lock_state"] = "VERIFYING"
+    text = format_status(status)
+    assert "VERIFYING" in text

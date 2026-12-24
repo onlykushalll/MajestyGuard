@@ -2,7 +2,7 @@
 import argparse
 import hashlib
 import json
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import shutil
 
 
@@ -24,7 +24,7 @@ def _inventory(root):
     return result
 
 
-def stage(previous, current, output):
+def stage(previous, current, output, *, manifest=None):
     previous, current, output = map(Path.resolve, (previous, current, output))
     if (previous == current or output.exists() or output.is_relative_to(previous)
             or output.is_relative_to(current)):
@@ -45,6 +45,14 @@ def stage(previous, current, output):
         shutil.copy2(current / name, dest)
     if _inventory(output) != {name: target[name] for name in changed}:
         raise ValueError("Staged payload does not match target bundle")
+    if manifest is not None:
+        # Outside the payload: Inno embeds this solely for pre-install checks.
+        if manifest.resolve().is_relative_to(output):
+            raise ValueError("The reuse manifest cannot be part of the installed payload")
+        with manifest.open("x", encoding="utf-8-sig", newline="\r\n") as stream:
+            for name in sorted(base):
+                if base[name] == target[name]:
+                    stream.write(f"{base[name]} {PureWindowsPath(name)}\n")
     return {
         "base_executables": {name: base[name] for name in _ENTRYPOINTS},
         "files": changed,
@@ -56,5 +64,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("previous", "current", "output"):
         parser.add_argument(name, type=Path)
+    parser.add_argument("--manifest", type=Path)
     args = parser.parse_args()
-    print(json.dumps(stage(args.previous, args.current, args.output), indent=2))
+    print(json.dumps(stage(args.previous, args.current, args.output, manifest=args.manifest), indent=2))

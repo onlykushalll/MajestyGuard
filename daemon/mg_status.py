@@ -293,6 +293,8 @@ def format_status(status: Mapping[str, object]) -> str:
     # Lock state
     if lock_state == "LOCKED":
         lock_str = _warn("LOCKED")
+    elif lock_state == "VERIFYING":
+        lock_str = _warn("VERIFYING")
     elif lock_state == "UNLOCKED":
         lock_str = _ok("UNLOCKED")
     else:

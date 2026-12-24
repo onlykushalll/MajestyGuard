@@ -255,15 +255,8 @@ INSIGHTFACE_MODEL_DIR = resolve_resource_dir("models_insightface")
 
 
 def _resolve_dpapi_helper_path() -> Path:
-    r"""MG-E-02 (prior audit C1): resolve the DPAPI helper from safe
-    locations before the legacy C:\tmp dev path. C:\tmp is user-writable,
-    so an attacker with any local account could plant a fake helper exe
-    there and have it run by this daemon. Resolution order: (1) env
-    MG_DPAPI_HELPER_PATH (or legacy MG_DPAPI_HELPER), (2) install-base
-    relative candidates -- exe-adjacent repo root, %ProgramData%\MajestyGuard\,
-    %LOCALAPPDATA%\MajestyGuard\ -- and only then (3) the legacy C:\tmp
-    path, kept LAST so existing dev installs keep working while it is no
-    longer the preferred, attacker-controllable default."""
+    r"""MG-E-02: resolve the DPAPI helper only from explicit env or install/data
+    locations, never from world-writable C:\tmp."""
     candidates: list[Path] = []
     env_path = os.environ.get("MG_DPAPI_HELPER_PATH") or os.environ.get("MG_DPAPI_HELPER")
     if env_path:
@@ -277,15 +270,6 @@ def _resolve_dpapi_helper_path() -> Path:
     local_app_data = os.environ.get("LOCALAPPDATA")
     if local_app_data:
         candidates.append(Path(local_app_data) / "MajestyGuard" / "MajestyGuard.DpapiHelper.exe")
-    if not getattr(sys, "frozen", False):
-        # Dev-tree build output only. C:\tmp is writable by every local user, so a packaged
-        # install must never resolve (and run) a helper from there.
-        candidates.append(
-            Path(
-                r"C:\tmp\MajestyGuard\build\Debug\MajestyGuard.DpapiHelper"
-                r"\MajestyGuard.DpapiHelper.exe"
-            )
-        )
     for candidate in candidates:
         if candidate.exists():
             log.info("DPAPI helper resolved to: %s", candidate)
@@ -1966,7 +1950,10 @@ class MajestyGuardDaemon:
         if self._overlay_proc is not None and self._overlay_proc.poll() is None:
             return
         log.warning("[Overlay] Overlay died or is missing while locked - restarting")
-        self._launch_overlay()
+        try:
+            self._launch_overlay()
+        except OSError:
+            log.exception("[Overlay] restart failed; will retry")
 
     def _launch_ui(self) -> None:
         with self._state_gate().lock:

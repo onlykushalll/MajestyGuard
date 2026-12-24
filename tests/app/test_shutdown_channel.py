@@ -118,6 +118,29 @@ def test_local_pipe_roundtrip_and_same_server_can_answer_again():
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows named pipes")
+def test_server_survives_unexpected_callback_exception():
+    from pipe_security import build_user_pipe_security_attributes
+
+    calls = []
+
+    def flaky(action):
+        calls.append(action)
+        if len(calls) == 1:
+            raise RuntimeError("boom")
+        return "probe_active"
+
+    server = ShutdownServer(flaky, lambda pid: pid == os.getpid(),
+                            build_user_pipe_security_attributes("0x00100083"))
+    server.start()
+    try:
+        assert request_shutdown(os.getpid(), "pause", timeout=1) is None
+        assert request_shutdown(os.getpid(), "quit", timeout=2) == "probe_active"
+        assert calls == ["pause", "quit"]
+    finally:
+        server.stop()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows named pipes")
 def test_supervisor_and_worker_use_the_pipe_across_processes(tmp_path):
     import subprocess
     import sys

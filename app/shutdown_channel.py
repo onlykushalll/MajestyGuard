@@ -198,6 +198,8 @@ class ShutdownServer:
                         time.sleep(0.015)
                 except pywintypes.error:
                     pass
+                except Exception:
+                    log.exception("Control request failed")
                 finally:
                     try:
                         win32pipe.DisconnectNamedPipe(handle)

@@ -282,3 +282,16 @@ def test_empty_friendly_name_never_matches_camera_hardware_id(monkeypatch):
     assert detector._get_hardware_id("Unknown DirectShow Camera") is None
     assert detector._detect(0) is True
 
+
+def test_pnputil_never_returns_stopped_or_disabled_cameras(monkeypatch):
+    detector = VirtualCameraDetector()
+    pnputil_out = (
+        "Microsoft PnP Utility\n\n"
+        "Instance ID:                USB\\VID_0C45&PID_6730&MI_00\\6&de2538b&0&0000\n"
+        "Device Description:         Integrated Webcam\n"
+        "Class Name:                 Camera\n"
+        "Status:                     Disabled\n"
+    )
+    monkeypatch.setattr(subprocess, "run", get_mock_run(pnputil_output=pnputil_out))
+    assert detector._enumerate_pnputil_cameras_uncached() == []
+

@@ -311,6 +311,26 @@ def test_watchdog_and_foreground_share_one_overlay_process(monkeypatch, tmp_path
     assert started == [1]
 
 
+def test_overlay_watchdog_survives_launch_oserror(monkeypatch):
+    daemon = _bare_daemon()
+    daemon.state = daemon_main.State.SOFT_LOCK
+    daemon._overlay_proc = None
+
+    def fail_launch():
+        raise OSError("spawn blocked")
+
+    monkeypatch.setattr(daemon, "_launch_overlay", fail_launch)
+    daemon._ensure_overlay_alive_if_needed()
+
+
+def test_dpapi_helper_resolution_never_uses_c_tmp(monkeypatch):
+    monkeypatch.delenv("MG_DPAPI_HELPER_PATH", raising=False)
+    monkeypatch.delenv("MG_DPAPI_HELPER", raising=False)
+    monkeypatch.setattr(daemon_main.sys, "frozen", False, raising=False)
+    resolved = str(daemon_main._resolve_dpapi_helper_path()).lower()
+    assert not resolved.startswith("c:\\tmp\\majestyguard\\build\\")
+
+
 # ---------------------------------------------------------------------------
 # Camera self-healing: a camera fault never forces a Windows lock.
 # ---------------------------------------------------------------------------

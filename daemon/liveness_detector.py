@@ -454,6 +454,8 @@ class LivenessDetector:
         temporal_score = self._temporal_blink_score(frame, face)
         boundary_score = self._boundary_score(frame, face)
         onnx_score = self._onnx_antispoof_score(roi)
+        if onnx_score is not None and (not np.isfinite(onnx_score) or onnx_score <= 0.01):
+            return 0.0
         depth_score = self._depth_geometry_score(face)
 
         if onnx_score is not None:

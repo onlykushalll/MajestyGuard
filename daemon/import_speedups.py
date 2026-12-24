@@ -16,9 +16,19 @@ import types
 _UNUSED_INSIGHTFACE_MODULES = ("insightface.app.mask_renderer",)
 
 
+def _stub_matplotlib() -> list[str]:
+    """Keep MediaPipe from rebuilding matplotlib's font cache during startup."""
+    if "matplotlib" in sys.modules:
+        return []
+    root = types.ModuleType("matplotlib")
+    root.pyplot = sys.modules["matplotlib.pyplot"] = types.ModuleType("matplotlib.pyplot")  # type: ignore[attr-defined]
+    sys.modules["matplotlib"] = root
+    return ["matplotlib", "matplotlib.pyplot"]
+
+
 def skip_unused_insightface_modules() -> list[str]:
-    """Stub heavy, unused InsightFace submodules. Returns the names stubbed."""
-    stubbed: list[str] = []
+    """Stub heavy, unused third-party submodules. Returns the names stubbed."""
+    stubbed: list[str] = _stub_matplotlib()
     for name in _UNUSED_INSIGHTFACE_MODULES:
         if name in sys.modules:
             continue

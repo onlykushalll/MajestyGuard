@@ -423,14 +423,8 @@ class VirtualCameraDetector:
                     continue
                 if device.get("status") == "started":
                     started.append((desc, instance))
-            # Prefer Started devices when any exist
-            if started:
-                return started
-            return [
-                (d.get("desc"), d.get("instance"))
-                for d in valid
-                if d.get("desc") and d.get("instance")
-            ]
+            # Never vouch for a camera that is not currently Started.
+            return started
         except Exception as e:
             logger.debug("pnputil camera enumeration failed: %s", e)
             return []

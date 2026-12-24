@@ -1,7 +1,7 @@
 """Opt-in private binary check. Use a disposable VM with a local MGReleaseTest user.
 
-Set MG_TEST_SIGNED_UPGRADE=1 in the guest. For the latest release (0.1.20) set
-paths MG_SETUP_0118, MG_UPDATE_0118_TO_0120 and MG_SETUP_0120.
+Set MG_TEST_SIGNED_UPGRADE=1 in the guest. For the latest release (0.1.21) set
+paths MG_SETUP_0120, MG_UPDATE_0120_TO_0121 and MG_SETUP_0121.
 For older MG_TEST_SIGNED_TARGET values use the matching base and target pair in
 _BASES / _TARGETS (for example 0.1.16 via MG_SETUP_0114, MG_UPDATE_0114_TO_0115,
 MG_UPDATE_0115_TO_0116, MG_SETUP_0116; or 0.1.10..0.1.13 via MG_SETUP_019).
@@ -20,7 +20,7 @@ import sys
 import pytest
 
 
-DEFAULT_TARGET = "0.1.20"
+DEFAULT_TARGET = "0.1.21"
 ALLOWED_VM_MODELS = frozenset({
     ("Microsoft Corporation", "Virtual Machine"),
     ("innotek GmbH", "VirtualBox"),
@@ -40,8 +40,13 @@ _BASES = {
     "0.1.15": ("MG_UPDATE_0114_TO_0115", "98875f8a0962ba4535e995761545428c092defefa396b0107a586b1f3ad479d3"),
     "0.1.17": ("MG_SETUP_0117", "e38dbad6ae696b605d7a2efde4f39196bc522f6f7cbec5094393500e6e2e7411"),
     "0.1.18": ("MG_SETUP_0118", "a8eaf1a4f7d68ea067958eccf8f5ed997c273122d9fa0e8167d74393e5ec77db"),
+    "0.1.20": ("MG_SETUP_0120", "128eb999f1830813cd613dd2477996e5d4ddc0a2b3bc01e69731d7ae646cc375"),
 }
 _TARGETS = {
+    "0.1.21": (
+        ("MG_UPDATE_0120_TO_0121", "140ae79bb8f910c6048544c0c24cbd3643f432e4bac79fee2f418ad65e3986a7"),
+        ("MG_SETUP_0121", "af46e0a97f32791f4e95a56b2aff4b9e5e57f6a6e8ef155d8b8218afc4f58c6a"),
+    ),
     "0.1.20": (
         ("MG_UPDATE_0118_TO_0120", "55bab88d893e03c7eb194a8e6e98e33fc4dfa02abce076a30fbd0bfab5182f7f"),
         ("MG_SETUP_0120", "128eb999f1830813cd613dd2477996e5d4ddc0a2b3bc01e69731d7ae646cc375"),
@@ -84,6 +89,7 @@ _PREREQUISITE_CHAINS = {
     "0.1.18": ("0.1.17",),
     "0.1.19": ("0.1.18",),
     "0.1.20": ("0.1.18",),
+    "0.1.21": ("0.1.20",),
 }
 
 

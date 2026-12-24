@@ -1244,6 +1244,7 @@ class MajestyGuardDaemon:
                 if getattr(self, "_standby", None) is not None:
                     self._standby.resumed(time.monotonic())
             self._break_owner_consensus()
+            FaceState.clear()  # recognition from before the sleep grants nothing after it
             if self.state in (State.SOFT_LOCK, State.SOCIAL_LOCK) and self._soft_lock_verify_until:
                 self._finish_verification_timing("power_interrupted")
                 self._soft_lock_verify_until = self._soft_lock_verification_started_at = 0.

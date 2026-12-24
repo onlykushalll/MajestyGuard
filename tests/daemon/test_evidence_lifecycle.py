@@ -14,6 +14,7 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 
+from companion_ipc import FaceState
 from daemon import main as daemon_main
 from daemon.main import MajestyGuardDaemon, State
 from face_engine import BuffaloModels, FaceEngine
@@ -205,6 +206,16 @@ def test_sleep_and_resume_start_a_new_run(daemon, rig):
 
     assert not accepted(daemon)
     assert daemon.face_eng._consecutive_matches == 0
+
+
+def test_sleep_withdraws_the_recognition_grant(daemon, monkeypatch):
+    monkeypatch.setattr(daemon_main, "FaceState", FaceState)
+    FaceState.set_recognized(liveness_score=LIVE)
+
+    daemon._handle_session_event(SessionEvent.SYSTEM_SUSPEND)
+    daemon._handle_session_event(SessionEvent.SYSTEM_RESUME)
+
+    assert FaceState.is_authorized() == (False, "face-not-recognized")
 
 
 def test_reopened_camera_does_not_inherit_the_liveness_window(daemon, rig):

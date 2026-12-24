@@ -1970,15 +1970,22 @@ class FaceEngine:
             self._owner_kalman.reset()
         self._liveness.reset_session()
 
+    def break_consensus(self) -> None:
+        """Samples separated by a gap are not consecutive evidence.
+
+        Only the run counters restart. The liveness window and the anti-replay
+        evidence span a whole attempt (see reset_liveness).
+        """
+        self._consecutive_matches = self._consecutive_liveness = 0
+        self._reset_adaptive_streak()
+
     def reset_liveness(self) -> None:
-        """Reset temporal liveness scoring buffers for a fresh deliberate
-        verification attempt. Currently only called by the soft-lock
-        "Verify Now" burst-retry path, not enrollment (enrollment calls
-        LivenessDetector.reset_session() directly) -- the previous
-        docstring here claiming otherwise was stale. Deliberately
-        preserves anti-replay evidence rather than doing a full
-        reset_session(): see LivenessDetector.reset_temporal_buffers()
-        for why that distinction matters for this specific caller."""
+        """Forget temporal evidence before samples that do not continue the last ones:
+        a new verification, a newly opened camera or a face that stayed away.
+
+        Enrollment does not use this (it calls LivenessDetector.reset_session()).
+        Deliberately preserves anti-replay evidence rather than doing a full
+        reset_session(): see LivenessDetector.reset_temporal_buffers()."""
         self._reset_adaptive_streak()
         self._break_match_streak()
         self._liveness.reset_temporal_buffers()

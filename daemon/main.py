@@ -1017,6 +1017,9 @@ class MajestyGuardDaemon:
                         width = cap.get(cv2.CAP_PROP_FRAME_WIDTH)
                         height = cap.get(cv2.CAP_PROP_FRAME_HEIGHT)
                         fps = cap.get(cv2.CAP_PROP_FPS)
+                        # Another attempt, sleep, a session change or a reconnect separates this
+                        # capture from the last one, so nothing seen before it may count.
+                        self._engine_evidence("reset_liveness")
                         with gate.lock:
                             if not superseded():
                                 self._adopt_camera(cap, backend)
@@ -1149,6 +1152,7 @@ class MajestyGuardDaemon:
             return False
         if self._state_gate().is_stale(token, self._pending_session_count()):
             log.info("Dropping stale frame result (state changed or urgent request pending)")
+            self._break_owner_consensus()  # a result nobody applied is not evidence either
             return True
         return False
 
@@ -2144,6 +2148,12 @@ class MajestyGuardDaemon:
         self._soft_lock_owner_candidate_frames = 0
         self._soft_lock_fast_pass_frames = 0
         self._solo_confirmed_frames = 0
+        self._engine_evidence("break_consensus")
+
+    def _engine_evidence(self, action: str) -> None:
+        """The engine keeps its own evidence; a no-op before there is an engine."""
+        if call := getattr(getattr(self, "face_eng", None), action, None):
+            call()
 
     def _handle_camera_read_failure(self) -> None:
         self._break_owner_consensus()

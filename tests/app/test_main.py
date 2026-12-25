@@ -162,4 +162,5 @@ def test_dead_worker_record_does_not_block_foreground(tmp_path, monkeypatch):
     (tmp_path / "lock_state.txt").write_text("LOCKED", encoding="ascii")
     (tmp_path / "daemon.proc").write_text("304:654", encoding="ascii")
     monkeypatch.setattr(process_identity, "classify", lambda *a, **kw: process_identity.STALE)
+    monkeypatch.setattr("app.runtime._overlay_present", lambda: False)
     assert not activation.foreground_blocked(tmp_path, tmp_path / "settings.json")

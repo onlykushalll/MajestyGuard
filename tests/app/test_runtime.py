@@ -13,6 +13,12 @@ from app.runtime import RuntimeStatus, Supervisor
 from app import runtime as runtime_module
 
 
+@pytest.fixture(autouse=True)
+def _no_live_overlay_mutex(monkeypatch):
+    """Keep synthetic Supervisor tests isolated from a live MajestyGuardUI mutex."""
+    monkeypatch.setattr(runtime_module, "_overlay_present", lambda: False)
+
+
 _fake_workers = WeakValueDictionary()
 
 

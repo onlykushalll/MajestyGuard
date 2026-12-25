@@ -194,6 +194,22 @@ def test_late_backdrop_fades_without_exposing_the_desktop(overlay, monkeypatch):
     assert pixels[0] > pixels[1] > pixels[2]
 
 
+def test_manual_lock_entrance_animates_luminous_veil_and_settles_opaque(overlay, monkeypatch):
+    overlay._fade.stop()
+    overlay._opacity_value = 1.0
+    overlay._reduce_motion = False
+    overlay._manual_intro_at = 500.0
+    frames = []
+    for when in (500.04, 500.24, 500.60):
+        monkeypatch.setattr(soft_lock.time, "monotonic", lambda t=when: t)
+        img = overlay.grab().toImage()
+        assert img.pixelColor(1, 1).alpha() == 255
+        frames.append(img)
+    assert frames[0] != frames[1]
+    assert frames[1] != frames[2]
+    assert overlay._manual_intro_at is None
+
+
 def test_paint_works_with_and_without_glass(overlay):
     from PyQt6.QtGui import QPixmap
 

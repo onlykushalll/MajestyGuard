@@ -907,7 +907,7 @@ class SoftLockOverlay(QWidget):
         self._timer.timeout.connect(self._tick)
 
         self._fade = QPropertyAnimation(self, b"overlayOpacity", self)
-        self._fade.setDuration(90 if self._reduce_motion else 180)
+        self._fade.setDuration(90 if self._reduce_motion else 260)
         self._fade.setEasingCurve(QEasingCurve.Type.OutCubic)
 
         self._dissolve_anim = QPropertyAnimation(self, b"overlayOpacity", self)
@@ -1238,9 +1238,8 @@ class SoftLockOverlay(QWidget):
         self._background = QPixmap.fromImage(image)
         if not self._reduce_motion:
             ready = time.monotonic()
-            # Let the dot resolve first. Late renders still blend in instead
-            # of flashing from a flat surface to a full-strength backdrop.
-            self._backdrop_start = (max(ready, self._manual_intro_at + .22)
+            # Smoothly blend the rendered glass right behind the entrance sweep.
+            self._backdrop_start = (max(ready, self._manual_intro_at + .06)
                                     if self._manual_intro_at is not None else ready)
         self.update()
 
@@ -1430,10 +1429,10 @@ class SoftLockOverlay(QWidget):
             # net so nothing can stay stale.
             self._tick_count += 1
             if self._backdrop_start is not None:
-                if now - self._backdrop_start >= .32:
+                if now - self._backdrop_start >= .38:
                     self._backdrop_start = None
                 self.update()
-            elif self._tick_count % 30 == 0 or self._opacity_value < 1.0:
+            elif self._manual_intro_at is not None or self._tick_count % 30 == 0 or self._opacity_value < 1.0:
                 self.update()
             else:
                 self.update(self._dynamic_region())
@@ -1539,7 +1538,7 @@ class SoftLockOverlay(QWidget):
         # desktop; the authenticated dissolve still uses true transparency.
         mix = 1.
         if self._backdrop_start is not None:
-            u = min(1., max(0., (time.monotonic() - self._backdrop_start) / .32))
+            u = min(1., max(0., (time.monotonic() - self._backdrop_start) / .38))
             mix = u*u*(3. - 2.*u)
         locked = self._state.name in _LOCK_NAMES
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
@@ -1553,16 +1552,48 @@ class SoftLockOverlay(QWidget):
             painter.setOpacity(self._opacity_value * (mix if locked else 1.))
             painter.drawPixmap(self.rect(), self._background)
 
+        intro_age = None
+        if self._manual_intro_at is not None and not self._reduce_motion:
+            intro_age = max(0., time.monotonic() - self._manual_intro_at)
+            # Luminous veil sweep expanding over the opaque backdrop (never reveals desktop).
+            if intro_age < 0.56:
+                p = intro_age / 0.56
+                ep = 1. - (1. - p) ** 3
+                hud = self._hud_rect()
+                center = QPointF(hud.center().x(), hud.center().y())
+                span = max(hud.width(), hud.height())
+                radius = span * (0.16 + 0.88 * ep)
+                bloom = QRadialGradient(center, radius)
+                ring_alpha = int(115 * (1. - ep) ** 1.35)
+                core_alpha = int(72 * (1. - ep))
+                bloom.setColorAt(0.0, QColor(255, 255, 255, core_alpha))
+                bloom.setColorAt(0.58, self._accent(ring_alpha))
+                bloom.setColorAt(0.84, QColor(255, 255, 255, ring_alpha // 2))
+                bloom.setColorAt(1.0, QColor(255, 255, 255, 0))
+                painter.save()
+                painter.setOpacity(1.0)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(bloom)
+                painter.drawRect(self.rect())
+                painter.restore()
+
         painter.setOpacity(self._opacity_value)
-        if self._manual_intro_at is not None:
-            age = time.monotonic() - self._manual_intro_at
-            t = min(1., max(0., (age - .52) / .32))
-            painter.setOpacity(painter.opacity() * t*t*(3. - 2.*t))
-            if t >= 1.:
+        hud_shift = 0.0
+        if intro_age is not None:
+            t = min(1., max(0., (intro_age - .12) / .32))
+            eased = 1. - (1. - t) ** 3
+            painter.setOpacity(painter.opacity() * eased)
+            hud_shift = 18.0 * (1. - eased)
+            if intro_age >= 0.56 and t >= 1.:
                 self._manual_intro_at = None
+        if hud_shift:
+            painter.save()
+            painter.translate(0.0, hud_shift)
         self._paint_clock(painter)
         self._paint_corner_status(painter)
         self._paint_brand_signature(painter)
+        if hud_shift:
+            painter.restore()
         painter.end()
 
     # ------------------------------------------------------------------ layout

@@ -295,3 +295,17 @@ def test_pnputil_never_returns_stopped_or_disabled_cameras(monkeypatch):
     monkeypatch.setattr(subprocess, "run", get_mock_run(pnputil_output=pnputil_out))
     assert detector._enumerate_pnputil_cameras_uncached() == []
 
+
+
+@pytest.fixture(autouse=True)
+def _no_live_directshow(monkeypatch):
+    """Keep these tests independent of the cameras on the machine running them."""
+    monkeypatch.setattr("dshow_devices.directshow_cameras", lambda: None)
+
+
+def test_directshow_entry_without_hardware_path_is_blocked(monkeypatch):
+    devices = [("Webcam", "\\\\?\\usb#vid_0c45#x"), ("OBS Virtual Camera", ""),
+               ("Other", "\\\\?\\swd#vcamdevapi#x"), ("Driver cam", "\\\\?\\root#camera#0")]
+    monkeypatch.setattr("dshow_devices.directshow_cameras", lambda: devices)
+    detector = VirtualCameraDetector()
+    assert [detector._directshow_software_camera(i) for i in range(5)] == [False, True, True, True, False]

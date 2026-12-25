@@ -32,6 +32,7 @@ import logging
 import subprocess
 import winreg
 from windows_tools import system_tool
+import dshow_devices
 from typing import Optional
 
 logger = logging.getLogger("MajestyGuard.VirtualCameraDetector")
@@ -223,8 +224,23 @@ class VirtualCameraDetector:
         with self._lock:
             self._cache.clear()
 
+    def _directshow_software_camera(self, camera_index: int) -> bool:
+        """True when OpenCV's DirectShow device at this index is not on a bus."""
+        devices = dshow_devices.directshow_cameras()
+        if not devices or not 0 <= camera_index < len(devices):
+            return False  # unknown: the checks below still apply
+        name, path = devices[camera_index]
+        if dshow_devices.is_hardware_path(path):
+            return False
+        logger.warning("DirectShow camera %d has no hardware path: %s", camera_index, name or "<unnamed>")
+        return True
+
     def _detect(self, camera_index: int) -> bool:
         """Run all detection methods. Return True if ANY method flags virtual."""
+
+        # OpenCV's indexes follow the DirectShow list, not PnP order.
+        if self._directshow_software_camera(camera_index):
+            return True
 
         # Method 1: Device name check via DirectShow / WMI (resolve name first
         # so CLSID check can cross-reference the active camera, not system-wide)

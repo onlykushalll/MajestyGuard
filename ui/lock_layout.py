@@ -155,6 +155,7 @@ def message_for(state_name: str, detail: str = "", tab_armed: bool = False) -> t
             "Check lighting": "Try more even light on your face",
             "Turn slightly": "Turn your head slightly while staying in view",
             "Waiting for video": "Waiting for a fresh camera image",
+            "Camera not trusted": "This camera could not be verified. Press TAB twice for Windows",
         }
         if detail in guide:
             return "Verifying", guide[detail]

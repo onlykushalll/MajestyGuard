@@ -591,6 +591,10 @@ def main(argv: Optional[list[str]] = None) -> int:
             if stop.is_set():
                 window.result_signal.emit(False, "Enrollment canceled. Nothing was saved.")
                 return
+            from virtual_camera_detector import is_virtual_camera
+            if is_virtual_camera(args.camera):
+                window.result_signal.emit(False, "This camera looks virtual or could not be verified. Nothing was saved.")
+                return
             cap = open_enrollment_camera(cv2, args.camera, stop)
             if cap is None:
                 window.result_signal.emit(False, "Setup cancelled. Nothing was saved." if stop.is_set() else

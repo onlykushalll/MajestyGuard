@@ -2566,6 +2566,11 @@ class MajestyGuardDaemon:
             self._on_verify_inconclusive("repeated_frames")
             return
 
+        if getattr(result, "virtual_camera_detected", False):
+            self._break_owner_consensus()
+            self._show_verify_hint("Camera not trusted")
+            return
+
         if result.face_count != 1 or getattr(result, "raw_face_count", 0) != 1:
             self._absent_frames += 1
             self._break_owner_consensus()
@@ -2687,7 +2692,7 @@ class MajestyGuardDaemon:
         # Only guidance is debounced. A decision, a group, or a safety hold
         # always replaces it immediately, without waiting for another frame.
         current = getattr(self, "_verify_hint", "")
-        urgent = hint in {"Turn slightly", "Waiting for video"}
+        urgent = hint in {"Turn slightly", "Waiting for video", "Camera not trusted"}
         if not urgent and current and hint != current and hint != getattr(self, "_pending_hint", ""):
             self._pending_hint = hint
         else:

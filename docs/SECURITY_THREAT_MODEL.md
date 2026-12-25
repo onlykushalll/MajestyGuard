@@ -1,6 +1,6 @@
 # Security Threat Model
 
-**Scope reviewed:** November 29, 2026. This is a high-level description of the active Python/PyQt6 desktop product, not a certification or proof of resistance. Source code and live Windows behavior may differ; re-review this document when security-sensitive code changes.
+**Scope reviewed:** December 25, 2026 (`0.1.22`, `ae1cbc4`). This is a high-level description of the active Python/PyQt6 desktop product, not a certification or proof of resistance. Source code and live Windows behavior may differ; re-review this document when security-sensitive code changes.
 
 ## Intended Protection
 
@@ -20,11 +20,13 @@ The overlay is **not** Windows Secure Desktop and cannot guarantee protection ag
 | Threat | Intended mitigation | Remaining limit |
 |---|---|---|
 | Casual walk-up use after an inactivity check | Recognition/liveness policy and a full-screen overlay | User-space UI is bypassable; no Secure Desktop guarantee |
-| Another person or presentation attack | Face matching and multiple liveness signals | Physical stranger and spoof coverage is not established by unit tests; false accepts remain possible |
-| Malformed, stale, or unauthorized local IPC | Named-pipe ACLs and client validation in the daemon | Same-user malware or an administrator can still interfere with a user-session app |
-| Local disk access to enrollment | Windows DPAPI for the gallery | Metadata/logs differ; DPAPI does not defend against same-user malware or a running-process memory dump |
-| Camera/device/runtime failure | Status reporting and recovery through Windows | Failure may prevent verification; preserve a normal Windows sign-in method |
-| Installer or model tampering | Package/model integrity checks and code-signing roadmap | The project has no publicly trusted publisher certificate; a local self-issued signature is not public trust |
+| Another person or presentation attack | Face matching, 12-layer liveness, `onnx_score <= 0.01` hard veto on both `score_fast` and `score_full`, session replay taint | `onnx_score` in `(0.01, 0.30)` can still be outweighed by heuristics; physical stranger and spoof coverage is unverified and excluded for `0.1.22` |
+| Virtual / injected camera feed | DirectShow moniker enumeration (`daemon/dshow_devices.py`) requiring `@device:pnp:` + hardware path, gated `CAP_MSMF`/`BACKEND_ANY` fallback, `pnputil` `Started`-only check, and enrollment camera gate | Kernel drivers impersonating USB hardware paths or same-user driver tampering remain outside user-space scope |
+| Malformed, stale, or unauthorized local IPC | Named-pipe ACLs, client PID + creation-time validation, `ShutdownServer` exception guard, and `PipeReader` `(generation, seq)` ordering | Same-user malware or an administrator can still interfere with a user-session app |
+| Local disk access to enrollment | Windows DPAPI for the gallery, `fsync` before `os.replace` on gallery/metadata/backups/rollback/`enroll_result.json`, future clock-skew rejection | Metadata/logs differ; DPAPI does not defend against same-user malware writing its own encrypted gallery or a process memory dump |
+| Writable dev-checkout hijack | `C:\tmp` fallbacks removed from `_resolve_dpapi_helper_path()` and `scripts/run_*.bat`; `Install.ps1` / `run_phase3_admin.ps1` block `C:\tmp` | Running/building directly from `C:\tmp\MajestyGuard` still exposes Modify ACLs (`Authenticated Users` / `CodexSandboxUsers`) until migrated under `%USERPROFILE%\dev\MajestyGuard` |
+| Camera/device/runtime failure | Status reporting, `"Camera not trusted"` overlay guidance, `Local\MajestyGuardUI` recovery mutex, and Windows sign-in fallback | Failure may prevent verification; preserve a normal Windows sign-in method |
+| Installer or model tampering | Package/model SHA-256 checks, `reuse.sha256` manifest on incremental updates, and local Authenticode signing | The project has no publicly trusted publisher certificate; a local self-issued signature (`CN=MajestyGuard`) is not public trust |
 
 ## Safe Operation
 
@@ -36,4 +38,4 @@ The overlay is **not** Windows Secure Desktop and cannot guarantee protection ag
 
 ## Implementation References
 
-The active pipe names are declared in `ui/states.py` and `daemon/cmd_server.py` (`MajestyGuard_UI` and `MajestyGuard_CMD`). Review access-control and message handling in `daemon/` and `ui/` whenever those files change. This document intentionally avoids treating implementation comments or tests as proof of the full Windows security boundary.
+The active pipe names are declared in `ui/states.py` and `daemon/cmd_server.py` (`MajestyGuard_UI` and `MajestyGuard_CMD`), with control shutdown/lock requests handled by `app/shutdown_channel.py`. DirectShow PnP verification lives in `daemon/dshow_devices.py` and `daemon/virtual_camera_detector.py`; enrollment durability and reset authorization live in `daemon/enrollment_commit.py` and `daemon/enrollment_gate.py`. Note that `app/control_center.py` gates Pause/Stop/Quit/re-enrollment with the local Action PIN when configured, while settings changes (e.g., idle timeout / lock destination) currently do not prompt separately (pending owner policy decision). Review access-control and message handling in `app/`, `daemon/`, and `ui/` whenever those files change. This document intentionally avoids treating implementation comments or tests as proof of the full Windows security boundary.

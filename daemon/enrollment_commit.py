@@ -146,6 +146,14 @@ def _validate(arr: np.ndarray, *, expected_dim: int = EXPECTED_EMBEDDING_DIM) ->
     return ""
 
 
+def _write_durable(path: Path, data: bytes) -> None:
+    """A rename can reach the disk before the bytes it names, so flush the bytes first."""
+    with open(path, "wb") as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
 def backup_existing(paths: list[Path], *, protect: Callable[[bytes, str], bytes],
                     is_protected: Callable[[bytes], bool]) -> dict[Path, Path]:
     backups: dict[Path, Path] = {}
@@ -228,7 +236,7 @@ def commit_gallery(
                     if not allow_plaintext:
                         return CommitOutcome(False, f"encryption_failed:{exc}", backups=backups)
                     payload = raw
-                tmp_gallery.write_bytes(payload)
+                _write_durable(tmp_gallery, payload)
                 # Only a successful *same-owner* replacement can authorize the
                 # exact preceding backup. Start over must break this lineage.
                 protected_meta = dict(metadata)
@@ -236,7 +244,7 @@ def commit_gallery(
                 if pre_commit_check is not None and continuity_required() and gallery_path in backups:
                     protected_meta["recovery_sha256"] = hashlib.sha256(backups[gallery_path].read_bytes()).hexdigest()
                 meta_bytes = json.dumps(protected_meta, indent=2).encode("utf-8")
-                tmp_meta.write_bytes(protect(meta_bytes, META_DESCRIPTION))
+                _write_durable(tmp_meta, protect(meta_bytes, META_DESCRIPTION))
 
                 # Stage both encrypted files before either live path changes.
                 # A failed replace leaves its own destination untouched.

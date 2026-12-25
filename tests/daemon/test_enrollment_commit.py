@@ -154,6 +154,16 @@ def test_metadata_write_failure_never_replaces_either_file(paths, monkeypatch):
     assert not list(paths[0].parent.glob("*.tmp"))
 
 
+def test_both_files_are_flushed_before_either_replaces_a_live_one(paths, monkeypatch):
+    events = []
+    real_fsync, real_replace = ecm.os.fsync, ecm.os.replace
+    monkeypatch.setattr(ecm.os, "fsync", lambda fd: (events.append("flush"), real_fsync(fd))[1])
+    monkeypatch.setattr(ecm.os, "replace",
+                        lambda src, dst: (events.append("publish"), real_replace(src, dst))[1])
+    assert commit(make_result(), paths).ok
+    assert events == ["flush", "flush", "publish", "publish"]
+
+
 def test_first_enrollment_failure_leaves_no_partial_files(paths):
     def flaky(data, description):
         if description == ecm.META_DESCRIPTION:

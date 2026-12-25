@@ -436,6 +436,10 @@ class CoverageCollector:
             return "detection"
         if not c.min_quality <= obs.quality <= 1.0:
             return obs.quality_hint or "quality"
+        # The runner does not run recognition on a failed liveness check, so this comes first;
+        # otherwise every such frame is reported as a missing embedding ("hold still").
+        if obs.live_score is None or not c.liveness_threshold <= obs.live_score <= 1.0:
+            return "liveness"
         emb = obs.embedding
         ref = self._cal[0].embedding if self._cal else self._base_emb
         if (not isinstance(emb, np.ndarray) or emb.ndim != 1 or not emb.size
@@ -445,8 +449,6 @@ class CoverageCollector:
         norm = float(np.linalg.norm(emb))
         if not math.isfinite(norm) or norm < 1e-8:
             return "no_embedding"
-        if obs.live_score is None or not c.liveness_threshold <= obs.live_score <= 1.0:
-            return "liveness"
         return ""
 
     # ---- calibration -----------------------------------------------------

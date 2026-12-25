@@ -672,3 +672,94 @@ def test_build_analyzer_requires_models_for_both_packs(monkeypatch):
 
     assert len(calls) == 2
     assert all(kw.get("require_models") is True for _, kw in calls)
+
+
+# ---- what the person is told ----------------------------------------------
+
+
+def test_liveness_rejection_is_reported_as_liveness_not_focus():
+    an, _ = make_analyzer([good_face()], live=0.5)
+    collector = ec.CoverageCollector(ec.CoverageConfig.guided_webcam())
+    assert collector.feed(an.observe(FRAME(), 1.0, 1)).reason == "liveness"
+
+
+def scanned_collector():
+    collector = ec.CoverageCollector()
+    session(FakeCap(), ScriptedAnalyzer(collector), collector)
+    return collector
+
+
+def test_save_refused_before_writing_does_not_claim_a_restore_failed(tmp_path):
+    def no_dpapi(data, description):
+        raise RuntimeError("no dpapi")
+
+    res = run.finish(
+        scanned_collector(), dry_run=False, gallery_path=tmp_path / "g.npy", meta_path=tmp_path / "m.json",
+        commit=lambda r, c, **kw: ecm.commit_result(r, c, protect=no_dpapi,
+                                                    is_protected=fake_is_protected, **kw),
+    )
+    assert not res.ok and "encryption_failed" in res.message
+    assert "Restoring" not in res.message
+
+
+@pytest.mark.parametrize("failure", ["scan", "save"])
+def test_failed_attempt_replaces_the_previous_saved_result(tmp_path, failure):
+    import enrollment_gate as gate
+
+    (tmp_path / "g.npy").write_bytes(b"previous profile")
+    gate.write_result(tmp_path, "ok", "24 templates")
+    collector = ec.CoverageCollector() if failure == "scan" else scanned_collector()
+    res = run.finish(
+        collector, dry_run=False, gallery_path=tmp_path / "g.npy", meta_path=tmp_path / "m.json",
+        commit=lambda r, c, **kw: ecm.CommitOutcome(False, "write_failed:disk", rolled_back=True),
+    )
+    assert not res.ok
+    assert gate.read_result(tmp_path)["outcome"] == "failed"
+
+
+def test_first_time_failure_does_not_claim_a_profile_was_kept(tmp_path):
+    import enrollment_gate as gate
+
+    gate.write_result(tmp_path, "ok", "24 templates")          # stale: that profile is gone
+    res = run.finish(ec.CoverageCollector(), dry_run=False, gallery_path=tmp_path / "g.npy",
+                     meta_path=tmp_path / "m.json")
+    assert not res.ok
+    assert gate.read_result(tmp_path) is None
+
+
+def test_dry_run_leaves_the_previous_result_alone(tmp_path):
+    import enrollment_gate as gate
+
+    gate.write_result(tmp_path, "ok", "24 templates")
+    run.finish(ec.CoverageCollector(), dry_run=True, gallery_path=tmp_path / "g.npy",
+               meta_path=tmp_path / "m.json")
+    assert gate.read_result(tmp_path)["outcome"] == "ok"
+
+
+@pytest.mark.parametrize("failure", ["no_camera", "camera", "deadline"])
+def test_capture_failure_replaces_the_previous_saved_result(tmp_path, monkeypatch, failure):
+    import threading
+    import enrollment_gate as gate
+
+    finished = threading.Event()
+    signal = SimpleNamespace(emit=lambda *_: None, connect=lambda *_: None)
+    label = SimpleNamespace(setText=lambda *_: None)
+    window = SimpleNamespace(
+        set_loading=lambda *_: None, show=lambda: None, title=label, hint=label,
+        cancel_requested=signal, save_requested=signal, preview_signal=signal, feedback_signal=signal,
+        result_signal=SimpleNamespace(emit=lambda *_: finished.set()))
+    app = SimpleNamespace(exec=lambda: finished.wait(10))
+    monkeypatch.setitem(sys.modules, "PyQt6.QtWidgets",
+                        SimpleNamespace(QApplication=SimpleNamespace(instance=lambda: app)))
+    monkeypatch.setattr(run, "_load_window", lambda: lambda: window)
+    monkeypatch.setattr(run, "_build_analyzer", lambda config: (None, None))
+    cap = None if failure == "no_camera" else SimpleNamespace(release=lambda: None)
+    monkeypatch.setattr(run, "open_enrollment_camera", lambda *_: cap)
+    monkeypatch.setattr(run, "run_session", lambda *_a, **_kw: run.SessionOutcome(failure))
+    (tmp_path / "g.npy").write_bytes(b"previous profile")
+    gate.write_result(tmp_path, "ok", "24 templates")
+
+    run.main(["--gallery", str(tmp_path / "g.npy"), "--meta", str(tmp_path / "m.json")])
+
+    assert finished.is_set()
+    assert gate.read_result(tmp_path)["outcome"] == "failed"

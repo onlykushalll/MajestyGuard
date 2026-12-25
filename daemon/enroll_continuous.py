@@ -374,6 +374,20 @@ def _check_owner_continuity(result: Any, gallery_path: Path, *, final: bool = Tr
     return FinishResult(False, message)
 
 
+def _record_failure(gallery_path: Path) -> None:
+    """Replace an earlier attempt's result so the Control Center cannot still report it."""
+    import enrollment_gate as gate
+
+    gallery_path = Path(gallery_path)
+    if gallery_path.is_file():
+        gate.write_result(gallery_path.parent, "failed")
+        return
+    try:        # "failed" reads as "your previous profile was kept", and there is none
+        (gallery_path.parent / gate.RESULT_FILE).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def finish(
     collector: CoverageCollector,
     *,
@@ -386,6 +400,8 @@ def finish(
     result = collector.finalize()
     try:
         if not result.ok:
+            if not dry_run:
+                _record_failure(gallery_path)
             return FinishResult(False, _FAIL_COPY.get(result.reason, result.reason) + " Nothing was saved.")
         if dry_run:
             return FinishResult(True, f"Dry run: {len(result.selected)} templates validated; nothing was saved.",
@@ -412,7 +428,11 @@ def finish(
         if continuity_refusal:
             return continuity_refusal[0]
         if not outcome.ok:
-            tail = "" if getattr(outcome, "rolled_back", True) else " Restoring the previous gallery failed."
+            # Only a failed write can have touched the live files. Earlier refusals restore nothing.
+            unrestored = outcome.error.startswith("write_failed") and not getattr(outcome, "rolled_back", True)
+            if not unrestored:          # the stored result says the previous profile was kept
+                _record_failure(gallery_path)
+            tail = " Restoring the previous gallery failed." if unrestored else ""
             return FinishResult(False, f"Could not save the gallery ({outcome.error}).{tail}")
         return FinishResult(True, f"{len(result.selected)} templates saved.", len(result.selected))
     finally:
@@ -597,6 +617,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                 return
             cap = open_enrollment_camera(cv2, args.camera, stop)
             if cap is None:
+                if not stop.is_set() and not args.dry_run:
+                    _record_failure(args.gallery)
                 window.result_signal.emit(False, "Setup cancelled. Nothing was saved." if stop.is_set() else
                                           "No camera frames. Close other camera apps or check Windows camera access, then try again.")
                 return
@@ -649,11 +671,13 @@ def main(argv: Optional[list[str]] = None) -> int:
                     "deadline": "Enrollment timed out. Nothing was saved.",
                     "camera": "The camera stopped responding. Close other camera apps and try again.",
                 }[outcome.reason]
+                if outcome.reason != "cancelled" and not args.dry_run:
+                    _record_failure(args.gallery)
                 window.result_signal.emit(False, copy)
         except Exception as exc:  # keep the window honest instead of dying silently
             log.exception("Enrollment failed")
             if not args.dry_run:
-                gate.write_result(args.gallery.parent, "failed")
+                _record_failure(args.gallery)
             collector.discard()
             window.result_signal.emit(False, f"Enrollment failed: {exc}. Nothing was saved.")
         finally:

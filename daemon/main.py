@@ -31,6 +31,7 @@ if __name__ == "__main__" and "--enroll" not in sys.argv and "--self-test" not i
     model_prehash.start(resolve_resource_dir("models_insightface"), resolve_resource_dir("models"))
 
 import cv2
+import dshow_devices
 import numpy as np
 import io
 
@@ -873,6 +874,9 @@ class MajestyGuardDaemon:
 
     @staticmethod
     def _new_capture(backend: str):
+        # The camera identity check follows DirectShow numbering.
+        if backend != BACKEND_DSHOW and not dshow_devices.media_foundation_indexes_are_safe():
+            return cv2.VideoCapture()  # stays closed; counts as a failed open
         if backend == BACKEND_ANY:
             return cv2.VideoCapture(CAMERA_INDEX)
         constant = cv2.CAP_DSHOW if backend == BACKEND_DSHOW else getattr(cv2, "CAP_MSMF", 1400)

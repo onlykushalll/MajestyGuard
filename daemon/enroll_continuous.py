@@ -485,9 +485,13 @@ def _load_window():
 
 def open_enrollment_camera(cv2, index, stop):
     """A backend must actually deliver a valid frame before we start the scan."""
+    import dshow_devices
+
     for backend in (cv2.CAP_DSHOW, cv2.CAP_MSMF):
         if stop.is_set():
             return None
+        if backend != cv2.CAP_DSHOW and not dshow_devices.media_foundation_indexes_are_safe():
+            continue  # its numbering could reach a camera nobody checked
         cap = None
         accepted = False
         try:
@@ -613,6 +617,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                 return
             from virtual_camera_detector import is_virtual_camera
             if is_virtual_camera(args.camera):
+                if not args.dry_run:
+                    _record_failure(args.gallery)
                 window.result_signal.emit(False, "This camera looks virtual or could not be verified. Nothing was saved.")
                 return
             cap = open_enrollment_camera(cv2, args.camera, stop)

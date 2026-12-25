@@ -736,7 +736,7 @@ def test_dry_run_leaves_the_previous_result_alone(tmp_path):
     assert gate.read_result(tmp_path)["outcome"] == "ok"
 
 
-@pytest.mark.parametrize("failure", ["no_camera", "camera", "deadline"])
+@pytest.mark.parametrize("failure", ["no_camera", "camera", "deadline", "virtual"])
 def test_capture_failure_replaces_the_previous_saved_result(tmp_path, monkeypatch, failure):
     import threading
     import enrollment_gate as gate
@@ -756,6 +756,8 @@ def test_capture_failure_replaces_the_previous_saved_result(tmp_path, monkeypatc
     cap = None if failure == "no_camera" else SimpleNamespace(release=lambda: None)
     monkeypatch.setattr(run, "open_enrollment_camera", lambda *_: cap)
     monkeypatch.setattr(run, "run_session", lambda *_a, **_kw: run.SessionOutcome(failure))
+    # Never query the machine's real cameras from a test.
+    monkeypatch.setattr("virtual_camera_detector.is_virtual_camera", lambda _index: failure == "virtual")
     (tmp_path / "g.npy").write_bytes(b"previous profile")
     gate.write_result(tmp_path, "ok", "24 templates")
 

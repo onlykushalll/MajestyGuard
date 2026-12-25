@@ -61,6 +61,30 @@ def _read(bag, name: str, oleaut32) -> str:
         oleaut32.VariantClear(ctypes.byref(value))
 
 
+def _display_name(moniker, ole32) -> str:
+    """The system's own name for a moniker; unlike DevicePath, a filter cannot set it."""
+    context, text = ctypes.c_void_p(), ctypes.c_void_p()
+    if ole32.CreateBindCtx(0, ctypes.byref(context)) != 0:
+        return ""
+    try:
+        # IMoniker::GetDisplayName is vtable slot 20.
+        if _call(moniker, 20, (ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)),
+                 context, None, ctypes.byref(text)) != 0 or not text.value:
+            return ""
+        return ctypes.wstring_at(text.value)
+    finally:
+        if text.value:
+            ole32.CoTaskMemFree(text)
+        _release(context)
+
+
+def media_foundation_indexes_are_safe() -> bool:
+    """Media Foundation numbers cameras differently from DirectShow, so open through
+    it only when DirectShow sees at least one camera and no Plug and Play camera is software."""
+    devices = directshow_cameras()
+    return bool(devices) and all(not path or is_hardware_path(path) for _name, path in devices)
+
+
 def directshow_cameras() -> Optional[List[Tuple[str, str]]]:
     """[(friendly name, device path or "")], or None when the list is unavailable."""
     try:
@@ -74,6 +98,10 @@ def directshow_cameras() -> Optional[List[Tuple[str, str]]]:
         ole32.CoCreateInstance.restype = ctypes.c_long
         ole32.CoUninitialize.argtypes = ()
         ole32.CoUninitialize.restype = None
+        ole32.CreateBindCtx.argtypes = (wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p))
+        ole32.CreateBindCtx.restype = ctypes.c_long
+        ole32.CoTaskMemFree.argtypes = (ctypes.c_void_p,)
+        ole32.CoTaskMemFree.restype = None
         oleaut32.VariantClear.argtypes = (ctypes.POINTER(_Variant),)
         oleaut32.VariantClear.restype = ctypes.c_long
         initialised = ole32.CoInitializeEx(None, 2) in (0, 1)
@@ -105,8 +133,9 @@ def directshow_cameras() -> Optional[List[Tuple[str, str]]]:
                          None, None, _guid(_IID_PROPERTY_BAG), ctypes.byref(bag)) != 0:
                     found.append(("", ""))  # keep later indexes aligned
                     continue
+                plug_and_play = _display_name(moniker, ole32).startswith("@device:pnp:")
                 found.append((_read(bag, "FriendlyName", oleaut32),
-                              _read(bag, "DevicePath", oleaut32)))
+                              _read(bag, "DevicePath", oleaut32) if plug_and_play else ""))
             finally:
                 _release(bag)
                 _release(moniker)

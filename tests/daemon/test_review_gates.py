@@ -22,3 +22,37 @@ def test_untrusted_camera_is_explained_on_the_overlay():
     d._tick_soft_lock(None, 1)
     d._show_verify_hint.assert_called_once_with("Camera not trusted")
     assert "could not be verified" in message_for("verifying_lock", "Camera not trusted")[1]
+
+
+def test_media_foundation_is_used_only_when_no_plug_and_play_camera_is_software(monkeypatch):
+    import dshow_devices
+
+    webcam, obs = ("Webcam", "\\\\?\\usb#vid_1#x"), ("OBS Virtual Camera", "")
+    frame_server = ("Virtual", "\\\\?\\swd#vcamdevapi#x")
+    for devices, safe in (([webcam, obs], True), ([webcam, frame_server], False), ([], False), (None, False)):
+        monkeypatch.setattr(dshow_devices, "directshow_cameras", lambda d=devices: d)
+        assert dshow_devices.media_foundation_indexes_are_safe() is safe
+
+
+def test_unsafe_media_foundation_is_never_opened(monkeypatch):
+    import threading
+
+    import cv2
+    import dshow_devices
+    import enroll_continuous
+
+    opened = []
+
+    class Closed:
+        def isOpened(self):
+            return False
+
+        def release(self):
+            pass
+
+    monkeypatch.setattr(dshow_devices, "media_foundation_indexes_are_safe", lambda: False)
+    monkeypatch.setattr(cv2, "VideoCapture", lambda *args: opened.append(args) or Closed())
+    MajestyGuardDaemon._new_capture("any")
+    MajestyGuardDaemon._new_capture("msmf")
+    assert enroll_continuous.open_enrollment_camera(cv2, 0, threading.Event()) is None
+    assert opened == [(), (), (0, cv2.CAP_DSHOW)]

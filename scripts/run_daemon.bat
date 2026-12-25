@@ -5,10 +5,9 @@ IF NOT "%MG_PYTHON%"=="" (
     SET "VENV=%MG_PYTHON%"
 ) ELSE IF EXIST "%~dp0..\.venv\Scripts\python.exe" (
     SET "VENV=%~dp0..\.venv\Scripts\python.exe"
-) ELSE IF EXIST "C:\tmp\mg-venv-clean\Scripts\python.exe" (
-    SET "VENV=C:\tmp\mg-venv-clean\Scripts\python.exe"
 ) ELSE (
-    SET "VENV=C:\tmp\MajestyGuard\src\MajestyGuard.CVEngine\.venv\Scripts\python.exe"
+    echo No Python environment found. Create .venv in the repository or set MG_PYTHON.
+    exit /b 1
 )
 SET "DAEMON=%~dp0..\daemon\main.py"
 SET "POLICY_AUDIT=%~dp0..\daemon\mg_policy_audit.py"

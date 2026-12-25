@@ -55,3 +55,28 @@ def test_reuse_manifest_covers_dependencies_without_shipping_them(builds):
     assert "model.onnx" in entries
     assert r"MajestyGuard\MajestyGuard.exe" not in entries
     assert not (output / manifest.name).exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="NTFS junctions require Windows")
+def test_junction_inside_bundle_is_rejected_without_descending(builds, tmp_path):
+    import os
+    import subprocess
+
+    before, after, output = builds
+    external = tmp_path / "outside"
+    external.mkdir()
+    (external / "secret.bin").write_bytes(b"outside")
+    junction = after / "linked_dir"
+    subprocess.run(
+        ["cmd.exe", "/c", "mklink", "/J", str(junction), str(external)],
+        check=True,
+        capture_output=True,
+    )
+    try:
+        with pytest.raises(ValueError, match="Linked bundle entry"):
+            stage(before, after, output)
+        assert not output.exists()
+    finally:
+        if junction.exists():
+            os.rmdir(junction)
+    assert (external / "secret.bin").read_bytes() == b"outside"

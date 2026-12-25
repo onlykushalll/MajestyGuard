@@ -14,6 +14,8 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
+throw "run_phase3_admin.ps1 is retired and unsafe to run elevated."
+
 function Test-SafeAdminStagePath {
     param(
         [Parameter(Mandatory=$true)]

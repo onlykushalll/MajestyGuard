@@ -311,3 +311,40 @@ def test_repeated_owner_run_assessment_fails_if_any_run_false_social_locks():
     assert not assessment.ok
     assert "all_runs_pass_owner_assessment" in failed
     assert "total_social_lock_count" in failed
+
+
+@pytest.mark.parametrize("state", ["SOFT_LOCK", "HOSTILE_LOCK", "SYSTEM_LOCKED", "LOCKED"])
+def test_summary_counts_real_daemon_lock_states_without_counting_social_lock(state):
+    lines = [
+        "2026-06-06 11:32:48,000 INFO majestyguard.daemon: STATE: SCANNING -> ACTIVE",
+        "2026-06-06 11:32:52,000 INFO majestyguard.daemon: Active frame=15 faces=1 raw_faces=1 owner=True score=0.808 liveness=0.729 live=True smooth=0.821 presence=0.808 quality=0.85 face_h=0.40 center=0.19 select=0.78 reason=sticky_iou",
+        f"2026-06-06 11:33:58,000 WARNING majestyguard.daemon: STATE: ACTIVE -> {state}",
+    ]
+
+    summary = summarize_lines(lines)
+    assert summary.locked_count == 1
+    assert summary.social_lock_count == 0
+
+    assessment = assess_summary(summary, min_active_seconds=60.0)
+    failed = {check.name for check in assessment.checks if not check.ok}
+    assert not assessment.ok
+    assert "locked_count" in failed
+
+
+def test_stranger_assessment_still_passes_social_lock_only_when_no_real_lock_state_occurs():
+    lines = [
+        "2026-06-06 11:32:46,798 INFO majestyguard.daemon: STATE: IDLE -> SCANNING (face detected)",
+        "2026-06-06 11:32:47,000 INFO majestyguard.daemon: Scanning: definite stranger (score=0.421, liveness=0.812, smooth=0.410, quality=0.76, face_h=0.45, center=0.11, raw_faces=1, frames=1/3)",
+        "2026-06-06 11:32:48,000 INFO majestyguard.daemon: Scanning: definite stranger (score=0.418, liveness=0.815, smooth=0.409, quality=0.78, face_h=0.44, center=0.10, raw_faces=1, frames=2/3)",
+        "2026-06-06 11:32:49,000 INFO majestyguard.daemon: Scanning: definite stranger (score=0.416, liveness=0.817, smooth=0.407, quality=0.77, face_h=0.44, center=0.09, raw_faces=1, frames=3/3)",
+        "2026-06-06 11:32:49,010 WARNING majestyguard.daemon: STATE: SCANNING -> SOCIAL_LOCK (stranger confirmed)",
+        "2026-06-06 11:32:49,020 WARNING majestyguard.daemon: LOCK SUPPRESSED (set MG_ENABLE_LOCK=1 to enable real locking)",
+        "2026-06-06 11:32:50,000 WARNING majestyguard.daemon: STATE: SOCIAL_LOCK -> SOFT_LOCK",
+    ]
+    summary = summarize_lines(lines)
+    assert summary.social_lock_count == 1
+    assert summary.locked_count == 1
+    assessment = assess_attack_summary(summary, scenario="stranger")
+    failed = {check.name for check in assessment.checks if not check.ok}
+    assert not assessment.ok
+    assert "locked_count" in failed

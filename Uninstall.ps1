@@ -256,11 +256,40 @@ if ($PSCmdlet.ShouldProcess("MAJESTYGUARD_MUTUAL_AUTH_KEY", "Remove Machine-scop
 }
 Write-Host "    Machine-scope mutual auth key removed" -ForegroundColor Gray
 
+function Remove-TreeSafely {
+    param(
+        [Parameter(Mandatory=$true)]
+        [string]$Path
+    )
+
+    if (-not (Test-Path -LiteralPath $Path)) {
+        return
+    }
+    $rootItem = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if ($null -eq $rootItem) {
+        return
+    }
+    if (($rootItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        try { $rootItem.Delete() } catch {}
+        return
+    }
+    foreach ($entry in @(Get-ChildItem -LiteralPath $Path -Force -ErrorAction SilentlyContinue)) {
+        if (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            try { $entry.Delete() } catch {}
+        } elseif ($entry.PSIsContainer) {
+            Remove-TreeSafely -Path $entry.FullName
+        } else {
+            Remove-Item -LiteralPath $entry.FullName -Force -ErrorAction SilentlyContinue
+        }
+    }
+    Remove-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+}
+
 Write-Host "[7/7] Removing installed files..." -ForegroundColor Yellow
 if ($installDirValid) {
     if ($PSCmdlet.ShouldProcess($INSTALL_DIR, "Remove installed MajestyGuard files")) {
         if (Test-Path -LiteralPath $INSTALL_DIR) {
-            Remove-Item -LiteralPath $INSTALL_DIR -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-TreeSafely -Path $INSTALL_DIR
         }
     }
 } else {
@@ -271,7 +300,7 @@ Write-Host "    Installed files removed" -ForegroundColor Gray
 if ((Test-SafeUninstallDirectory -Path $PROGRAMDATA_DIR -RequireMajestyGuardLeaf)) {
     if ($PSCmdlet.ShouldProcess($PROGRAMDATA_DIR, "Remove MajestyGuard ProgramData runtime files")) {
         if (Test-Path -LiteralPath $PROGRAMDATA_DIR) {
-            Remove-Item -LiteralPath $PROGRAMDATA_DIR -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-TreeSafely -Path $PROGRAMDATA_DIR
         }
     }
 }
@@ -301,7 +330,7 @@ if ($RemoveUserData) {
     if ($PSCmdlet.ShouldProcess("$localData; $roamingData", "Remove MajestyGuard user data")) {
         foreach ($userDir in @($localData, $roamingData)) {
             if ((Test-Path -LiteralPath $userDir) -and (Test-SafeUninstallDirectory -Path $userDir -RequireMajestyGuardLeaf)) {
-                Remove-Item -LiteralPath $userDir -Recurse -Force -ErrorAction SilentlyContinue
+                Remove-TreeSafely -Path $userDir
             }
         }
     }

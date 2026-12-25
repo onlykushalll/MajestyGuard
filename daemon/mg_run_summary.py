@@ -269,7 +269,7 @@ def summarize_lines(lines: Iterable[str]) -> RunSummary:
                     active_started_at = None
                 if new_state == "SOCIAL_LOCK":
                     social_lock_count += 1
-                elif new_state == "LOCKED":
+                elif new_state in {"LOCKED", "SOFT_LOCK", "HOSTILE_LOCK", "SYSTEM_LOCKED"}:
                     locked_count += 1
 
         fields = _fields(line)
@@ -512,7 +512,7 @@ def assess_summary(
             "locked_count",
             summary.locked_count,
             0,
-            "Lock-disabled hardening runs must not transition to LOCKED.",
+            "Lock-disabled hardening runs must not transition to SOFT_LOCK, HOSTILE_LOCK, SYSTEM_LOCKED, or LOCKED.",
         ),
         _check_at_most(
             "active_no_face_frame_count",
@@ -685,7 +685,7 @@ def assess_attack_summary(
                 "locked_count",
                 summary.locked_count,
                 0,
-                "Lock-disabled attack tests must not transition to LOCKED.",
+                "Lock-disabled attack tests must not transition to SOFT_LOCK, HOSTILE_LOCK, SYSTEM_LOCKED, or LOCKED.",
             ),
         ]
     elif scenario == "spoof":
@@ -730,7 +730,7 @@ def assess_attack_summary(
                 "locked_count",
                 summary.locked_count,
                 0,
-                "Lock-disabled spoof tests must not transition to LOCKED.",
+                "Lock-disabled spoof tests must not transition to SOFT_LOCK, HOSTILE_LOCK, SYSTEM_LOCKED, or LOCKED.",
             ),
         ]
     else:

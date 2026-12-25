@@ -61,6 +61,21 @@ function Set-ReleaseSignature {
     Write-Host "Signature verified: $Path"
 }
 
+function Invoke-Native {
+    param(
+        [Parameter(Mandatory)][string]$FilePath,
+        [string[]]$Arguments = @(),
+        [Parameter(Mandatory)][string]$FailureMessage
+    )
+    # In PowerShell 5.1, redirected native stderr becomes ErrorRecords and throws under Stop.
+    $ErrorActionPreference = "Continue"
+    $global:LASTEXITCODE = $null
+    & $FilePath @Arguments
+    if ($LASTEXITCODE -ne 0) {
+        throw "$FailureMessage (exit code $LASTEXITCODE)."
+    }
+}
+
 function Invoke-PyInstaller {
     param([string[]]$Arguments)
     $priorPythonPath = $env:PYTHONPATH
@@ -68,6 +83,8 @@ function Invoke-PyInstaller {
     try {
         $env:PYTHONPATH = Join-Path $PSScriptRoot "build_runtime"
         $env:MG_BUILD_CRT_DIR = $VCRedistDir
+        $ErrorActionPreference = "Continue"
+        $global:LASTEXITCODE = $null
         & $PythonPath -m PyInstaller @Arguments
         if ($LASTEXITCODE -ne 0) {
             throw "PyInstaller failed with exit code $LASTEXITCODE."
@@ -99,10 +116,9 @@ Require-File (Join-Path $InsightFaceModelDir "models\buffalo_l\det_10g.onnx") "I
 Require-File (Join-Path $InsightFaceModelDir "models\buffalo_l\w600k_r50.onnx") "InsightFace recognition model"
 Require-File (Join-Path $InsightFaceModelDir "models\buffalo_l\2d106det.onnx") "InsightFace landmark model"
 
-& $PythonPath -c "import PyInstaller; print(PyInstaller.__version__)"
-if ($LASTEXITCODE -ne 0) {
-    throw "PyInstaller is required. Install packaging\requirements-build.txt into the selected Python environment."
-}
+Invoke-Native -FilePath $PythonPath `
+    -Arguments @("-c", "import PyInstaller; print(PyInstaller.__version__)") `
+    -FailureMessage "PyInstaller is required. Install packaging\requirements-build.txt into the selected Python environment."
 
 function New-FrozenBundle {
     if ((Test-Path -LiteralPath $BundleRoot) -and (Get-ChildItem -Force -LiteralPath $BundleRoot | Select-Object -First 1)) {
@@ -110,10 +126,12 @@ function New-FrozenBundle {
     }
     New-Item -ItemType Directory -Force -Path $BundleRoot, $BuildRoot | Out-Null
     $brandIcon = Join-Path $BuildRoot "majestyguard.ico"
-    & $PythonPath (Join-Path $Root "tools\render_brand_icon.py") $brandIcon
-    if ($LASTEXITCODE -ne 0) { throw "Could not render the MajestyGuard icon." }
-    & $PythonPath (Join-Path $PSScriptRoot "windows_version.py") $BuildRoot
-    if ($LASTEXITCODE -ne 0) { throw "Could not generate matching release versions." }
+    Invoke-Native -FilePath $PythonPath `
+        -Arguments @((Join-Path $Root "tools\render_brand_icon.py"), $brandIcon) `
+        -FailureMessage "Could not render the MajestyGuard icon."
+    Invoke-Native -FilePath $PythonPath `
+        -Arguments @((Join-Path $PSScriptRoot "windows_version.py"), $BuildRoot) `
+        -FailureMessage "Could not generate matching release versions."
 
     $commonArguments = @(
         "--noconfirm",
@@ -181,31 +199,32 @@ $resources = Join-Path (Split-Path -Parent $Daemon) "_internal"
 if (Test-Path -LiteralPath (Join-Path $resources "ui")) {
     throw "The daemon bundle must not ship the loose UI source directory. Rebuild into a fresh output folder."
 }
-& $PythonPath (Join-Path $PSScriptRoot "verify_model_bundle.py") $resources (Join-Path $Root "models\model_hashes.reference.json")
-if ($LASTEXITCODE -ne 0) { throw "Packaged model verification failed." }
+Invoke-Native -FilePath $PythonPath `
+    -Arguments @((Join-Path $PSScriptRoot "verify_model_bundle.py"), $resources, (Join-Path $Root "models\model_hashes.reference.json")) `
+    -FailureMessage "Packaged model verification failed."
 & (Join-Path $PSScriptRoot "install_bundle_crt.ps1") -DaemonDir (Split-Path -Parent $Daemon) -VCRedistDir $VCRedistDir
 foreach ($binary in @($ControlCenter, $Daemon, $Island)) { Set-ReleaseSignature $binary }
 
-& $PythonPath (Join-Path $PSScriptRoot "verify_bundle_smoke.py") `
-    --bundle-root $BundleRoot `
-    --smoke-state (Join-Path $OutputDir "smoke-state") `
-    --check-standby --enrollment-timeout $SmokeTimeoutSeconds
-if ($LASTEXITCODE -ne 0) {
-    throw "Packaged self-tests failed. See the check output and isolated smoke-state logs."
-}
+Invoke-Native -FilePath $PythonPath `
+    -Arguments @((Join-Path $PSScriptRoot "verify_bundle_smoke.py"),
+        "--bundle-root", $BundleRoot,
+        "--smoke-state", (Join-Path $OutputDir "smoke-state"),
+        "--check-standby",
+        "--enrollment-timeout", "$SmokeTimeoutSeconds") `
+    -FailureMessage "Packaged self-tests failed. See the check output and isolated smoke-state logs."
 
 if ($CreateInstaller) {
     $installerDir = Join-Path $OutputDir "installer"
     $brandIcon = Join-Path $BuildRoot "majestyguard.ico"
     if (-not (Test-Path -LiteralPath $brandIcon -PathType Leaf)) {
         New-Item -ItemType Directory -Force -Path $BuildRoot | Out-Null
-        & $PythonPath (Join-Path $Root "tools\render_brand_icon.py") $brandIcon
-        if ($LASTEXITCODE -ne 0) { throw "Could not render the installer icon." }
+        Invoke-Native -FilePath $PythonPath `
+            -Arguments @((Join-Path $Root "tools\render_brand_icon.py"), $brandIcon) `
+            -FailureMessage "Could not render the installer icon."
     }
-    & $isccPath "/O$installerDir" "/DBundleCompression=$BundleCompression" "/DBundleRoot=$BundleRoot" "/DBrandIcon=$brandIcon" (Join-Path $PSScriptRoot "MajestyGuard.iss")
-    if ($LASTEXITCODE -ne 0) {
-        throw "Inno Setup failed with exit code $LASTEXITCODE."
-    }
+    Invoke-Native -FilePath $isccPath `
+        -Arguments @("/O$installerDir", "/DBundleCompression=$BundleCompression", "/DBundleRoot=$BundleRoot", "/DBrandIcon=$brandIcon", (Join-Path $PSScriptRoot "MajestyGuard.iss")) `
+        -FailureMessage "Inno Setup failed."
     $installer = Join-Path $installerDir "MajestyGuard-Setup.exe"
     Require-File $installer "compiled installer"
     Set-ReleaseSignature $installer

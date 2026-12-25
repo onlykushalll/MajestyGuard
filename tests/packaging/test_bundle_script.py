@@ -88,3 +88,16 @@ def test_frozen_enrollment_is_imported_without_shipping_the_ui_source_tree():
     text = (ROOT / "packaging" / "build_bundle.ps1").read_text(encoding="utf-8")
     assert '"--hidden-import", "coverage_enrollment_window"' in text
     assert '$Root\\ui;ui' not in text
+
+
+def test_build_scripts_guard_native_stderr_and_validate_update_target_version():
+    bundle = (ROOT / "packaging" / "build_bundle.ps1").read_text(encoding="utf-8")
+    update = (ROOT / "packaging" / "build_update.ps1").read_text(encoding="utf-8")
+    for text in (bundle, update):
+        assert "function Invoke-Native" in text
+        assert "$ErrorActionPreference = " in text and "Continue" in text
+        assert "$global:LASTEXITCODE = $null" in text
+    assert bundle.count("$global:LASTEXITCODE = $null") >= 2
+    assert "GetVersionInfo($currentExe)" in update
+    assert "AppVersion=" in update
+    assert "$bundleVersion -ne $targetVersion" in update

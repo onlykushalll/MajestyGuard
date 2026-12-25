@@ -2,8 +2,10 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path, PureWindowsPath
 import shutil
+import stat
 
 
 _ENTRYPOINTS = (
@@ -13,14 +15,31 @@ _ENTRYPOINTS = (
 )
 
 
+def _is_link_or_junction(path):
+    if path.is_symlink() or getattr(path, "is_junction", lambda: False)():
+        return True
+    mount_tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", None)
+    if mount_tag is not None:
+        return getattr(path.lstat(), "st_reparse_tag", 0) == mount_tag
+    return False
+
+
 def _inventory(root):
     result = {}
-    for path in root.rglob("*"):
-        if path.is_symlink() or getattr(path, "is_junction", lambda: False)():
-            raise ValueError(f"Linked bundle entry: {path}")
-        if path.is_file():
-            with path.open("rb") as stream:
-                result[path.relative_to(root).as_posix()] = hashlib.file_digest(stream, "sha256").hexdigest()
+
+    def _walk(directory):
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                path = Path(entry.path)
+                if _is_link_or_junction(path):
+                    raise ValueError(f"Linked bundle entry: {path}")
+                if entry.is_dir(follow_symlinks=False):
+                    _walk(path)
+                elif entry.is_file(follow_symlinks=False):
+                    with path.open("rb") as stream:
+                        result[path.relative_to(root).as_posix()] = hashlib.file_digest(stream, "sha256").hexdigest()
+
+    _walk(root)
     return result
 
 

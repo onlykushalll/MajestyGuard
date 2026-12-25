@@ -591,6 +591,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     window.hint.setText("Loading the recognition engine on this PC.")
     collector = CoverageCollector(config)
     stop = threading.Event()
+    committing = threading.Event()
     window.cancel_requested.connect(stop.set)
     save_approved = threading.Event()
     window.save_requested.connect(save_approved.set)
@@ -664,8 +665,15 @@ def main(argv: Optional[list[str]] = None) -> int:
                                               review_deadline)
                     return _await_review(save_approved, stop, deadline=review_deadline)
 
+                def tracked_commit(result, cfg, **kw):
+                    committing.set()
+                    try:
+                        return commit_result(result, cfg, **kw)
+                    finally:
+                        committing.clear()
+
                 res = finish(collector, dry_run=args.dry_run, gallery_path=args.gallery, meta_path=args.meta,
-                             review=review)
+                             review=review, commit=tracked_commit)
                 status["code"] = 0 if res.ok else 1
                 if res.ok and not args.dry_run:
                     gate.prune_backups([args.gallery, args.meta])
@@ -700,7 +708,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     thread.start()
     qt_app.exec()
     stop.set()
-    thread.join(timeout=5.0)
+    thread.join(timeout=30.0 if committing.is_set() else 5.0)
     return status["code"]
 
 

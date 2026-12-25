@@ -20,6 +20,7 @@ import hashlib
 import json
 import os
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Mapping, Optional
@@ -311,12 +312,15 @@ def restore_latest_valid_backup(
             cand_arr.fill(0)
         if not cand_valid:
             continue
-        tmp = gallery_path.with_name(gallery_path.name + f".restore-{os.getpid()}.tmp")
+        tmp = gallery_path.with_name(gallery_path.name + f".restore-{os.getpid()}-{uuid.uuid4().hex[:8]}.tmp")
         try:
             payload = candidate.read_bytes()
             if expected_sha256 is not None and hashlib.sha256(payload).hexdigest() != expected_sha256:
                 continue
-            tmp.write_bytes(payload)
+            with tmp.open("wb") as stream:
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
             os.replace(tmp, gallery_path)
         except OSError:
             tmp.unlink(missing_ok=True)
@@ -333,9 +337,13 @@ def _restore_meta(meta_path: Path, gallery_backup: Path) -> None:
     mate = meta_path.with_name(f"{meta_path.stem}.backup-{stamp}{meta_path.suffix}")
     if not mate.is_file():
         return
-    tmp = meta_path.with_name(meta_path.name + f".restore-{os.getpid()}.tmp")
+    tmp = meta_path.with_name(meta_path.name + f".restore-{os.getpid()}-{uuid.uuid4().hex[:8]}.tmp")
     try:
-        tmp.write_bytes(mate.read_bytes())
+        data = mate.read_bytes()
+        with tmp.open("wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
         os.replace(tmp, meta_path)
     except OSError:
         tmp.unlink(missing_ok=True)
@@ -346,10 +354,14 @@ def write_result(state_dir: Path, outcome: str, detail: str = "") -> bool:
     """outcome: 'ok' | 'rejected_different_person' | 'failed'. Never contains biometric data."""
     path = Path(state_dir) / RESULT_FILE
     payload = {"outcome": str(outcome)[:40], "detail": str(detail)[:160], "ts": round(time.time(), 3)}
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp.write_text(json.dumps(payload), encoding="utf-8")
+        raw = json.dumps(payload).encode("utf-8")
+        with tmp.open("wb") as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
         os.replace(tmp, path)
         return True
     except OSError:
@@ -360,7 +372,10 @@ def write_result(state_dir: Path, outcome: str, detail: str = "") -> bool:
 def read_result(state_dir: Path, max_age_s: float = 600.0) -> Optional[dict]:
     try:
         data = json.loads((Path(state_dir) / RESULT_FILE).read_text(encoding="utf-8"))
-        if not isinstance(data, dict) or time.time() - float(data.get("ts", 0)) > max_age_s:
+        if not isinstance(data, dict):
+            return None
+        age = time.time() - float(data.get("ts", 0))
+        if age < -60.0 or age > max_age_s:
             return None
         return {"outcome": str(data.get("outcome", "")), "detail": str(data.get("detail", "")), "ts": float(data["ts"])}
     except (OSError, ValueError, KeyError, TypeError):

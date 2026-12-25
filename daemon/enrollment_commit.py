@@ -165,7 +165,7 @@ def backup_existing(paths: list[Path], *, protect: Callable[[bytes, str], bytes]
         if not is_protected(data):
             data = protect(data, "MajestyGuard backup")
         backup = path.with_name(f"{path.stem}.backup-{stamp}{path.suffix}")
-        backup.write_bytes(data)
+        _write_durable(backup, data)
         shutil.copystat(path, backup)
         backups[path] = backup
     return backups
@@ -181,7 +181,8 @@ def rollback(targets: list[Path], backups: dict[Path, Path]) -> list[str]:
             if backup is None:
                 target.unlink(missing_ok=True)
             else:
-                shutil.copy2(backup, tmp)
+                _write_durable(tmp, backup.read_bytes())
+                shutil.copystat(backup, tmp)
                 os.replace(tmp, target)
         except OSError as exc:
             errors.append(f"{target}: {exc}")

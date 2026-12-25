@@ -164,6 +164,23 @@ def test_both_files_are_flushed_before_either_replaces_a_live_one(paths, monkeyp
     assert events == ["flush", "flush", "publish", "publish"]
 
 
+def test_backup_and_rollback_flush_before_replacing(paths, monkeypatch):
+    gallery, meta = paths
+    gallery.write_bytes(b"old-gallery")
+    meta.write_bytes(b"old-meta")
+    events = []
+    real_fsync, real_replace = ecm.os.fsync, ecm.os.replace
+    monkeypatch.setattr(ecm.os, "fsync", lambda fd: (events.append("flush"), real_fsync(fd))[1])
+    monkeypatch.setattr(ecm.os, "replace",
+                        lambda src, dst: (events.append("replace"), real_replace(src, dst))[1])
+    backups = ecm.backup_existing([gallery, meta], protect=fake_protect, is_protected=fake_is_protected)
+    assert events == ["flush", "flush"]
+    events.clear()
+    errors = ecm.rollback([gallery, meta], backups)
+    assert errors == []
+    assert events == ["flush", "replace", "flush", "replace"]
+
+
 def test_first_enrollment_failure_leaves_no_partial_files(paths):
     def flaky(data, description):
         if description == ecm.META_DESCRIPTION:
@@ -204,10 +221,14 @@ def test_incomplete_rollback_is_reported(paths, monkeypatch):
             raise OSError("metadata busy")
         return real_replace(src, dst)
 
-    def broken_copy2(*a, **k):
-        raise OSError("copy blocked")
+    real_write = ecm._write_durable
 
-    monkeypatch.setattr(ecm.shutil, "copy2", broken_copy2)
+    def broken_rollback_write(path, data):
+        if ".rollback-" in Path(path).name:
+            raise OSError("copy blocked")
+        return real_write(path, data)
+
+    monkeypatch.setattr(ecm, "_write_durable", broken_rollback_write)
     monkeypatch.setattr(ecm.os, "replace", fail_second_publish)
     out = ecm.commit_result(make_result(), gallery_path=paths[0], meta_path=paths[1],
                             protect=fake_protect, is_protected=fake_is_protected)

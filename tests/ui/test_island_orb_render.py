@@ -157,7 +157,8 @@ def test_active_orb_renderers_change_between_animation_phases(qapp, renderer_nam
         painter.setPen(Qt.PenStyle.NoPen)
         getattr(widget, renderer_name)(painter, 24.0, 24.0, 15.0)
         painter.end()
-        return pixmap.toImage().bits().asstring(48 * 48 * 4)
+        image = pixmap.toImage()
+        return image.bits().asstring(48 * 48 * 4)
 
     assert render(0.10) != render(0.55)
 
@@ -218,7 +219,8 @@ def test_reduced_motion_orbs_are_static_between_phases(qapp, renderer_name):
         painter.setPen(Qt.PenStyle.NoPen)
         getattr(widget, renderer_name)(painter, 24.0, 24.0, 15.0)
         painter.end()
-        return pixmap.toImage().bits().asstring(48 * 48 * 4)
+        image = pixmap.toImage()
+        return image.bits().asstring(48 * 48 * 4)
 
     assert render(0.10) == render(0.55)
 

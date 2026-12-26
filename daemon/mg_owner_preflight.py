@@ -8,7 +8,7 @@ no IPC is started, and no lock action is possible from this script.
 from __future__ import annotations
 
 import argparse
-import os
+import math
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,7 +18,7 @@ import numpy as np
 from insightface.app import FaceAnalysis
 
 from face_quality import measure_face_quality
-from mg_recog_diag import EMBEDDINGS_PATH, MODELS_DIR, _enhance_frame, _load_embeddings, _select_primary_face
+from mg_recog_diag import EMBEDDINGS_PATH, MODELS_DIR, _default_target, _enhance_frame, _load_embeddings, _select_primary_face
 
 
 @dataclass(frozen=True)
@@ -26,16 +26,6 @@ class PreflightDecision:
     status: str
     message: str
     exit_code: int
-
-
-def _env_float(name: str, default: float) -> float:
-    raw = os.environ.get(name)
-    if raw is None or raw.strip() == "":
-        return default
-    try:
-        return float(raw)
-    except ValueError:
-        return default
 
 
 def _classify_preflight(
@@ -51,6 +41,12 @@ def _classify_preflight(
     min_quality: float,
 ) -> PreflightDecision:
     """Classify owner readiness without mixing identity and liveness thresholds."""
+    values = (
+        max_score, median_height, median_offset, median_quality,
+        dev_score, ready_score, min_face_height, max_center_offset, min_quality,
+    )
+    if not all(math.isfinite(float(v)) for v in values):
+        return PreflightDecision("WAIT", "invalid non-finite preflight metric or threshold", 1)
     ready_score = max(float(ready_score), float(dev_score))
 
     if median_height < min_face_height:
@@ -104,7 +100,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--seconds", type=float, default=5.0)
     parser.add_argument("--camera", type=int, default=0)
-    parser.add_argument("--dev-score", type=float, default=_env_float("MG_RECOGNITION_THRESHOLD", 0.78))
+    parser.add_argument("--dev-score", type=float, default=_default_target())
     parser.add_argument("--ready-score", type=float, default=0.82)
     parser.add_argument("--min-score", type=float, default=None)
     parser.add_argument("--min-face-height", type=float, default=0.24)

@@ -66,12 +66,22 @@ class AuditLog:
                                   allow_nan=False)
                 self.path.parent.mkdir(parents=True, exist_ok=True)
                 self._rotate_if_needed()
+                if self._ends_mid_line():
+                    line = "\n" + line
                 with open(self.path, "a", encoding="utf-8", newline="\n") as handle:
                     handle.write(line + "\n")
                 self._prev, self._seq = digest, body["seq"]
             return True
         except Exception:
             return False
+
+    def _ends_mid_line(self) -> bool:
+        try:
+            with open(self.path, "rb") as handle:
+                handle.seek(-1, os.SEEK_END)
+                return handle.read(1) != b"\n"
+        except OSError:
+            return False  # missing or empty
 
     def _load_tail(self) -> tuple[str, int]:
         """Resume the chain from the last well-formed line of the live file."""

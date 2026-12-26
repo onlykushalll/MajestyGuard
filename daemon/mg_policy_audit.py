@@ -9,7 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Mapping
 
 
@@ -88,7 +88,7 @@ def _check(name: str, ok: bool, message: str) -> PolicyCheck:
     return PolicyCheck(name=name, ok=ok, message=message)
 
 
-def audit_policy(
+def _audit_values(
     env: Mapping[str, str] | None = None,
     *,
     allow_lock_enabled: bool = False,
@@ -143,7 +143,7 @@ def audit_policy(
         "scanning_owner_ambiguity_min_score": _env_float(env, "MG_SCANNING_OWNER_AMBIGUITY_MIN_SCORE", 0.50),
         "scanning_owner_ambiguity_presence": _env_float(env, "MG_SCANNING_OWNER_AMBIGUITY_PRESENCE", 0.65),
     }
-    no_face_reset = _env_int(env, "MG_NO_FACE_LIVENESS_RESET_FRAMES", 5, 1)
+    no_face_reset = _env_int(env, "MG_NO_FACE_LIVENESS_RESET_FRAMES", 15, 1)
     absent_frames_lock = 75
     stranger_confirm_scanning = 3
 
@@ -343,6 +343,15 @@ def audit_policy(
     ]
 
     warnings: list[PolicyWarning] = []
+    owner_frames = thresholds["scanning_fast_owner_confirm_frames"]
+    if owner_frames < thresholds["burst_fast_confirm_frames"]:
+        warnings.append(PolicyWarning(
+            name="soft_lock_fast_owner_path_needs_fewer_frames",
+            message=(
+                "The soft lock also clears through the fast-owner path after %d frames at score %.2f; "
+                "burst_fast_requires_three_frames does not cover that path."
+            ) % (owner_frames, thresholds["scanning_fast_owner_score"]),
+        ))
     if thresholds["scanning_quick_owner_min_liveness"] < thresholds["burst_fast_liveness_threshold"]:
         warnings.append(PolicyWarning(
             name="scanning_quick_owner_liveness_below_burst_fast_standard",
@@ -377,6 +386,69 @@ def audit_policy(
         checks=checks,
         warnings=warnings,
     )
+
+
+# Values outside these ranges are ignored by the daemon, which then uses its default.
+_DAEMON_RANGES = {
+    "MG_ACTIVE_CONTINUITY_SMOOTH_THRESHOLD": (0.55, 1.0),
+    "MG_ACTIVE_CONTINUITY_TRACK_MIN_SCORE": (0.3, 1.0),
+    "MG_ACTIVE_LIVENESS_JITTER_FLOOR": (0.5, 1.0),
+    "MG_ACTIVE_RECOGNITION_THRESHOLD": (0.55, 1.0),
+    "MG_BURST_FAST_LIVENESS_THRESHOLD": (0.7, 0.99),
+    "MG_BURST_FAST_PATH_SECONDS": (0.5, 10.0),
+    "MG_LIVENESS_THRESHOLD": (0.55, 1.0),
+    "MG_MAX_SECONDS": (0.0, 86400.0),
+    "MG_PASSIVE_FPS": (0.0, 5.0),
+    "MG_RECOGNITION_THRESHOLD": (0.7, 1.0),
+    "MG_SCANNING_FAST_OWNER_MAX_CENTER_OFFSET": (0.0, 0.42),
+    "MG_SCANNING_FAST_OWNER_MIN_FACE_HEIGHT": (0.24, 1.0),
+    "MG_SCANNING_FAST_OWNER_MIN_QUALITY": (0.55, 1.0),
+    "MG_SCANNING_FAST_OWNER_PRESENCE": (0.55, 1.0),
+    "MG_SCANNING_FAST_OWNER_SCORE": (0.7, 1.0),
+    "MG_SCANNING_OWNER_AMBIGUITY_MIN_SCORE": (0.5, 1.0),
+    "MG_SCANNING_OWNER_AMBIGUITY_PRESENCE": (0.55, 1.0),
+    "MG_SCANNING_QUICK_OWNER_MAX_CENTER_OFFSET": (0.0, 0.42),
+    "MG_SCANNING_QUICK_OWNER_MIN_FACE_HEIGHT": (0.24, 1.0),
+    "MG_SCANNING_QUICK_OWNER_MIN_LIVENESS": (0.7, 1.0),
+    "MG_SCANNING_QUICK_OWNER_MIN_QUALITY": (0.55, 1.0),
+    "MG_SCANNING_QUICK_OWNER_MIN_TRACK_IOU": (0.2, 1.0),
+    "MG_SCANNING_QUICK_OWNER_PRESENCE": (0.55, 1.0),
+    "MG_SCANNING_QUICK_OWNER_SCORE": (0.7, 1.0),
+    "MG_SOFT_LOCK_IDLE_REARM_SECONDS": (0.0, 10.0),
+    "MG_SOFT_LOCK_RELEASE_GRACE_SECONDS": (0.0, 300.0),
+    "MG_SOFT_LOCK_VERIFY_WINDOW_SECONDS": (3.0, 60.0),
+    "MG_STRANGER_MAX_SMOOTHED_SCORE": (0.5, 1.0),
+    "MG_STRANGER_MIN_FRAME_QUALITY": (0.0, 0.55),
+    "MG_STRANGER_SCORE_THRESHOLD": (0.5, 1.0),
+}
+
+
+def _ignored_by_daemon(name: str, raw: str) -> bool:
+    if name not in _DAEMON_RANGES:
+        return False
+    low, high = _DAEMON_RANGES[name]
+    try:
+        return not low <= float(raw) <= high
+    except ValueError:
+        return True
+
+
+def audit_policy(
+    env: Mapping[str, str] | None = None,
+    *,
+    allow_lock_enabled: bool = False,
+    allow_whcdf_ipc: bool = False,
+    require_bound: bool = False,
+) -> PolicyAudit:
+    """A check passes only if it holds for the requested AND the effective settings."""
+    env = os.environ if env is None else env
+    options = dict(allow_lock_enabled=allow_lock_enabled, allow_whcdf_ipc=allow_whcdf_ipc,
+                   require_bound=require_bound)
+    effective = _audit_values(
+        {k: v for k, v in env.items() if not _ignored_by_daemon(k, v)}, **options)
+    requested = {check.name: check.ok for check in _audit_values(env, **options).checks}
+    checks = [replace(check, ok=check.ok and requested[check.name]) for check in effective.checks]
+    return replace(effective, checks=checks)
 
 
 def main() -> int:

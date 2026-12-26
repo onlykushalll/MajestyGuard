@@ -204,9 +204,9 @@ def _smart_app_control_status() -> str:
     )
     if match:
         value = match.group(1)
-        if value == "2":
-            return "on"
         if value == "1":
+            return "on"
+        if value == "2":
             return "evaluation"
         return "off"
     return "unknown"

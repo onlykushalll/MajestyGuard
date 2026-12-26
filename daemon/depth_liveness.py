@@ -147,6 +147,8 @@ class DepthLivenessDetector:
             output = self._session.run(None, {self._input_name: blob})[0]  # (1, H, W) or (H, W)
 
             depth = output.squeeze()
+            if not np.all(np.isfinite(depth)):
+                return None        # NaN/Inf inference output: stay neutral, never bypass spoof penalty
             mn, mx = float(depth.min()), float(depth.max())
             if mx - mn < 1e-6:
                 return None        # exactly constant: degenerate output, stay neutral

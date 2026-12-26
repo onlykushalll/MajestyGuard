@@ -71,8 +71,8 @@ def test_smart_app_control_status_matches_exact_policy_state_line(monkeypatch):
 
     samples = [
         ("PSPath : HKLM\\2\\Policy\nVerifiedAndReputablePolicyState : 0\n", "off"),
-        ("OtherField : 2\nVerifiedAndReputablePolicyState : 1\n", "evaluation"),
-        ("VerifiedAndReputablePolicyState : 2\n", "on"),
+        ("OtherField : 2\nVerifiedAndReputablePolicyState : 1\n", "on"),
+        ("VerifiedAndReputablePolicyState : 2\n", "evaluation"),
         ("OtherField : 2\n", "unknown"),
     ]
     for stdout, expected in samples:

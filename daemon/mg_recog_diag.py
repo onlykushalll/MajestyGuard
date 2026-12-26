@@ -44,7 +44,7 @@ def _env_float(env: Mapping[str, str], name: str, default: float, minimum: float
 
 def _default_target(env: Mapping[str, str] | None = None) -> float:
     env = os.environ if env is None else env
-    return _env_float(env, "MG_RECOGNITION_THRESHOLD", 0.78)
+    return _env_float(env, "MG_RECOGNITION_THRESHOLD", 0.78, 0.70)
 
 
 def _load_embeddings() -> np.ndarray:

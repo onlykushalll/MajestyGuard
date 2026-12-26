@@ -370,7 +370,7 @@ def test_different_vertical_patterns_are_not_a_replay_of_a_horizontal_hash():
     rows = np.array([[200 if (row & pattern).bit_count() % 2 else 40 for row in range(16)]
                      for pattern in range(1, 13)], dtype=np.uint8)
     frames = np.broadcast_to(rows[:, :, None, None], (12, 16, 16, 3)).copy()
-    assert {detector._dhash(frame) for frame in frames} == {bytes(8)}
+    assert not any(detector._pose(frame).any() for frame in frames)
     for frame in frames:
         penalty = detector._replay_detection(frame)
         assert penalty >= .3
@@ -401,5 +401,11 @@ def test_repetitive_crop_hint_clears_on_fresh_or_unusable_sample():
     assert not detector.similar_crops and not detector.identical_crop
     fresh = np.broadcast_to(np.arange(96, dtype=np.uint8)[None, :, None], image.shape).copy()
     detector._replay_detection(fresh)
+    # Changed 2026-12: after a still stretch, one new crop is not yet movement (a
+    # nudged photo gives exactly one). The second clears the count outright;
+    # decaying it by one let it grow across attempts until nothing counted again.
+    assert detector.similar_crops
+    detector._begin_sample()
+    detector._replay_detection(fresh[:, ::-1].copy())
     assert not detector.similar_crops
-    assert detector._duplicate_frame_count == 4
+    assert detector._duplicate_frame_count == 0

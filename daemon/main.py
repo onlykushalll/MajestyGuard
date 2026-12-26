@@ -75,6 +75,7 @@ from pipe_security import build_user_pipe_security_attributes, verify_client_ide
 from session_monitor import SessionEvent, SessionMonitor, input_desktop_available, windows_session_locked
 from state_gate import TransitionGate
 from verification_attempts import VerificationAttempts
+from decision_telemetry import DecisionStats
 
 def _env_int(name: str, default: int, minimum: int = 0) -> int:
     raw = os.environ.get(name)
@@ -2552,6 +2553,8 @@ class MajestyGuardDaemon:
 
         liveness_mode = self._soft_lock_liveness_mode()
         self._mark_verification_phase(f"{liveness_mode}_started")
+        if liveness_mode == "full":
+            self._note_escalation()
         result = self._camera_call(self._require_face_engine().process_frame, frame, liveness_mode=liveness_mode)
         if self._discard_stale_result() or self._cancel_interrupted_verification():
             return
@@ -2588,6 +2591,8 @@ class MajestyGuardDaemon:
                 hint = "Waiting for video"
             elif getattr(result, "ambiguous_crop", False) or getattr(result, "similar_crops", False):
                 self._require_full_burst = True
+                self._full_burst_reason = ("still_crop" if getattr(result, "similar_crops", False)
+                                           else "ambiguous_crop")
                 hint = "Turn slightly"
             else:
                 hint = "Check lighting" if getattr(result, "liveness_missing", False) else "Look at camera"
@@ -2610,6 +2615,7 @@ class MajestyGuardDaemon:
             self._marginal_fast_frames = getattr(self, "_marginal_fast_frames", 0) + 1 if marginal else 0
             if self._marginal_fast_frames >= 2:
                 self._require_full_burst = True
+                self._full_burst_reason = "marginal_liveness"
                 self._break_owner_consensus()
                 self._show_verify_hint("Hold steady")
                 return
@@ -2802,6 +2808,7 @@ class MajestyGuardDaemon:
         now = time.monotonic()
         self._verify_desktop_epoch = self._desktop_interruptions()
         self._require_full_burst = False
+        self._full_burst_reason = "none"
         self._marginal_fast_frames = 0
         # Retain the stronger solo recovery rule, not the last attempt's diagnosis.
         self._last_check_reason = ""
@@ -2836,10 +2843,14 @@ class MajestyGuardDaemon:
         self._verification_phase_ms = None
 
     def _start_attempt(self, kind: str) -> None:
+        self._decision = DecisionStats(kind, RECOGNITION_THRESHOLD)
         if isinstance(attempts := getattr(self, "_attempts", None), VerificationAttempts):
             attempts.start(kind)
 
     def _end_attempt(self, outcome: str, reason: str) -> None:
+        if (stats := getattr(self, "_decision", None)) is not None:
+            self._decision = None
+            log.info("%s", stats.line(outcome, reason))
         start = getattr(self, "_probe_started_at", None)
         if start is not None:
             self._probe_started_at = None
@@ -2849,7 +2860,22 @@ class MajestyGuardDaemon:
         if isinstance(attempts := getattr(self, "_attempts", None), VerificationAttempts):
             attempts.end(outcome, reason)
 
+    def _note_escalation(self) -> None:
+        if (stats := getattr(self, "_decision", None)) is None:
+            return
+        why = ("multiple_faces" if getattr(self, "_multiple_faces_hold", False)
+               else self._full_burst_reason if getattr(self, "_require_full_burst", False)
+               else "fast_window")
+        if line := stats.escalate(why):
+            log.info("%s", line)
+
     def _note_attempt_frame(self, result) -> None:
+        if (stats := getattr(self, "_decision", None)) is not None:
+            try:
+                stats.note(result)
+            except Exception:
+                # Diagnostics must never change a verification decision.
+                log.debug("Decision telemetry skipped a sample", exc_info=True)
         if (getattr(result, "fusion_used", False) is True
                 and isinstance(attempts := getattr(self, "_attempts", None), VerificationAttempts)):
             attempts.note_fusion()

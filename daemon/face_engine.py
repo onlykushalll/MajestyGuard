@@ -491,6 +491,7 @@ class FrameResult:
     identical_crop: bool = False
     ambiguous_crop: bool = False
     liveness_missing: bool = False
+    liveness_detail: Optional[dict] = None   # numbers-only diagnostics for this sample
 
 
 class _OwnerBoxKalman:
@@ -1041,6 +1042,8 @@ class FaceEngine:
             identical = getattr(self._liveness, "identical_crop", False) is True
             ambiguous = getattr(self._liveness, "ambiguous_crop", False) is True
             missing = getattr(self._liveness, "liveness_missing", False) is True
+            diagnose = getattr(self._liveness, "sample_diagnostics", None)
+            detail = diagnose() if callable(diagnose) else None
             liveness_passed = (liveness_score >= self.liveness_threshold
                                and not (replay or identical or ambiguous or missing))
 
@@ -1212,6 +1215,7 @@ class FaceEngine:
                 identical_crop=identical,
                 ambiguous_crop=ambiguous,
                 liveness_missing=missing,
+                liveness_detail=detail,
             )
         except Exception:
             self._break_match_streak()

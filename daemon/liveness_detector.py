@@ -22,6 +22,7 @@
 import cv2
 import numpy as np
 import hashlib
+import itertools
 import logging
 import math
 import os
@@ -57,6 +58,27 @@ class LivenessDetector:
     # that fallback return the same value indefinitely. Past this age, the
     # fallback fails closed instead.
     _STALE_SCORE_MAX_AGE_S = 4.0
+
+    # Anti-replay. All counts are frames, not seconds.
+    #
+    # A still crop with ordinary sensor noise can be a printed photo or a person
+    # sitting still; these hashes cannot tell the two apart. It therefore never
+    # causes a hold. It just stops counting until something moves. The hold is
+    # kept for what live capture does not produce: a frozen stream, a crop that
+    # returns byte for byte, or a moving sequence that repeats with a fixed period.
+    _STATIC_WINDOW = 30        # recent crops a new one is compared with
+    _STATIC_EVIDENCE = 3       # unchanged crops after a change that still count
+    _FROZEN_HOLD = 6           # consecutive byte-identical crops before the hold
+    # A small non-zero difference is deliberately not "frozen": the 128px resize
+    # averages sensor noise below one grey level for a still face on a clean camera.
+    _RECURRENCE_HOLD = 3       # byte-exact returns of earlier crops before the hold
+    _LOOP_RUN = 12             # crops that must line up one period back (one miss allowed)
+    _LOOP_MIN_PERIOD = 8
+    _LOOP_MAX_PERIOD = 150
+    # A pose is the 8x8 grid of contrasts between neighbouring cells of the crop.
+    _MOTION_LEVELS = 4         # contrast change (grey levels) sensor noise does not reach
+    _STILL_CELLS = 3           # fewer changed contrasts than this is the same pose
+    _LOOP_POSE_CELLS = 6       # changed contrasts that separate two poses in a loop
 
     def __init__(self, model_dir: str = "", *, defer_heavy_models: bool = False):
         self._model_dir = model_dir
@@ -258,6 +280,7 @@ class LivenessDetector:
         if hasattr(self, "_last_layer_breakdown"):
             self._last_layer_breakdown.clear()
         self._clear_last_raw_roi()
+        self._reset_capture_replay_state()
         self._onnx_score_history.clear()
         if self._rppg is not None:
             self._rppg.reset()
@@ -277,22 +300,51 @@ class LivenessDetector:
         self._in_blink = False
         self._face_center_history.clear()
         self._frame_hashes.clear()
-        self._clear_loop_evidence()
         self.ambiguous_crop = False
         self.liveness_missing = True
         self._duplicate_frame_count = 0
         self._replay_flagged_at = None
+        self._replay_cause = ""
+        self._crop_digests = deque(maxlen=900)
         self._landmark_ratios.clear()
         self._hist_history.clear()
         if hasattr(self, "_last_layer_breakdown"):
             self._last_layer_breakdown.clear()
         self._clear_last_raw_roi()
+        self._reset_capture_replay_state()
         self._onnx_score_history.clear()
         if self._rppg is not None:
             self._rppg.reset()
         if getattr(self, "_attention", None) is not None and hasattr(self._attention, "reset"):
             self._attention.reset()
         self._onnx_consecutive_failures = 0  # E-2: proper field reset
+
+    def _reset_capture_replay_state(self) -> None:
+        """Counters that only mean something within one unbroken capture."""
+        self._frozen_frames = 0
+        self._recurrences = 0
+        self._capture_frames = 0
+        self._motion_run = 0
+        self._loop_period = 0
+        self._last_diff = None
+
+    def sample_diagnostics(self) -> dict:
+        """Numbers and fixed tags describing the last scored sample. No image data."""
+        layers = getattr(self, "_sample_layers", None) or {}
+        ranked = sorted((value, name) for name, value in layers.items()
+                        if value is not None and name != "replay")
+        return {
+            "mode": getattr(self, "_sample_mode", ""),
+            "prev_crop": getattr(self, "_previous_crop_comparison", "not_comparable"),
+            "diff": getattr(self, "_last_diff", None),
+            "still": int(getattr(self, "_duplicate_frame_count", 0)),
+            "frozen": int(getattr(self, "_frozen_frames", 0)),
+            "recurrences": int(getattr(self, "_recurrences", 0)),
+            "loop_period": int(getattr(self, "_loop_period", 0)),
+            "cause": getattr(self, "_replay_cause", ""),
+            "onnx": layers.get("onnx"),
+            "weakest": (ranked[0][1], float(ranked[0][0])) if ranked else None,
+        }
 
     def get_layer_breakdown(self) -> dict[str, float | None]:
         """Return the dictionary of individual layer scores from the last full evaluation."""
@@ -413,6 +465,9 @@ class LivenessDetector:
         self._current_crop_repeated = False
         self.ambiguous_crop = False
         self.liveness_missing = True
+        self._sample_layers = {}
+        self._replay_cause = ""
+        self._last_diff = None
 
     def score_fast(self, frame: np.ndarray, face: Any) -> float:
         """
@@ -423,6 +478,7 @@ class LivenessDetector:
         stricter threshold to this score before clearing the soft lock.
         """
         self._begin_sample()
+        self._sample_mode = "fast"
         quality = getattr(face, '_cached_face_quality', None) or measure_face_quality(frame, face)
         if quality.score < self._MIN_USABLE_FACE_QUALITY:
             logger.debug(
@@ -456,8 +512,14 @@ class LivenessDetector:
         boundary_score = self._boundary_score(frame, face)
         onnx_score = self._onnx_antispoof_score(roi)
         if onnx_score is not None and (not np.isfinite(onnx_score) or onnx_score <= 0.01):
+            self._sample_layers = {"onnx": float(onnx_score)}
             return 0.0
         depth_score = self._depth_geometry_score(face)
+        self._sample_layers = {
+            "lbp": lbp_score, "specular": specular_score, "color": color_score,
+            "moire": moire_score, "temporal": temporal_score, "boundary": boundary_score,
+            "onnx": onnx_score, "depth": depth_score, "replay": replay_penalty,
+        }
 
         if onnx_score is not None:
             combined = (
@@ -500,6 +562,7 @@ class LivenessDetector:
 
     def score_full(self, frame: np.ndarray, face: Any) -> float:
         self._begin_sample()
+        self._sample_mode = "full"
         quality = getattr(face, '_cached_face_quality', None) or measure_face_quality(frame, face)
         if quality.score < self._MIN_USABLE_FACE_QUALITY:
             logger.debug(
@@ -567,6 +630,7 @@ class LivenessDetector:
             self._last_smoothed_score = 0.
             self._last_smoothed_score_time = 0.
             self._last_layer_breakdown = {"onnx": float(onnx_score) if np.isfinite(onnx_score) else None}
+            self._sample_layers = self._last_layer_breakdown
             return 0.
 
         # Layer 8: Depth estimation from landmark geometry
@@ -673,6 +737,7 @@ class LivenessDetector:
             "replay": float(replay_penalty),
         }
 
+        self._sample_layers = self._last_layer_breakdown
         self._score_history.append(combined)
 
         # Require minimum full-path frames before allowing high scores (fast-path
@@ -1292,19 +1357,24 @@ class LivenessDetector:
         variation_score = float(np.clip((1.0 - mean_sim) / 0.08, 0.0, 1.0))
         return float(np.clip(0.62 + jitter_score * 0.20 + variation_score * 0.13, 0.55, 0.95))
 
-    def _dhash(self, roi: np.ndarray) -> bytes:
-        small = cv2.resize(roi, (9, 8))
-        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-        diff = gray[:, 1:] > gray[:, :-1]
-        return np.packbits(diff, bitorder="little").tobytes()
+    def _pose(self, roi: np.ndarray) -> np.ndarray:
+        # Area averaging, then differences: sensor noise cancels. Scaling to a fixed
+        # mean makes a lamp or screen getting brighter not count as movement.
+        # Sign bits alone (a dHash) flip with noise wherever skin is flat.
+        cells = cv2.resize(cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY).astype(np.float32), (9, 8),
+                           interpolation=cv2.INTER_AREA)
+        return np.diff(cells * (128.0 / max(float(cells.mean()), 1.0)), axis=1).ravel()
+
+    def _changed_cells(self, poses: np.ndarray, pose: np.ndarray) -> np.ndarray:
+        return (np.abs(poses - pose) > self._MOTION_LEVELS).sum(axis=-1)
 
     def _hamming_distance(self, h1: bytes, h2: bytes) -> int:
         return (int.from_bytes(h1, "little") ^ int.from_bytes(h2, "little")).bit_count()
 
     @property
     def similar_crops(self) -> bool:
-        """A repeated sample isn't fresh evidence, even before a replay hold."""
-        return getattr(self, "_current_crop_repeated", False) and self._duplicate_frame_count >= 3
+        """Unchanged for too long to count: ask the person to move, do not punish."""
+        return getattr(self, "_current_crop_repeated", False)
 
     @property
     def identical_crop(self) -> bool:
@@ -1316,103 +1386,128 @@ class LivenessDetector:
     def _flag_repeated_frames(self, mode: str) -> None:
         self._replay_flagged_at = time.monotonic()
         logger.warning(
-            "Repeated face crops: mode=%s previous_crop=%s hold_s=%d",
+            "Repeated face crops: mode=%s previous_crop=%s hold_s=%d cause=%s still=%d",
             mode, getattr(self, "_previous_crop_comparison", "unknown"), self.replay_hold_seconds(),
+            getattr(self, "_replay_cause", "") or "unknown", getattr(self, "_duplicate_frame_count", 0),
         )
 
-    # Similar crops alone do not prove replay: a still face looks the same too.
-    # A lockout needs byte-exact recurrence, or motion that repeats at one period.
-    _LOOP_SAME = 2.0   # mean |grey| difference between mean-removed 16x16 crops
-    _LOOP_MOVE = 4.0   # above this the face moved since the previous sample
-    _LOOP_HITS = 4     # consecutive moving samples recurring at the same lag
-
-    def _clear_loop_evidence(self) -> None:
-        for _, thumb in getattr(self, "_loop_samples", ()):
-            thumb.fill(0)
-        self._loop_samples = deque(maxlen=30)
-        self._loop_lag = self._loop_hits = 0
-
-    def _proves_replay(self, roi: np.ndarray, small: np.ndarray) -> bool:
-        if getattr(self, "_loop_samples", None) is None:
-            self._clear_loop_evidence()
-        samples = self._loop_samples
-        digest = hashlib.blake2b(roi.tobytes(), digest_size=16).digest()
-        thumb = small.astype(np.float32) - float(small.mean())
-        exact = any(digest == seen for seen, _ in samples)
-        lag = 0
-        if samples and float(np.abs(thumb - samples[-1][1]).mean()) > self._LOOP_MOVE:
-            # Nearest earlier match, so one loop period gives one stable lag.
-            # Back-and-forth motion retraces in reverse, so its lag keeps changing.
-            lag = next((n for n in range(2, len(samples) + 1)
-                        if float(np.abs(thumb - samples[-n][1]).mean()) < self._LOOP_SAME), 0)
-        self._loop_hits = 0 if not lag else (self._loop_hits + 1 if lag == self._loop_lag else 1)
-        self._loop_lag = lag
-        samples.append((digest, thumb))
-        return exact or self._loop_hits >= self._LOOP_HITS
-
     def _replay_detection(self, roi: np.ndarray) -> float:
-        frame_hash = self._dhash(roi)
+        pose = self._pose(roi)
         self.ambiguous_crop = False
-        # A 9x8 horizontal gradient alone cannot distinguish very different
+        # Horizontal contrasts alone cannot distinguish very different
         # vertical patterns. Corroborate against the *matching historical crop*,
         # not just the immediately preceding one (loops are non-consecutive).
         small = cv2.cvtColor(cv2.resize(roi, (16, 16), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
         structure = np.packbits(small > small.mean()).tobytes()
-        proven = self._proves_replay(roi, small)
 
-        # Check raw sensor noise floor between consecutive frames
-        cmos_noise = False
+        diff_val = None
         comparison = "not_comparable"
-        if hasattr(self, "_last_raw_roi") and self._last_raw_roi is not None and self._last_raw_roi.shape == roi.shape:
-            diff_val = cv2.norm(roi, self._last_raw_roi, cv2.NORM_L1) / roi.size
+        last = getattr(self, "_last_raw_roi", None)
+        if last is not None and last.shape == roi.shape:
+            diff_val = cv2.norm(roi, last, cv2.NORM_L1) / roi.size
             comparison = "identical" if diff_val == 0 else "different"
-            if 0.8 <= diff_val <= 12.0:
-                # Characteristic microscopic CMOS shot/thermal noise of live sensor
-                cmos_noise = True
         self._clear_last_raw_roi()
         self._previous_crop_comparison = comparison
         self._last_raw_roi = roi.copy()
+        self._last_diff = diff_val
+        self._frozen_frames = (getattr(self, "_frozen_frames", 0) + 1
+                               if comparison == "identical" else 0)
 
-        # Count how many recent frames have very low hamming distance (perceptually identical)
+        # A sensor does not deliver the same bytes twice. An earlier crop coming
+        # back (other than the one just seen, counted above) is injected footage.
+        digests = getattr(self, "_crop_digests", None)
+        if digests is None:
+            digests = self._crop_digests = deque(maxlen=900)
+        digest = hashlib.blake2b(roi.tobytes(), digest_size=16).digest()
+        self._recurrences = getattr(self, "_recurrences", 0) + (
+            comparison != "identical" and digest in digests)
+        digests.append(digest)
+
+        # Compare with recent crops only. Counting matches against the whole
+        # history, which outlives an attempt, made any still person a "replay".
         hashes = getattr(self, "_frame_hashes", None)
         if hashes is None:
-            self._frame_hashes = deque(maxlen=30)
-            hashes = self._frame_hashes
-        coarse = [h for h in hashes if self._hamming_distance(h[:8], frame_hash) < 3]
-        hashes.append(frame_hash + structure)
-        matches = len(coarse)
-        self._current_crop_repeated = bool(matches)
-        if (coarse and not proven and comparison != "identical" and not self.replay_flagged_this_session()
-                and small.std() >= 8 and all(len(h) == 40 and
-                    self._hamming_distance(h[8:], structure) > 64 for h in coarse)):
+            hashes = self._frame_hashes = deque(maxlen=300)
+        recent = list(itertools.islice(reversed(hashes), self._STATIC_WINDOW))
+        coarse = []
+        if recent:
+            changed = self._changed_cells(np.stack([entry[0] for entry in recent]), pose)
+            coarse = [entry for entry, cells in zip(recent, changed) if cells < self._STILL_CELLS]
+        hashes.append((pose, structure))
+        self._capture_frames = getattr(self, "_capture_frames", 0) + 1
+        novel = not coarse
+        self._motion_run = getattr(self, "_motion_run", 0) + 1 if novel else 0
+        self._loop_period = self._loop_period_frames(hashes)
+
+        cause = ("frozen" if self._frozen_frames >= self._FROZEN_HOLD
+                 else "recurrence" if self._recurrences >= self._RECURRENCE_HOLD
+                 else "loop" if self._loop_period else "")
+        if cause:
+            self._replay_cause = cause
+            self._duplicate_frame_count += 1
+            return 0.1
+
+        if (coarse and comparison != "identical" and not self.replay_flagged_this_session()
+                and small.std() >= 8
+                and all(self._hamming_distance(entry[1], structure) > 64 for entry in coarse)):
             # A gross disagreement is inconclusive, never evidence of life.
-            # Neither increase nor forgive the accumulated replay evidence.
+            # Neither increase nor forgive the still count.
             self.ambiguous_crop = True
             return 0.5
 
-        if matches == 0 and not proven:
-            self._duplicate_frame_count = max(0, self._duplicate_frame_count - 1)
+        # Something moved, so an earlier still stretch is not held against this crop.
+        # After such a stretch one odd frame is not enough: a nudged photo or a
+        # slideshow gives exactly one. A new capture may differ from the last one.
+        if novel and (not self._duplicate_frame_count or self._motion_run >= 2
+                      or self._capture_frames == 1):
+            self._duplicate_frame_count = 0
             return 0.95
 
-        # Do not let CMOS sensor noise wipe accumulated duplicate counts or
-        # excuse sustained matching hashes / an already-tripped replay taint.
-        if (
-            cmos_noise
-            and not self.replay_flagged_this_session()
-            and self._duplicate_frame_count < 2
-            and matches <= 2
-        ):
-            self._duplicate_frame_count = max(self._duplicate_frame_count, 1)
-            return 0.85
-
         self._duplicate_frame_count += 1
-
-        # Allow up to 2 identical frames (camera can produce duplicates at low FPS)
-        if self._duplicate_frame_count <= 2:
-            return 0.8
-        if self._duplicate_frame_count <= 5:
-            return 0.5
-        if proven or self.replay_flagged_this_session():
+        self._current_crop_repeated = self._duplicate_frame_count > self._STATIC_EVIDENCE
+        # A tripped hold is never relaxed by sensor noise.
+        if self.replay_flagged_this_session():
             return 0.1
-        # Still face or still picture: not fresh evidence (similar_crops), no lockout.
+        if self._frozen_frames:   # cameras occasionally repeat a buffer
+            return 0.8 if self._frozen_frames <= 2 else 0.5
+        if self._duplicate_frame_count <= 2:
+            return 0.85
+        if self._duplicate_frame_count <= self._STATIC_EVIDENCE:
+            return 0.8
         return 0.5
+
+    def _loop_period_frames(self, hashes) -> int:
+        """Period of a moving sequence that repeats within this capture, else 0.
+
+        Catches a looping clip filmed by a real camera, where noise rules out a
+        byte-exact match. A still scene has no distinct poses and never qualifies.
+        Best effort: a clip whose period is not a whole number of frames can pass.
+        """
+        run = self._LOOP_RUN
+        span = min(getattr(self, "_capture_frames", 0), len(hashes), run + self._LOOP_MAX_PERIOD)
+        if span < run + self._LOOP_MIN_PERIOD:
+            return 0
+        newest = np.stack([entry[0] for entry in itertools.islice(reversed(hashes), span)])
+        tail = newest[:run]
+        distinct: list[np.ndarray] = []
+        for pose in tail:
+            if not distinct or self._changed_cells(np.stack(distinct), pose).min() >= self._LOOP_POSE_CELLS:
+                distinct.append(pose)
+        # Box jitter on a still head gives one usual pose and a few stray ones.
+        # A clip that is really moving has no pose filling a third of the tail.
+        if len(distinct) < 3 or max(int((self._changed_cells(tail, pose) < self._STILL_CELLS).sum())
+                                    for pose in tail) > run // 3:
+            return 0
+        for period in range(self._LOOP_MIN_PERIOD, span - run + 1):
+            if not self._same_run(newest[period:period + run], tail):
+                continue
+            # Rocking back and forth also has a period, but it retraces its path
+            # in reverse, which a clip playing forwards never does.
+            backwards = any(self._same_run(newest[start:start + run][::-1], tail)
+                            for start in range(1, min(period, span - run) + 1))
+            return 0 if backwards else period
+        return 0
+
+    def _same_run(self, poses: np.ndarray, tail: np.ndarray) -> bool:
+        """Frame by frame the same, allowing one miss."""
+        return int((self._changed_cells(poses, tail) >= self._STILL_CELLS).sum()) <= 1

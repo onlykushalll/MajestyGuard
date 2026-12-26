@@ -1,7 +1,8 @@
 """Opt-in private binary check. Use a disposable VM with a local MGReleaseTest user.
 
-Set MG_TEST_SIGNED_UPGRADE=1 in the guest. For the latest release (0.1.22) set
-paths MG_SETUP_0121, MG_UPDATE_0121_TO_0122 and MG_SETUP_0122.
+Set MG_TEST_SIGNED_UPGRADE=1 in the guest. For the latest release (0.1.23) set
+paths MG_SETUP_0121 and MG_SETUP_0123 (no delta updater from 0.1.21 because
+the clean lockfile venv removed 7 setuptools vendor dist-info files).
 For older MG_TEST_SIGNED_TARGET values use the matching base and target pair in
 _BASES / _TARGETS (for example 0.1.16 via MG_SETUP_0114, MG_UPDATE_0114_TO_0115,
 MG_UPDATE_0115_TO_0116, MG_SETUP_0116; or 0.1.10..0.1.13 via MG_SETUP_019).
@@ -20,7 +21,7 @@ import sys
 import pytest
 
 
-DEFAULT_TARGET = "0.1.22"
+DEFAULT_TARGET = "0.1.23"
 ALLOWED_VM_MODELS = frozenset({
     ("Microsoft Corporation", "Virtual Machine"),
     ("innotek GmbH", "VirtualBox"),
@@ -44,6 +45,9 @@ _BASES = {
     "0.1.21": ("MG_SETUP_0121", "af46e0a97f32791f4e95a56b2aff4b9e5e57f6a6e8ef155d8b8218afc4f58c6a"),
 }
 _TARGETS = {
+    "0.1.23": (
+        ("MG_SETUP_0123", "d65d582e00b0e40a45122f5c9b8b7f1ccfc928db2d19d42f7df1d3f43affbece"),
+    ),
     "0.1.22": (
         ("MG_UPDATE_0121_TO_0122", "7acf49c6009071d8bc0016645a291690aa50192ce03f9577ab53b477e291a0a6"),
         ("MG_SETUP_0122", "119735460eccd17ec5585bdfd88f91cdd7f1d7b80726c45b1baf43b8553bf1a7"),
@@ -96,6 +100,7 @@ _PREREQUISITE_CHAINS = {
     "0.1.20": ("0.1.18",),
     "0.1.21": ("0.1.20",),
     "0.1.22": ("0.1.21",),
+    "0.1.23": ("0.1.21",),
 }
 
 
@@ -167,8 +172,8 @@ def validate_target_version(
             raise ValueError(f"Missing base artifact definition for prerequisite {version!r}")
         _validate_artifact_entry(bases[version], label=f"base {version}")
     target_entries = targets[target]
-    if len(target_entries) != 2:
-        raise ValueError(f"Expected (update, full) artifact pair for target {target!r}")
+    if len(target_entries) not in (1, 2):
+        raise ValueError(f"Expected (full,) or (update, full) artifacts for target {target!r}")
     for entry in target_entries:
         _validate_artifact_entry(entry, label=f"target {target}")
     return target
@@ -406,7 +411,11 @@ def test_exact_private_release_upgrade():
     ensure_isolated_release_guest()
     target = select_target(os.environ)
     inspector = inspect_authenticode_signature if os.getenv("MG_TEST_VERIFY_AUTHENTICODE") == "1" else None
-    *prerequisites, update, full = checked_artifacts(target, os.environ, signature_inspector=inspector)
+    resolved = checked_artifacts(target, os.environ, signature_inspector=inspector)
+    prereq_versions = _prerequisites(target)
+    prerequisites = resolved[:len(prereq_versions)]
+    tail = resolved[len(prereq_versions):]
+    update, full = (None, tail[0]) if len(tail) == 1 else tail
 
     local = Path(os.environ["LOCALAPPDATA"])
     programs = Path(os.environ["APPDATA"]) / "Microsoft/Windows/Start Menu/Programs"
@@ -445,11 +454,12 @@ def test_exact_private_release_upgrade():
         return result
 
     assert_unregistered()
-    assert_refused(update)
-    assert_unregistered()
-    for version, setup in zip(_prerequisites(target), prerequisites, strict=True):
+    if update is not None:
+        assert_refused(update)
+        assert_unregistered()
+    for version, setup in zip(prereq_versions, prerequisites, strict=True):
         install(setup, version)
-        if version == "0.1.14":
+        if version == "0.1.14" and update is not None:
             before = installed_payload()
             assert_refused(update)
             assert installed_payload() == before
@@ -469,18 +479,24 @@ def test_exact_private_release_upgrade():
     mutex = kernel.CreateMutexW(None, False, r"Local\MajestyGuardControlCenter")
     assert mutex
     try:
-        assert_refused(update)
+        if update is not None:
+            assert_refused(update)
         assert_refused(full)
         assert installed_payload() == before
     finally:
         kernel.CloseHandle(mutex)
 
-    install(update, target)
-    upgraded = installed_payload()
-    assert all((data / name).read_bytes() == content for name, content in samples.items())
-    assert_refused(update)
-    install(full, target)
-    assert installed_payload() == upgraded
+    if update is not None:
+        install(update, target)
+        upgraded = installed_payload()
+        assert all((data / name).read_bytes() == content for name, content in samples.items())
+        assert_refused(update)
+        install(full, target)
+        assert installed_payload() == upgraded
+    else:
+        install(full, target)
+        upgraded = installed_payload()
+        assert all((data / name).read_bytes() == content for name, content in samples.items())
     uninstaller, = folder.glob("unins*.exe")
     subprocess.run([str(uninstaller), *silent], check=True, timeout=900)
     assert_unregistered()

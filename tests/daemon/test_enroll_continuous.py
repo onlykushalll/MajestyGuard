@@ -641,12 +641,20 @@ def test_self_test_exercises_pipeline_without_camera_or_ui_loop(monkeypatch):
         return analyzer, liveness
 
     import cv2
-    monkeypatch.setattr(cv2, "VideoCapture", lambda *a, **k: pytest.fail("camera opened in --self-test"))
-    monkeypatch.setattr(run, "_load_window", lambda: object)
-    monkeypatch.setattr(run, "_build_analyzer", fake_build_analyzer)
+    import import_speedups
 
-    assert run.main(["--self-test"]) == 0
-    assert seen == {"detect": 1, "liveness": 1, "closed": 1}
+    # The fake analyzer never loads face_engine; undo stubs on exit so later tests stay isolated.
+    stubbed = import_speedups.skip_unused_insightface_modules()
+    try:
+        monkeypatch.setattr(cv2, "VideoCapture", lambda *a, **k: pytest.fail("camera opened in --self-test"))
+        monkeypatch.setattr(run, "_load_window", lambda: object)
+        monkeypatch.setattr(run, "_build_analyzer", fake_build_analyzer)
+
+        assert run.main(["--self-test"]) == 0
+        assert seen == {"detect": 1, "liveness": 1, "closed": 1}
+    finally:
+        for name in stubbed:
+            sys.modules.pop(name, None)
 
 
 def test_build_analyzer_fails_closed_when_model_verification_fails(monkeypatch):
@@ -672,6 +680,95 @@ def test_build_analyzer_requires_models_for_both_packs(monkeypatch):
 
     assert len(calls) == 2
     assert all(kw.get("require_models") is True for _, kw in calls)
+
+
+def test_enrollment_worker_hides_raw_exception_text_and_preserves_saved_status(monkeypatch, tmp_path):
+    class _Signal:
+        def __init__(self):
+            self.handlers = []
+
+        def connect(self, fn):
+            self.handlers.append(fn)
+
+        def emit(self, *args):
+            for fn in self.handlers:
+                fn(*args)
+
+    class _Label:
+        def setText(self, _text):
+            pass
+
+    def _run_case(*, fail_after_commit):
+        import threading
+
+        emitted = []
+        recorded = []
+        finished = threading.Event()
+
+        class _FakeWindow:
+            def __init__(self):
+                self.cancel_requested = _Signal()
+                self.save_requested = _Signal()
+                self.feedback_signal = _Signal()
+                self.check_signal = _Signal()
+                self.review_signal = _Signal()
+                self.preview_signal = _Signal()
+                self.result_signal = _Signal()
+                self.result_signal.connect(lambda ok, msg: (emitted.append((ok, msg)), finished.set()))
+                self.title = _Label()
+                self.hint = _Label()
+
+            def set_loading(self, _flag):
+                pass
+
+            def show(self):
+                pass
+
+        class _FakeApp:
+            def exec(self):
+                finished.wait(timeout=5.0)
+                return 0
+
+        import enrollment_gate as gate
+        monkeypatch.setattr(gate, "prepare_enrollment", lambda *_a, **_k: True)
+        monkeypatch.setattr(gate, "write_result", lambda *_a, **_k: None)
+        monkeypatch.setattr(run, "_record_failure", lambda path: recorded.append(path))
+        monkeypatch.setattr(run, "_load_window", lambda: _FakeWindow)
+        import PyQt6.QtWidgets as qtw
+        monkeypatch.setattr(qtw.QApplication, "instance", staticmethod(lambda: _FakeApp()))
+
+        if not fail_after_commit:
+            def _boom(_cfg):
+                raise RuntimeError(r"C:\Users\secret_user\embeddings.npy denied")
+            monkeypatch.setattr(run, "_build_analyzer", _boom)
+        else:
+            monkeypatch.setattr(run, "_build_analyzer", lambda _cfg: (object(), None))
+            import virtual_camera_detector as vcd
+            monkeypatch.setattr(vcd, "is_virtual_camera", lambda _idx: False)
+            monkeypatch.setattr(run, "open_enrollment_camera", lambda *_a, **_k: SimpleNamespace(release=lambda: None))
+            monkeypatch.setattr(run, "run_session", lambda *_a, **_k: SimpleNamespace(reason="complete"))
+            monkeypatch.setattr(run, "finish", lambda *_a, **_k: SimpleNamespace(ok=True, selected=3, message="Saved"))
+            def _prune_boom(_paths):
+                raise OSError(r"C:\Users\secret_user\bak locked")
+            monkeypatch.setattr(gate, "prune_backups", _prune_boom)
+
+        gallery = tmp_path / ("after" if fail_after_commit else "before") / "embeddings_v2.npy"
+        gallery.parent.mkdir(parents=True, exist_ok=True)
+        meta = gallery.with_name("meta.json")
+        run.main(["--gallery", str(gallery), "--meta", str(meta)])
+        return emitted, recorded
+
+    emitted_fail, recorded_fail = _run_case(fail_after_commit=False)
+    assert len(emitted_fail) == 1
+    assert emitted_fail[0] == (False, "Enrollment failed (RuntimeError). Nothing was saved.")
+    assert "secret_user" not in emitted_fail[0][1]
+    assert len(recorded_fail) == 1
+
+    emitted_saved, recorded_saved = _run_case(fail_after_commit=True)
+    assert len(emitted_saved) == 1
+    assert emitted_saved[0] == (True, "Enrollment saved, but post-save cleanup failed (OSError).")
+    assert "secret_user" not in emitted_saved[0][1]
+    assert recorded_saved == []
 
 
 # ---- what the person is told ----------------------------------------------

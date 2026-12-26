@@ -611,6 +611,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     def worker() -> None:
         cap = liveness = None
+        committed = False
         try:
             analyzer, liveness = _build_analyzer(config)
             if stop.is_set():
@@ -676,6 +677,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                              review=review, commit=tracked_commit)
                 status["code"] = 0 if res.ok else 1
                 if res.ok and not args.dry_run:
+                    committed = True
                     gate.prune_backups([args.gallery, args.meta])
                     gate.write_result(args.gallery.parent, "ok", f"{res.selected} templates")
                 window.result_signal.emit(res.ok, res.message)
@@ -690,10 +692,16 @@ def main(argv: Optional[list[str]] = None) -> int:
                 window.result_signal.emit(False, copy)
         except Exception as exc:  # keep the window honest instead of dying silently
             log.exception("Enrollment failed")
-            if not args.dry_run:
-                _record_failure(args.gallery)
-            collector.discard()
-            window.result_signal.emit(False, f"Enrollment failed: {exc}. Nothing was saved.")
+            if committed:
+                window.result_signal.emit(
+                    True,
+                    f"Enrollment saved, but post-save cleanup failed ({type(exc).__name__}).",
+                )
+            else:
+                if not args.dry_run:
+                    _record_failure(args.gallery)
+                collector.discard()
+                window.result_signal.emit(False, f"Enrollment failed ({type(exc).__name__}). Nothing was saved.")
         finally:
             collector.discard()
             release_capture(cap)

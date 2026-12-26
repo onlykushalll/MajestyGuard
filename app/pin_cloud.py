@@ -84,6 +84,7 @@ class PinCloud(QWidget):
         self.field.setPlaceholderText("6 to 12 digits" if title == "Set MajestyGuard PIN" else "")
         self.field.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
         self.field.returnPressed.connect(self.accept)
+        self.field.textEdited.connect(self._reset_idle)
         row.addWidget(self.field, 1)
         self.submit = QPushButton("\u2192", self.content)
         self.submit.setObjectName("pinSubmit")
@@ -184,6 +185,10 @@ class PinCloud(QWidget):
                     chain[(chain.index(obj)+step) % len(chain)].setFocus()
                     return True
         return super().eventFilter(obj, event)
+
+    def _reset_idle(self, _text=None):
+        if not self._done and self.isVisible():
+            self.expiry.start()
 
     def reject(self):
         self._done = True

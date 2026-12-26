@@ -92,3 +92,30 @@ def test_missing_verifier_does_not_disable_configured_action_pin(tmp_path, monke
     assert not lock.check("780419")[0]
     assert lock.remove()
     assert not lock.configured
+
+
+def test_transient_read_only_write_failure_does_not_brick_pin(tmp_path, monkeypatch):
+    import os
+    import stat
+
+    monkeypatch.setattr("app.access_pin._ROUNDS", 100)
+    path = tmp_path / "appearance.ini"
+    now = [1000.0]
+    settings = QSettings(str(path), QSettings.Format.IniFormat)
+    lock = AccessPin(
+        settings,
+        clock=lambda: now[0],
+        monotonic=lambda: now[0],
+        protect=lambda v: v,
+        unprotect=lambda v: v,
+    )
+    assert lock.set_pin("780419")
+    os.chmod(path, stat.S_IREAD)
+    try:
+        assert lock.check("193572") == (False, "PIN verification is unavailable. Try again shortly.")
+    finally:
+        os.chmod(path, stat.S_IREAD | stat.S_IWRITE)
+    now[0] += 30
+    assert lock.check("780419") == (True, "")
+    assert lock.remove()
+    assert not lock.configured

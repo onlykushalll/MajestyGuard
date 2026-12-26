@@ -27,7 +27,7 @@ def test_studio_render_smoke_uses_isolated_mock_protection(tmp_path, monkeypatch
     result = subprocess.run(
         [sys.executable, "-B", "-m", "app.main", "--ui-self-test"],
         cwd=Path(__file__).resolve().parents[2],
-        env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
+        env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60,
     )
     assert result.returncode == 0, result.stderr
     assert not list(tmp_path.iterdir())

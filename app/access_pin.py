@@ -95,22 +95,26 @@ class AccessPin:
             return None
 
     def _sync(self, value):
-        previous = {key: self.settings.value(key) for key in (_KEY, _REQUIRED)}
+        # QSettings keeps its first error for the life of the object, so each write uses a new one.
+        file_name = getattr(self.settings, "fileName", None)
+        fmt = getattr(self.settings, "format", None)
+        store = type(self.settings)(file_name(), fmt()) if callable(file_name) and callable(fmt) else self.settings
+        previous = {key: store.value(key) for key in (_KEY, _REQUIRED)}
         if value is None:
-            self.settings.remove(_KEY)
-            self.settings.remove(_REQUIRED)
+            store.remove(_KEY)
+            store.remove(_REQUIRED)
         else:
-            self.settings.setValue(_KEY, value)
-            self.settings.setValue(_REQUIRED, True)
-        self.settings.sync()
-        if self.settings.status() == self.settings.Status.NoError:
+            store.setValue(_KEY, value)
+            store.setValue(_REQUIRED, True)
+        store.sync()
+        if store.status() == store.Status.NoError:
             return True
         for key, prior in previous.items():
             if prior is None:
-                self.settings.remove(key)
+                store.remove(key)
             else:
-                self.settings.setValue(key, prior)
-        self.settings.sync()
+                store.setValue(key, prior)
+        store.sync()
         return False
 
     def _save(self, row):

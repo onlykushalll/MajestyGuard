@@ -277,6 +277,7 @@ class LivenessDetector:
         self._in_blink = False
         self._face_center_history.clear()
         self._frame_hashes.clear()
+        self._clear_loop_evidence()
         self.ambiguous_crop = False
         self.liveness_missing = True
         self._duplicate_frame_count = 0
@@ -1303,7 +1304,7 @@ class LivenessDetector:
     @property
     def similar_crops(self) -> bool:
         """A repeated sample isn't fresh evidence, even before a replay hold."""
-        return getattr(self, "_current_crop_repeated", False) and 3 <= self._duplicate_frame_count <= 5
+        return getattr(self, "_current_crop_repeated", False) and self._duplicate_frame_count >= 3
 
     @property
     def identical_crop(self) -> bool:
@@ -1319,6 +1320,36 @@ class LivenessDetector:
             mode, getattr(self, "_previous_crop_comparison", "unknown"), self.replay_hold_seconds(),
         )
 
+    # Similar crops alone do not prove replay: a still face looks the same too.
+    # A lockout needs byte-exact recurrence, or motion that repeats at one period.
+    _LOOP_SAME = 2.0   # mean |grey| difference between mean-removed 16x16 crops
+    _LOOP_MOVE = 4.0   # above this the face moved since the previous sample
+    _LOOP_HITS = 4     # consecutive moving samples recurring at the same lag
+
+    def _clear_loop_evidence(self) -> None:
+        for _, thumb in getattr(self, "_loop_samples", ()):
+            thumb.fill(0)
+        self._loop_samples = deque(maxlen=30)
+        self._loop_lag = self._loop_hits = 0
+
+    def _proves_replay(self, roi: np.ndarray, small: np.ndarray) -> bool:
+        if getattr(self, "_loop_samples", None) is None:
+            self._clear_loop_evidence()
+        samples = self._loop_samples
+        digest = hashlib.blake2b(roi.tobytes(), digest_size=16).digest()
+        thumb = small.astype(np.float32) - float(small.mean())
+        exact = any(digest == seen for seen, _ in samples)
+        lag = 0
+        if samples and float(np.abs(thumb - samples[-1][1]).mean()) > self._LOOP_MOVE:
+            # Nearest earlier match, so one loop period gives one stable lag.
+            # Back-and-forth motion retraces in reverse, so its lag keeps changing.
+            lag = next((n for n in range(2, len(samples) + 1)
+                        if float(np.abs(thumb - samples[-n][1]).mean()) < self._LOOP_SAME), 0)
+        self._loop_hits = 0 if not lag else (self._loop_hits + 1 if lag == self._loop_lag else 1)
+        self._loop_lag = lag
+        samples.append((digest, thumb))
+        return exact or self._loop_hits >= self._LOOP_HITS
+
     def _replay_detection(self, roi: np.ndarray) -> float:
         frame_hash = self._dhash(roi)
         self.ambiguous_crop = False
@@ -1327,6 +1358,7 @@ class LivenessDetector:
         # not just the immediately preceding one (loops are non-consecutive).
         small = cv2.cvtColor(cv2.resize(roi, (16, 16), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
         structure = np.packbits(small > small.mean()).tobytes()
+        proven = self._proves_replay(roi, small)
 
         # Check raw sensor noise floor between consecutive frames
         cmos_noise = False
@@ -1350,7 +1382,7 @@ class LivenessDetector:
         hashes.append(frame_hash + structure)
         matches = len(coarse)
         self._current_crop_repeated = bool(matches)
-        if (coarse and comparison != "identical" and not self.replay_flagged_this_session()
+        if (coarse and not proven and comparison != "identical" and not self.replay_flagged_this_session()
                 and small.std() >= 8 and all(len(h) == 40 and
                     self._hamming_distance(h[8:], structure) > 64 for h in coarse)):
             # A gross disagreement is inconclusive, never evidence of life.
@@ -1358,7 +1390,7 @@ class LivenessDetector:
             self.ambiguous_crop = True
             return 0.5
 
-        if matches == 0:
+        if matches == 0 and not proven:
             self._duplicate_frame_count = max(0, self._duplicate_frame_count - 1)
             return 0.95
 
@@ -1380,5 +1412,7 @@ class LivenessDetector:
             return 0.8
         if self._duplicate_frame_count <= 5:
             return 0.5
-        # Many duplicates = video loop or static photo
-        return 0.1
+        if proven or self.replay_flagged_this_session():
+            return 0.1
+        # Still face or still picture: not fresh evidence (similar_crops), no lockout.
+        return 0.5

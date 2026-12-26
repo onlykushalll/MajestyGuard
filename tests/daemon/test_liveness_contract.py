@@ -304,27 +304,63 @@ def test_resets_clear_attention_and_zero_last_raw_roi():
     assert det._replay_flagged_at is None
 
 
-def test_cmos_noise_cannot_reset_tripped_replay_or_excuse_sustained_replay():
-    det = LivenessDetector(model_dir="", defer_heavy_models=True)
-    rng = np.random.default_rng(7)
-    grad = np.linspace(20, 220, 128, dtype=np.uint8)
-    base = np.broadcast_to(grad[None, :, None], (128, 128, 3)).copy()
+def _textured(dx=0.0):
+    yy, xx = np.mgrid[0:128, 0:128]
+    grey = 120 + 60 * np.sin((xx - dx) / 11.0) + 40 * np.cos(yy / 17.0) + 30 * np.sin((xx - dx + yy) / 7.0)
+    return np.repeat(np.clip(grey, 0, 255)[:, :, None], 3, axis=2)
 
-    penalties = []
-    for _ in range(10):
-        noise = rng.integers(-3, 4, size=base.shape, dtype=np.int16)
-        noisy = np.clip(base.astype(np.int16) + noise, 0, 255).astype(np.uint8)
-        penalties.append(det._replay_detection(noisy))
 
-    assert penalties[0] == pytest.approx(0.95)
-    assert penalties[-1] < 0.3
+def _sensor(image, rng):
+    return np.clip(image + rng.normal(0, 2.0, image.shape), 0, 255).astype(np.uint8)
 
-    det._replay_flagged_at = time.monotonic()
-    prev_dups = det._duplicate_frame_count
-    noisy_again = np.clip(base.astype(np.int16) + 2, 0, 255).astype(np.uint8)
-    p = det._replay_detection(noisy_again)
-    assert det._duplicate_frame_count > prev_dups
-    assert p < 0.3
+
+def _feed(det, frames):
+    """Run frames the way score_fast does; return how many counted as evidence."""
+    evidence = 0
+    for frame in frames:
+        det._begin_sample()
+        if det._replay_detection(frame) < 0.3:
+            det._flag_repeated_frames("fast")
+        elif not (det.ambiguous_crop or det.identical_crop or det.similar_crops):
+            evidence += 1
+    return evidence
+
+
+_CYCLE = (0, 6, 12, 18, 24, 30, 36, 42)
+
+
+def test_still_face_with_sensor_noise_is_inconclusive_not_locked_out():
+    det, rng = LivenessDetector(model_dir="", defer_heavy_models=True), np.random.default_rng(7)
+    # Also covers a still picture: it gets no more evidence than before, only no hold.
+    assert _feed(det, [_sensor(_textured(), rng) for _ in range(90)]) <= 4
+    assert det.similar_crops and not det.replay_flagged_this_session()
+    det.reset_temporal_buffers()
+    assert _feed(det, [_sensor(_textured(), rng) for _ in range(30)]) == 0
+
+
+def test_back_and_forth_motion_is_not_a_loop():
+    det, rng = LivenessDetector(model_dir="", defer_heavy_models=True), np.random.default_rng(7)
+    ping = _CYCLE + _CYCLE[-2:0:-1]
+    _feed(det, [_sensor(_textured(d), rng) for _ in range(4) for d in ping])
+    assert not det.replay_flagged_this_session()
+
+
+@pytest.mark.parametrize("noisy", [False, True], ids=["injected", "camera-filmed"])
+def test_multi_frame_video_loop_still_locks_out(noisy):
+    det, rng = LivenessDetector(model_dir="", defer_heavy_models=True), np.random.default_rng(7)
+    show = (lambda d: _sensor(_textured(d), rng)) if noisy else (lambda d: _textured(d).astype(np.uint8))
+    _feed(det, [show(d) for _ in range(5) for d in _CYCLE])
+    assert det.replay_flagged_this_session()
+
+
+def test_noise_cannot_clear_or_excuse_an_active_replay_hold():
+    det, rng = LivenessDetector(model_dir="", defer_heavy_models=True), np.random.default_rng(7)
+    frozen = _textured().astype(np.uint8)
+    _feed(det, [frozen] * 10)
+    assert det.replay_hold_seconds() == 300
+    det.reset_temporal_buffers()
+    det._begin_sample()
+    assert det._replay_detection(_sensor(_textured(), rng)) < 0.3
 
 
 def test_different_vertical_patterns_are_not_a_replay_of_a_horizontal_hash():

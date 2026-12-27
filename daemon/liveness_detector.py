@@ -319,6 +319,10 @@ class LivenessDetector:
             self._attention.reset()
         self._onnx_consecutive_failures = 0  # E-2: proper field reset
 
+    # Enrollment asks the person to hold still, so stillness must not count against
+    # them there. Frozen streams, returning bytes and loops are rejected either way.
+    reject_still_crops = True
+
     def _reset_capture_replay_state(self) -> None:
         """Counters that only mean something within one unbroken capture."""
         self._frozen_frames = 0
@@ -1464,12 +1468,15 @@ class LivenessDetector:
             return 0.95
 
         self._duplicate_frame_count += 1
-        self._current_crop_repeated = self._duplicate_frame_count > self._STATIC_EVIDENCE
+        self._current_crop_repeated = (self.reject_still_crops
+                                       and self._duplicate_frame_count > self._STATIC_EVIDENCE)
         # A tripped hold is never relaxed by sensor noise.
         if self.replay_flagged_this_session():
             return 0.1
         if self._frozen_frames:   # cameras occasionally repeat a buffer
             return 0.8 if self._frozen_frames <= 2 else 0.5
+        if not self.reject_still_crops:
+            return 0.95
         if self._duplicate_frame_count <= 2:
             return 0.85
         if self._duplicate_frame_count <= self._STATIC_EVIDENCE:

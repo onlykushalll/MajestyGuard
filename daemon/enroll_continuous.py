@@ -464,6 +464,7 @@ def _build_analyzer(config: CoverageConfig):
     log.info("Loading liveness model")
     liveness = LivenessDetector(model_dir=str(live_dir), defer_heavy_models=True)
     liveness.reset_session()
+    liveness.reject_still_crops = False
 
     analyzer = Analyzer(
         detect=app.detect, measure_quality=measure_face_quality,

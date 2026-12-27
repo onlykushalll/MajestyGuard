@@ -20,6 +20,9 @@ _IID_PROPERTY_BAG = "55272a00-42cb-11ce-8135-00aa004bb851"
 _VT_BSTR = 8
 # Device paths that belong to software, not to a camera on a bus.
 _SOFTWARE_PREFIXES = ("\\\\?\\root#", "\\\\?\\sw#", "\\\\?\\swd#vcamdevapi")
+# Stands in for a camera whose properties could not be read, so later indexes stay
+# aligned. Compare by identity: a filter cannot produce this object by naming itself.
+UNREADABLE: Tuple[str, str] = ("<unreadable>", "")
 
 
 class _Variant(ctypes.Structure):
@@ -82,7 +85,8 @@ def media_foundation_indexes_are_safe() -> bool:
     """Media Foundation numbers cameras differently from DirectShow, so open through
     it only when DirectShow sees at least one camera and no Plug and Play camera is software."""
     devices = directshow_cameras()
-    return bool(devices) and all(not path or is_hardware_path(path) for _name, path in devices)
+    return bool(devices) and all(device is not UNREADABLE and (not device[1] or is_hardware_path(device[1]))
+                                 for device in devices)
 
 
 def directshow_cameras() -> Optional[List[Tuple[str, str]]]:
@@ -131,7 +135,7 @@ def directshow_cameras() -> Optional[List[Tuple[str, str]]]:
                 # IMoniker::BindToStorage is vtable slot 9.
                 if _call(moniker, 9, (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, out),
                          None, None, _guid(_IID_PROPERTY_BAG), ctypes.byref(bag)) != 0:
-                    found.append(("", ""))  # keep later indexes aligned
+                    found.append(UNREADABLE)
                     continue
                 plug_and_play = _display_name(moniker, ole32).startswith("@device:pnp:")
                 found.append((_read(bag, "FriendlyName", oleaut32),

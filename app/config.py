@@ -2,12 +2,16 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import uuid
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from daemon.session_monitor import LOCK_KEYS
+
+log = logging.getLogger(__name__)
+_warned_paths: set[str] = set()  # one warning per file until it reads cleanly again
 
 
 DEFAULT_IDLE_TIMEOUT_SECONDS = 60
@@ -66,8 +70,18 @@ def load_settings(path: Path) -> RuntimeSettings:
     try:
         with path.open("rb") as stream:
             data = json.loads(stream.read(8192).decode("utf-8"))
-    except (OSError, ValueError, RecursionError):
+        if not isinstance(data, dict):
+            raise ValueError("settings root is not an object")
+    except FileNotFoundError:
         return RuntimeSettings()
+    except (OSError, ValueError, RecursionError) as exc:
+        if str(path) not in _warned_paths:
+            _warned_paths.add(str(path))
+            # The defaults turn off the optional Windows lock and guarded overlay.
+            log.warning("settings.json is unreadable (%s); using defaults, so saved lock "
+                        "options are not applied", type(exc).__name__)
+        return RuntimeSettings()
+    _warned_paths.discard(str(path))
     return _validated_settings(data)
 
 

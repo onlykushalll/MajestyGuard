@@ -821,6 +821,7 @@ def test_verification_timing_reports_first_stage_times_once(monkeypatch, tmp_pat
     daemon._mark_verification_phase("camera_ready")
     daemon._mark_verification_phase("first_frame")
     now["value"] = 101.0
+    daemon._first_verify_frame_at = 100.0  # the fast window, counted from there, is over
 
     def owner_frame(_frame, *, liveness_mode):
         assert liveness_mode == "full"
@@ -876,14 +877,15 @@ def test_soft_lock_burst_falls_through_to_full_liveness_after_fast_window(monkey
     monkeypatch.setattr(daemon_main, "BURST_FAST_PATH_SECONDS", 5.0)
     face_engine = FakeFaceEngine([
         _result(score=0.79, liveness=0.84, quality=0.90, height=0.50, center=0.10, presence=0.80),
-    ])
+    ] * 2)
     daemon = _bare_daemon(State.SOFT_LOCK, face_engine)
     daemon._start_soft_lock_verification("space")
+    daemon._tick_soft_lock(frame=object(), frame_no=1)   # the window starts at the first frame
     now["value"] = 106.0
 
     daemon._tick_soft_lock(frame=object(), frame_no=6)
 
-    assert face_engine.liveness_modes == ["full"]
+    assert face_engine.liveness_modes == ["fast", "full"]
 
 
 def test_soft_lock_strict_fast_path_requires_three_passes_before_active(monkeypatch):

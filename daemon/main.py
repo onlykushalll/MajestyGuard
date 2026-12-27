@@ -69,7 +69,7 @@ from camera_health import (
 from idle_monitor import get_idle_seconds, read_idle_timeout
 from ipc_server import IPCServer, ServiceIPCServer
 from presence import MotionFilter, PresenceDetector
-from virtual_camera_detector import keep_virtual_camera_check_warm
+from virtual_camera_detector import invalidate_camera_cache, keep_virtual_camera_check_warm
 from loop_watchdog import LoopStallGuard, should_idle_lock_while_stalled
 from pipe_security import build_user_pipe_security_attributes, verify_client_identity
 from session_monitor import SessionEvent, SessionMonitor, input_desktop_available, windows_session_locked
@@ -127,6 +127,10 @@ FRAME_INTERVAL_S = 1.0 / TARGET_FPS
 CAMERA_RETRY_ATTEMPTS = _env_int("MG_CAMERA_RETRY_ATTEMPTS", 10, 1)
 CAMERA_RETRY_DELAY_S = _env_float("MG_CAMERA_RETRY_DELAY_S", 2.0, 0.0, 60.0)
 CAMERA_UNAVAILABLE_RETRY_S = _env_float("MG_CAMERA_UNAVAILABLE_RETRY_S", 30.0, 0.1, 3600.0)
+# A USB camera can re-enumerate a few seconds after the machine resumes. Until
+# then a failed open is retried instead of being declared a camera fault.
+RESUME_CAMERA_GRACE_S = _env_float("MG_RESUME_CAMERA_GRACE_S", 5.0, 0.0, 30.0)
+RESUME_CAMERA_RETRY_S = 0.5
 CAMERA_READ_FAILURES_BEFORE_UNAVAILABLE = _env_int("MG_CAMERA_READ_FAILURES_BEFORE_UNAVAILABLE", 3, 1)
 # A camera call that blocks the main loop longer than this lets the guard thread take over the
 # idle soft-lock and emergency lock (see loop_watchdog.py).
@@ -160,6 +164,9 @@ PERSISTENT_IDLE_LOOP = os.environ.get("MG_PERSISTENT_IDLE_LOOP", "0") == "1"
 PASSIVE_FPS = _env_float("MG_PASSIVE_FPS", 0.0, 0.0, 5.0)
 PASSIVE_LOOP_SLEEP_S = 0.5 if PASSIVE_FPS <= 0 else max(0.2, 1.0 / PASSIVE_FPS)
 BURST_FAST_PATH_SECONDS = _env_float("MG_BURST_FAST_PATH_SECONDS", 5.0, 0.5, 10.0)
+# The fast window starts at the first frame, but a slow camera may not push it
+# past the point where the full path still has this long before the deadline.
+BURST_FULL_RESERVE_SECONDS = 6.0
 BURST_FAST_LIVENESS_THRESHOLD = _env_float("MG_BURST_FAST_LIVENESS_THRESHOLD", 0.82, 0.70, 0.99)
 BURST_FAST_CONFIRM_FRAMES = _env_int("MG_BURST_FAST_CONFIRM_FRAMES", 3, 1)
 
@@ -915,6 +922,7 @@ class MajestyGuardDaemon:
     def _clear_camera_fault(self) -> None:
         if getattr(self, "_camera_fault_active", False):
             self._camera_fault_active = False
+            invalidate_camera_cache()  # the device that came back may not be the one that left
             log.info("[Camera] recovered - normal verification resumes")
         self._write_camera_health_snapshot()
 
@@ -989,8 +997,12 @@ class MajestyGuardDaemon:
         self._release_camera()
         health = self._camera_health_tracker()
         max_attempts = max(1, max_attempts)
-        for attempt in range(1, max_attempts + 1):
-            log.info("Opening camera index %d (attempt %d/%d)", CAMERA_INDEX, attempt, max_attempts)
+        entry_epoch = gate.epoch
+        attempt = 0
+        while True:
+            attempt += 1
+            log.info("Opening camera index %d (attempt %d/%d)",
+                     CAMERA_INDEX, attempt, max(attempt, max_attempts))
             for backend in health.backends():
                 if superseded():
                     return False
@@ -1019,18 +1031,28 @@ class MajestyGuardDaemon:
                 if self._cap is cap:
                     self._cap = None
                 release_capture(cap)
-            if attempt < max_attempts and retry_delay_s > 0:
-                if superseded():
+            settling = time.monotonic() < getattr(self, "_resume_grace_until", 0.0)
+            if attempt >= max_attempts and not settling:
+                break
+            if superseded():
+                return False
+            if settling:
+                # Nothing else runs while this waits, so give way to any queued
+                # lock or session event instead of declaring a fault.
+                self._loop_guard().beat()
+                self._stop.wait(RESUME_CAMERA_RETRY_S)
+                if gate.is_stale(entry_epoch, self._pending_session_count()):
                     return False
+            elif retry_delay_s > 0:
                 self._loop_wake.wait(retry_delay_s)
         with gate.lock:
             if superseded():
                 return False
             self._last_camera_retry_at = time.monotonic()
-            health.record_open_failure(f"after {max_attempts} attempt(s)")
+            health.record_open_failure(f"after {attempt} attempt(s)")
             log.error(
                 "[Camera] unavailable after %d attempt(s): %s (next retry in %.0fs)",
-                max_attempts,
+                attempt,
                 health.diagnosis().overlay_text(),
                 health.seconds_until_retry(),
             )
@@ -1230,6 +1252,7 @@ class MajestyGuardDaemon:
                 self._resume_deadline = time.monotonic() + 5.
             else:
                 self._resumed_by_fallback = _from_resume_deadline
+                self._resume_grace_until = time.monotonic() + RESUME_CAMERA_GRACE_S
                 if getattr(self, "_standby", None) is not None:
                     self._standby.resumed(time.monotonic())
             self._break_owner_consensus()
@@ -2114,16 +2137,25 @@ class MajestyGuardDaemon:
             if mtime != getattr(self, "_settings_mtime", None):
                 with settings_file.open("rb") as stream:
                     data = json.loads(stream.read(8192).decode("utf-8"))
-                val = data.get("idle_timeout_seconds") if isinstance(data, dict) else None
+                if not isinstance(data, dict):
+                    raise ValueError("settings root is not an object")
+                val = data.get("idle_timeout_seconds")
                 if isinstance(val, int) and not isinstance(val, bool) and 15 <= val <= 1800:
                     self._dynamic_idle_timeout = float(val)
                     if monitor := getattr(self, "session_monitor", None):
                         monitor.prefer_shortcut(data.get("lock_shortcut", "L"))
                     self._settings_mtime = mtime
                     log.info("Hot-reloaded idle timeout from settings.json: %.0fs", self._dynamic_idle_timeout)
-        except (OSError, ValueError, RecursionError):
+        except FileNotFoundError:
+            pass  # not written yet
+        except (OSError, ValueError, RecursionError) as exc:
             # Keep the last known setting and retry the same revision next poll.
-            pass
+            if not getattr(self, "_settings_warned", False):
+                self._settings_warned = True
+                log.warning("settings.json is unreadable (%s): saved lock options are not being applied",
+                            type(exc).__name__)
+        else:
+            self._settings_warned = False
         return float(getattr(self, "_dynamic_idle_timeout", SOFT_LOCK_IDLE_SECONDS))
 
     def _maybe_enter_soft_lock_for_input_idle(self) -> bool:
@@ -2551,6 +2583,8 @@ class MajestyGuardDaemon:
                     self.ipc.broadcast_state(self._lock_overlay_state_name(), detail="Press Space to verify")
             return
 
+        if getattr(self, "_first_verify_frame_at", 0.0) <= 0.0:
+            self._first_verify_frame_at = time.monotonic()
         liveness_mode = self._soft_lock_liveness_mode()
         self._mark_verification_phase(f"{liveness_mode}_started")
         if liveness_mode == "full":
@@ -2717,9 +2751,14 @@ class MajestyGuardDaemon:
         started_at = getattr(self, "_soft_lock_verification_started_at", 0.0)
         if started_at <= 0.0:
             return "full"
-        if time.monotonic() - started_at <= BURST_FAST_PATH_SECONDS:
-            return "fast"
-        return "full"
+        fast_until = started_at + BURST_FAST_PATH_SECONDS
+        first_frame_at = getattr(self, "_first_verify_frame_at", 0.0)
+        if first_frame_at >= started_at:
+            # Camera open and model restore do not use up the window.
+            fast_until = max(fast_until, min(
+                first_frame_at + BURST_FAST_PATH_SECONDS,
+                started_at + SOFT_LOCK_VERIFY_WINDOW_SECONDS - BURST_FULL_RESERVE_SECONDS))
+        return "fast" if time.monotonic() <= fast_until else "full"
 
     def _is_soft_lock_passive(self) -> bool:
         if self.state not in (State.SOFT_LOCK, State.SOCIAL_LOCK, State.HOSTILE_LOCK):
@@ -2817,6 +2856,7 @@ class MajestyGuardDaemon:
         self._start_attempt("soft_lock_verify")
         self._soft_lock_verify_until = now + SOFT_LOCK_VERIFY_WINDOW_SECONDS
         self._soft_lock_verification_started_at = now
+        self._first_verify_frame_at = 0.0
         self._verification_phase_ms = {}
         audit_log.record("verify_requested", by=detail)
         self._absent_frames = 0

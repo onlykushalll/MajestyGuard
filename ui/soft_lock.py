@@ -771,6 +771,26 @@ def _atexit_release_all():
 atexit.register(_atexit_release_all)
 
 
+# Manual-lock entrance, in seconds after the lock. Paint only: the surface is
+# opaque and the keys work from the first frame.
+_INTRO_SETTLE_S = 0.65
+_INTRO_BLOOM_S = 0.45
+_INTRO_RING = (0.06, 0.46)  # delay, duration
+# part: (delay, duration, starting offset in layout px; negative drops from above)
+_INTRO_ARRIVALS = {
+    "card": (0.08, 0.34, 18.0),
+    "status": (0.18, 0.28, -10.0),
+    "space": (0.24, 0.30, 14.0),
+    "tab": (0.32, 0.30, 14.0),
+    "brand": (0.34, 0.30, 8.0),
+}
+
+
+def _ease_out(age: float, delay: float, duration: float) -> float:
+    t = min(1.0, max(0.0, (age - delay) / duration))
+    return 1.0 - (1.0 - t) ** 3
+
+
 class _BackdropResults(QObject):
     """Worker-owned delivery survives widget teardown; Qt disconnects the receiver."""
     ready = pyqtSignal(QImage, object, int, int)
@@ -813,6 +833,7 @@ class SoftLockOverlay(QWidget):
         self._allow_close = False
         self._lock_shown_at = None
         self._manual_intro_at = None
+        self._intro_age = None  # set for the duration of one entrance paint
         self._backdrop_start = None
         self._windows_lock_retry_at = 0.0
         self._windows_lock_requested = False
@@ -1552,49 +1573,62 @@ class SoftLockOverlay(QWidget):
             painter.setOpacity(self._opacity_value * (mix if locked else 1.))
             painter.drawPixmap(self.rect(), self._background)
 
-        intro_age = None
+        self._intro_age = None
         if self._manual_intro_at is not None and not self._reduce_motion:
-            intro_age = max(0., time.monotonic() - self._manual_intro_at)
-            # Luminous veil sweep expanding over the opaque backdrop (never reveals desktop).
-            if intro_age < 0.56:
-                p = intro_age / 0.56
-                ep = 1. - (1. - p) ** 3
-                hud = self._hud_rect()
-                center = QPointF(hud.center().x(), hud.center().y())
-                span = max(hud.width(), hud.height())
-                radius = span * (0.16 + 0.88 * ep)
-                bloom = QRadialGradient(center, radius)
-                ring_alpha = int(115 * (1. - ep) ** 1.35)
-                core_alpha = int(72 * (1. - ep))
-                bloom.setColorAt(0.0, QColor(255, 255, 255, core_alpha))
-                bloom.setColorAt(0.58, self._accent(ring_alpha))
-                bloom.setColorAt(0.84, QColor(255, 255, 255, ring_alpha // 2))
-                bloom.setColorAt(1.0, QColor(255, 255, 255, 0))
-                painter.save()
-                painter.setOpacity(1.0)
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(bloom)
-                painter.drawRect(self.rect())
-                painter.restore()
+            age = max(0., time.monotonic() - self._manual_intro_at)
+            if age >= _INTRO_SETTLE_S:
+                self._manual_intro_at = None
+            else:
+                self._intro_age = age
+                self._paint_entrance_light(painter, age)
 
         painter.setOpacity(self._opacity_value)
-        hud_shift = 0.0
-        if intro_age is not None:
-            t = min(1., max(0., (intro_age - .12) / .32))
-            eased = 1. - (1. - t) ** 3
-            painter.setOpacity(painter.opacity() * eased)
-            hud_shift = 18.0 * (1. - eased)
-            if intro_age >= 0.56 and t >= 1.:
-                self._manual_intro_at = None
-        if hud_shift:
-            painter.save()
-            painter.translate(0.0, hud_shift)
         self._paint_clock(painter)
-        self._paint_corner_status(painter)
-        self._paint_brand_signature(painter)
-        if hud_shift:
+        for part, paint in (("status", self._paint_corner_status), ("brand", self._paint_brand_signature)):
+            painter.save()
+            self._arrive(painter, part)
+            paint(painter)
             painter.restore()
+        self._intro_age = None
         painter.end()
+
+    def _paint_entrance_light(self, painter: QPainter, age: float) -> None:
+        """Aperture bloom and one ring pulse, drawn over the opaque backdrop."""
+        lay = self._layout()
+        s = lay.scale
+        hud = self._hud_rect()
+        painter.save()
+        painter.setOpacity(1.0)
+        if age < _INTRO_BLOOM_S:
+            ep = _ease_out(age, 0.0, _INTRO_BLOOM_S)
+            center = QPointF(hud.center().x(), hud.center().y())
+            bloom = QRadialGradient(center, max(hud.width(), hud.height()) * (0.16 + 0.88 * ep))
+            ring_alpha = int(115 * (1. - ep) ** 1.35)
+            bloom.setColorAt(0.0, QColor(255, 255, 255, int(72 * (1. - ep))))
+            bloom.setColorAt(0.58, self._accent(ring_alpha))
+            bloom.setColorAt(0.84, QColor(255, 255, 255, ring_alpha // 2))
+            bloom.setColorAt(1.0, QColor(255, 255, 255, 0))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(bloom)
+            painter.drawRect(self.rect())
+        ep = _ease_out(age, *_INTRO_RING)
+        if 0.0 < ep < 1.0:
+            grow = 44.0 * s * ep
+            pen = QPen(self._accent(int(170 * (1. - ep))), (2.4 - 1.6 * ep) * s)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(QRectF(*lay.card).adjusted(-grow, -grow, grow, grow),
+                                    38.0 * s + grow, 38.0 * s + grow)
+        painter.restore()
+
+    def _arrive(self, painter: QPainter, part: str) -> None:
+        """Fade and glide one HUD part in. The caller owns save() and restore()."""
+        if self._intro_age is None:
+            return
+        delay, duration, offset = _INTRO_ARRIVALS[part]
+        eased = _ease_out(self._intro_age, delay, duration)
+        painter.setOpacity(painter.opacity() * eased)
+        painter.translate(0.0, offset * self._layout().scale * (1. - eased))
 
     # ------------------------------------------------------------------ layout
     def _layout(self):
@@ -1674,6 +1708,8 @@ class SoftLockOverlay(QWidget):
         cx = lay.cx
         pulse = 0.5 + 0.5 * math.sin(self._phase * math.tau * 2.0)
         painter.save()
+        painter.save()
+        self._arrive(painter, "card")
 
         # State aura: a soft coloured glow behind the card in every non-idle state.
         if name not in {"locked_passive", "soft_locked"}:
@@ -1725,6 +1761,7 @@ class SoftLockOverlay(QWidget):
                          int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap), sub)
 
         self._paint_ruler(painter, lay, now)
+        painter.restore()
 
         # Glass key blocks: the only actions on this screen (the mouse is pinned).
         space, tab = _layout.key_models(name, self._state.detail or "", self._tab_gate.armed)
@@ -1738,8 +1775,11 @@ class SoftLockOverlay(QWidget):
             space = _layout.KeyModel("SPACE", "Retry face check", "Reload recognition", "idle")
         elif (self._state.multiple_faces or self._state.repeated_frames) and name == "verify_failed":
             space = _layout.KeyModel("SPACE", self._state.detail, "Camera paused", "dim")
-        self._paint_key(painter, QRectF(*lay.space_key), space, s)
-        self._paint_key(painter, QRectF(*lay.tab_key), tab, s)
+        for part, rect, model in (("space", lay.space_key, space), ("tab", lay.tab_key, tab)):
+            painter.save()
+            self._arrive(painter, part)
+            self._paint_key(painter, QRectF(*rect), model, s)
+            painter.restore()
         painter.restore()
 
     def _paint_ruler(self, painter: QPainter, lay, now) -> None:

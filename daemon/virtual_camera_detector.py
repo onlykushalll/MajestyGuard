@@ -43,6 +43,9 @@ logger = logging.getLogger("MajestyGuard.VirtualCameraDetector")
 # Note: SWD\ is included because many modern integrated webcams (Surface, Dell) 
 # present via the Software Device enumerator even though they are physical.
 _PHYSICAL_HW_ID_PREFIXES = frozenset(["USB\\", "PCI\\", "ACPI\\", "SWD\\"])
+# A DirectShow path alone is only trusted on a hardware bus. SWD\ is Windows'
+# software device enumerator, so it is not one of them.
+_DIRECTSHOW_BUS_PREFIXES = ("USB\\", "PCI\\", "ACPI\\")
 
 # Hardware ID prefixes that indicate software / virtual devices
 _VIRTUAL_HW_ID_PREFIXES = frozenset([
@@ -97,6 +100,11 @@ class VirtualCameraDetector:
         # L-1: cache keyed by camera_index — previously ignored index and cached globally
         self._cache: dict[int, tuple[float, bool]] = {}  # {index: (timestamp, result)}
         self._cache_ttl: float = 30.0
+        # A "virtual" verdict reached only because the device could not be read
+        # (USB reconnecting) is retried this soon instead of blocking for the TTL.
+        self._unreadable_ttl: float = 2.0
+        self._unreadable: set[int] = set()
+        self._generation = 0  # bumped by invalidate_cache()
         self._lock = threading.Lock()
         self._updating: set[int] = set()
         self._cond = threading.Condition(self._lock)
@@ -146,6 +154,7 @@ class VirtualCameraDetector:
                 if cached is not None and (time.monotonic() - cached[0]) < self._cache_ttl:
                     return cached[1]
             self._updating.add(camera_index)
+            generation = self._generation
 
         # Detection runs outside the lock: the subprocess calls can take a few
         # seconds and must not block a check for a different camera index.
@@ -159,7 +168,13 @@ class VirtualCameraDetector:
             result = True
         finally:
             with self._cond:
-                self._cache[camera_index] = (time.monotonic(), result)
+                stamp = time.monotonic()
+                if result and camera_index in self._unreadable:
+                    stamp -= max(0.0, self._cache_ttl - self._unreadable_ttl)
+                # A check that began before invalidate_cache() may describe the
+                # device that has since gone, so it is not kept.
+                if generation == self._generation:
+                    self._cache[camera_index] = (stamp, result)
                 self._updating.discard(camera_index)
                 self._cond.notify_all()
 
@@ -222,25 +237,50 @@ class VirtualCameraDetector:
     def invalidate_cache(self):
         """Force re-check on next call."""
         with self._lock:
+            self._generation += 1
             self._cache.clear()
+            self._pnp_memo = None
 
-    def _directshow_software_camera(self, camera_index: int) -> bool:
-        """True when OpenCV's DirectShow device at this index is not on a bus."""
+    def _directshow_entry(self, camera_index: int):
+        """(name, path) of OpenCV's DirectShow device at this index, or None if unknown."""
         devices = dshow_devices.directshow_cameras()
         if not devices or not 0 <= camera_index < len(devices):
+            return None
+        return devices[camera_index]
+
+    def _directshow_software_camera(self, camera_index: int, entry=None) -> bool:
+        """True when OpenCV's DirectShow device at this index is not on a bus."""
+        entry = entry if entry is not None else self._directshow_entry(camera_index)
+        self._unreadable.discard(camera_index)
+        if entry is None:
             return False  # unknown: the checks below still apply
-        name, path = devices[camera_index]
+        name, path = entry
         if dshow_devices.is_hardware_path(path):
             return False
-        logger.warning("DirectShow camera %d has no hardware path: %s", camera_index, name or "<unnamed>")
+        if entry is dshow_devices.UNREADABLE:
+            self._unreadable.add(camera_index)
+            logger.warning("DirectShow camera %d could not be read; blocking and checking again", camera_index)
+        else:
+            logger.warning("DirectShow camera %d has no hardware path: %s", camera_index, name or "<unnamed>")
         return True
+
+    @staticmethod
+    def _on_physical_bus(path: str) -> bool:
+        """A Plug and Play device path on a physical bus. It does not depend on the
+        Windows display language, unlike pnputil's field names."""
+        if not dshow_devices.is_hardware_path(path):
+            return False
+        instance = path[4:].upper().replace("#", "\\")
+        return instance.startswith(_DIRECTSHOW_BUS_PREFIXES)
 
     def _detect(self, camera_index: int) -> bool:
         """Run all detection methods. Return True if ANY method flags virtual."""
 
         # OpenCV's indexes follow the DirectShow list, not PnP order.
-        if self._directshow_software_camera(camera_index):
+        entry = self._directshow_entry(camera_index)
+        if self._directshow_software_camera(camera_index, entry):
             return True
+        directshow_name, directshow_path = entry if entry is not None else ("", "")
 
         # Method 1: Device name check via DirectShow / WMI (resolve name first
         # so CLSID check can cross-reference the active camera, not system-wide)
@@ -248,15 +288,14 @@ class VirtualCameraDetector:
         # runs concurrently with the quick pnputil/registry steps below.
         mf_future = self._pool.submit(self._check_mf_hardware_source, camera_index)
         camera_name = self._get_camera_name(camera_index)
-        if camera_name:
-            name_lower = camera_name.lower()
-            for virtual_name in _VIRTUAL_CAMERA_NAMES:
-                if virtual_name in name_lower:
-                    logger.warning("Virtual camera name detected: %s", camera_name)
-                    return True
+        names = [n for n in dict.fromkeys((camera_name, directshow_name)) if n]
+        for name in names:
+            if any(virtual_name in name.lower() for virtual_name in _VIRTUAL_CAMERA_NAMES):
+                logger.warning("Virtual camera name detected: %s", name)
+                return True
 
         # Method 0: CLSID blocklist — only blocks if CLSID FriendlyName matches active camera
-        if self._check_clsid_blocklist(camera_name):
+        if any(self._check_clsid_blocklist(name) for name in names):
             return True
 
         # Method 2: MF hardware source attribute (Windows 11 definitive check)
@@ -288,7 +327,8 @@ class VirtualCameraDetector:
         # camera as virtual/unverified and block instead. If either check
         # produced positive physical evidence (mf_result is True, or a
         # hardware ID with a physical bus prefix), behavior is unchanged.
-        if mf_result is None and not hw_id:
+        # A DirectShow hardware path on a physical bus is positive evidence too.
+        if mf_result is None and not hw_id and not self._on_physical_bus(directshow_path):
             logger.warning(
                 "Camera identity UNVERIFIED: %r at index %d produced no MF hardware-source "
                 "or SetupAPI hardware-ID evidence (wmic/PowerShell unavailable?) — "

@@ -200,7 +200,7 @@ def test_manual_lock_entrance_animates_luminous_veil_and_settles_opaque(overlay,
     overlay._reduce_motion = False
     overlay._manual_intro_at = 500.0
     frames = []
-    for when in (500.04, 500.24, 500.60):
+    for when in (500.04, 500.24, 500.70):  # settles at 650 ms
         monkeypatch.setattr(soft_lock.time, "monotonic", lambda t=when: t)
         img = overlay.grab().toImage()
         assert img.pixelColor(1, 1).alpha() == 255
@@ -208,6 +208,119 @@ def test_manual_lock_entrance_animates_luminous_veil_and_settles_opaque(overlay,
     assert frames[0] != frames[1]
     assert frames[1] != frames[2]
     assert overlay._manual_intro_at is None
+
+
+@pytest.fixture
+def frozen_clock(monkeypatch):
+    """One fixed time for animation and wall clock, so equal states paint equal frames."""
+    import datetime as real
+
+    class Fixed(real.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 27, 12, 0, 0)
+
+    now = [900.0]
+    monkeypatch.setattr(real, "datetime", Fixed)
+    monkeypatch.setattr(soft_lock.time, "monotonic", lambda: now[0])
+    return now
+
+
+def _manual_lock(o, *, reduce_motion=False):
+    o.hide()
+    o._state = get_state("idle")
+    o._reduce_motion = reduce_motion
+    o.apply_state(get_state("locked_passive", detail="manual_lock"))
+    o._timer.stop()  # ticks are driven by hand
+
+
+def _frame(o, clock, age):
+    """The HUD as painted ``age`` seconds after the lock, with the window fade finished."""
+    o._fade.stop()
+    o._opacity_value = 1.0
+    o._state_changed_at = 0.0
+    o._phase = 0.0
+    clock[0] = 900.0 + age
+    return o.grab().toImage()
+
+
+def test_manual_lock_is_opaque_on_its_very_first_frame(overlay, frozen_clock):
+    _manual_lock(overlay)
+    assert overlay._opacity_value == 0.0 and overlay._manual_intro_at == 900.0
+    first = overlay.grab().toImage()
+    for x, y in ((0, 0), (first.width() - 1, 0), (first.width() // 2, first.height() // 2),
+                 (0, first.height() - 1), (first.width() - 1, first.height() - 1)):
+        assert first.pixelColor(x, y).alpha() == 255
+
+
+def test_keys_arrive_after_the_card_and_everything_settles(overlay, frozen_clock):
+    _manual_lock(overlay)
+    drawn = []
+    real_key = overlay._paint_key
+
+    def record(painter, rect, model, s):
+        drawn.append((model.key, painter.opacity(), painter.transform().dy()))
+        real_key(painter, rect, model, s)
+
+    overlay._paint_key = record
+    _frame(overlay, frozen_clock, 0.40)
+    (space, space_alpha, space_dy), (tab, tab_alpha, tab_dy) = drawn
+    assert (space, tab) == ("SPACE", "TAB")
+    assert 1.0 > space_alpha > tab_alpha > 0.0 and tab_dy > space_dy > 0.0
+    drawn.clear()
+    _frame(overlay, frozen_clock, 0.66)
+    assert [(a, dy) for _k, a, dy in drawn] == [(1.0, 0.0)] * 2
+    assert overlay._manual_intro_at is None and overlay._intro_age is None
+
+
+def test_reduced_motion_is_settled_from_the_start(overlay, frozen_clock):
+    _manual_lock(overlay, reduce_motion=True)
+    assert overlay._manual_intro_at is None
+    early, late = (_frame(overlay, frozen_clock, age) for age in (0.05, 2.0))
+    assert early == late
+
+
+def test_space_mid_entrance_goes_straight_to_the_settled_verifying_screen(overlay, frozen_clock):
+    asked = []
+    overlay._on_verify_requested = asked.append
+    _manual_lock(overlay)
+    _frame(overlay, frozen_clock, 0.20)
+    overlay._on_space_pressed()
+    assert asked == ["overlay_key"] and overlay._manual_intro_at is None
+    overlay.apply_state(get_state("verifying_lock", detail="Face verification"))
+    overlay._timer.stop()
+    overlay._key_flash.clear()
+    interrupted = _frame(overlay, frozen_clock, 0.25)
+    again = _frame(overlay, frozen_clock, 0.25)
+    assert interrupted == again and overlay._intro_age is None
+    # Nothing from the entrance is left to move later.
+    assert _frame(overlay, frozen_clock, 0.70) == _frame(overlay, frozen_clock, 0.70)
+    assert overlay._manual_intro_at is None
+
+
+def test_full_surface_repaints_stop_after_the_entrance_and_timers_stop_on_unlock(
+        overlay, frozen_clock, monkeypatch):
+    _manual_lock(overlay)
+    monkeypatch.setattr(soft_lock, "_overlay_locked", False)
+    calls = []
+    real_update = overlay.update
+    overlay.update = lambda *args: calls.append(args)
+    overlay._opacity_value = 1.0
+    overlay._backdrop_start = None
+    overlay._tick_count = 0
+    overlay._tick()
+    assert calls[-1] == ()                  # entrance running: whole surface
+    overlay.update = real_update
+    _frame(overlay, frozen_clock, 0.70)
+    overlay.update = lambda *args: calls.append(args)
+    overlay._opacity_value = 1.0
+    overlay._tick()
+    assert calls[-1] and calls[-1][0] == overlay._dynamic_region()
+    overlay.update = real_update
+    overlay.apply_state(get_state("active"))
+    overlay._dissolve_anim.stop()
+    overlay._hide_after_dissolve()
+    assert not overlay._timer.isActive() and not overlay.isVisible()
 
 
 def test_paint_works_with_and_without_glass(overlay):

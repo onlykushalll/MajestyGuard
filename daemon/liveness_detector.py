@@ -50,6 +50,8 @@ except ImportError:
 class LivenessDetector:
     _WINDOW = 30           # 2 seconds at 15 FPS — 10th percentile tolerates ~3 bad frames
     _MIN_FRAMES_FOR_PASS = 5
+    # Scored frames right after a capture opens, while exposure is still settling.
+    _SETTLE_FRAMES = 5
     _MIN_USABLE_FACE_QUALITY = float(os.environ.get("MG_LIVENESS_MIN_FACE_QUALITY", "0.40"))
     # H16 fix: score_full() falls back to the last smoothed score when the
     # current frame's quality is too poor to score. Without a time cap, a
@@ -72,7 +74,7 @@ class LivenessDetector:
     # A small non-zero difference is deliberately not "frozen": the 128px resize
     # averages sensor noise below one grey level for a still face on a clean camera.
     _RECURRENCE_HOLD = 3       # byte-exact returns of earlier crops before the hold
-    _LOOP_RUN = 12             # crops that must line up one period back (one miss allowed)
+    _LOOP_RUN = 24             # crops that must line up one period back (one miss allowed)
     _LOOP_MIN_PERIOD = 8
     _LOOP_MAX_PERIOD = 150
     # A pose is the 8x8 grid of contrasts between neighbouring cells of the crop.
@@ -85,6 +87,7 @@ class LivenessDetector:
         self._heavy_models_lock = __import__("threading").Lock()
         self._heavy_models_loaded = False
         self._score_history: deque[float] = deque(maxlen=self._WINDOW)
+        self._settling_scores = 0  # leading entries of _score_history from settling frames
         self._frame_index = 0
         self._last_smoothed_score = 0.0
         self._last_smoothed_score_time = 0.0
@@ -100,7 +103,8 @@ class LivenessDetector:
         self._face_center_history: deque[tuple[float, float]] = deque(maxlen=30)
 
         # Anti-replay: frame fingerprint history
-        self._frame_hashes: deque[bytes] = deque(maxlen=300)
+        # (pose, structure) per counted crop, see _replay_detection.
+        self._frame_hashes: deque[tuple[np.ndarray, bytes]] = deque(maxlen=300)
         self.ambiguous_crop = False
         self.liveness_missing = True
         self._duplicate_frame_count = 0
@@ -266,6 +270,7 @@ class LivenessDetector:
         (enrollment angle changes, a fresh SCANNING approach) where
         starting over completely is the actual intent."""
         self._score_history.clear()
+        self._settling_scores = 0
         self._frame_index = 0
         self._last_smoothed_score = 0.0
         self._last_smoothed_score_time = 0.0
@@ -290,6 +295,7 @@ class LivenessDetector:
 
     def reset_session(self) -> None:
         self._score_history.clear()
+        self._settling_scores = 0
         self._frame_index = 0
         self._last_smoothed_score = 0.0
         self._last_smoothed_score_time = 0.0
@@ -631,6 +637,7 @@ class LivenessDetector:
         # unrelated heuristics or a previously live window.
         if onnx_score is not None and (not np.isfinite(onnx_score) or onnx_score <= 0.01):
             self._score_history.clear()
+            self._settling_scores = 0
             self._last_smoothed_score = 0.
             self._last_smoothed_score_time = 0.
             self._last_layer_breakdown = {"onnx": float(onnx_score) if np.isfinite(onnx_score) else None}
@@ -742,7 +749,11 @@ class LivenessDetector:
         }
 
         self._sample_layers = self._last_layer_breakdown
+        settling = getattr(self, "_settling_scores", 0)
+        if len(self._score_history) == self._WINDOW and settling:
+            settling -= 1  # the oldest one is about to drop off
         self._score_history.append(combined)
+        self._settling_scores = settling + (self._frame_index <= self._SETTLE_FRAMES)
 
         # Require minimum full-path frames before allowing high scores (fast-path
         # _frame_index increments must never bypass full-liveness warm-up).
@@ -765,7 +776,15 @@ class LivenessDetector:
             #     bad frames (blink, motion) but a sustained spoof will have
             #     multiple bad frames and will fail. CORRECT.
             window = list(self._score_history)[-30:]
+            # Once enough later samples exist to decide on their own, stop letting
+            # the settling frames drag down a short window. They are left out
+            # whatever they scored, so this cannot favour a good early frame.
+            settling = getattr(self, "_settling_scores", 0)
             smoothed = float(np.percentile(window, 10))
+            if settling and len(window) - settling >= self._MIN_FRAMES_FOR_PASS:
+                # The better of the two: leaving out good settling frames would
+                # only shrink the window and let one blink decide it.
+                smoothed = max(smoothed, float(np.percentile(window[settling:], 10)))
 
         self._last_smoothed_score = smoothed
         self._last_smoothed_score_time = time.monotonic()

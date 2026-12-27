@@ -4,6 +4,7 @@ Counts, scores and fixed tags only: no images, embeddings, names or paths.
 """
 from __future__ import annotations
 
+import math
 from collections import Counter
 
 _KEEP = 900   # samples kept per value; an attempt lasts seconds
@@ -35,7 +36,7 @@ class DecisionStats:
         self.escalated = "no"
 
     def _keep(self, values: list[float], value) -> None:
-        if len(values) < _KEEP and value is not None:
+        if len(values) < _KEEP and value is not None and math.isfinite(value):
             values.append(float(value))
 
     def note(self, result) -> None:
@@ -68,7 +69,7 @@ class DecisionStats:
         self.cause = detail["cause"] or self.cause
         self._keep(self.onnx, detail["onnx"])
         self._keep(self.diff, detail["diff"])
-        if detail["weakest"]:
+        if detail["weakest"] and math.isfinite(detail["weakest"][1]):
             layer, value = detail["weakest"]
             self.weakest[layer] += 1
             self.weakest_low[layer] = min(value, self.weakest_low.get(layer, 1.0))

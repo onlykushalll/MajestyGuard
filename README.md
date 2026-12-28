@@ -72,11 +72,15 @@ The build writes to `dist\MajestyGuard`. An installer can be created with `-Crea
 - [Privacy policy](PRIVACY.md)
 - [Use terms and limitations](TERMS.md)
 - [Security reporting](SECURITY.md)
+- [Downloads and verification](DOWNLOADS.md)
+- [Code signing policy](CODE_SIGNING_POLICY.md)
 - [Threat model](docs/SECURITY_THREAT_MODEL.md)
 - [Install and update guide](docs/guides/INSTALL_AND_UPDATE.md)
 - [Verification ledger](docs/AUDIT_AND_VERIFICATION_LEDGER.md)
 
-The repository's source license is stated in [LICENSE.md](LICENSE.md), which currently reserves rights. It is **not** an MIT-licensed or OSI-approved open-source release. Third-party packages and model weights have their own terms; the presence of a hash manifest does not grant redistribution rights.
+MajestyGuard's original source code in this repository is licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** — see [LICENSE.md](LICENSE.md), compatible with `PyQt6` (`GPL v3`) and `PyInstaller`. Copyright (C) 2026 Kushal. This project is published as non-commercial open-source software.
+
+Third-party packages and **model weights** carry their own upstream licenses and are **not** relicensed under GPL-3.0. Pretrained model weights (including InsightFace `buffalo_l`, `antispoof_minifasv2`, `midas_v21_small_256`, and `face_detection_yunet_2023mar`) are excluded from this Git repository; the presence of a hash manifest verifies integrity only and does not grant redistribution or commercial-use rights.
 
 ## Project Status
 

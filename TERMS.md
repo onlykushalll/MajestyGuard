@@ -1,6 +1,6 @@
 # MajestyGuard Use Terms and Limitations
 
-**Last reviewed:** November 29, 2026
+**Last reviewed:** December 28, 2026
 
 These notes describe the intended use and limitations of this project. They do not replace or broaden the rights in [LICENSE.md](LICENSE.md). Third-party libraries, model files, and other bundled components may have separate terms that apply to them.
 
@@ -18,7 +18,7 @@ Review system prompts and the installer before proceeding. Do not disable Window
 
 ## License and Third-Party Materials
 
-The repository license is currently proprietary and reserves rights; public visibility on GitHub does not itself grant permission to copy, modify, redistribute, or commercially use the project. See [LICENSE.md](LICENSE.md). Obtain model files only from sources whose terms permit your intended use. MajestyGuard does not grant rights to third-party models or dependencies.
+MajestyGuard's original source code is licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** for non-commercial open-source distribution. See [LICENSE.md](LICENSE.md). Third-party libraries (including `PyQt6` under GPL v3) and pretrained model weights have separate upstream licenses; obtain and redistribute model files only where their upstream terms permit your intended use. MajestyGuard does not grant rights to third-party models or dependencies.
 
 ## No Warranty or Security Guarantee
 

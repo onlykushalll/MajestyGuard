@@ -1,6 +1,6 @@
 # Signing and Release Policy
 
-**Status reviewed:** November 29, 2026
+**Status reviewed:** December 28, 2026
 
 ## Current Status
 
@@ -24,8 +24,10 @@ Before publishing an installer or announcing a release:
 
 A self-issued development signature is not a substitute for a publicly trusted publisher certificate. Treat local binaries as experimental; obtain them only from a source you trust, verify their hashes, and keep Windows security features enabled. Signing must never be used to disguise modified or unreviewed binaries as an official release.
 
-## Distribution Boundary
+## Open-Source License and Third-Party Signing Status
 
-The repository license is proprietary and reserves rights. It is not currently eligible to be described as an open-source project on the basis of the repository license. Do not submit applications that claim open-source eligibility or promise third-party signing until the license, ownership, and project status have been resolved by the maintainer.
+Original source code in this repository is licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** (see [LICENSE.md](../../LICENSE.md)) on a non-commercial open-source basis, matching the repository's `PyQt6` (`GPL v3`) dependency. Third-party pretrained model weights (including InsightFace `buffalo_l`, `antispoof_minifasv2`, `midas_v21_small_256`, and `face_detection_yunet_2023mar`) remain excluded from Git and carry their own upstream licenses; verify redistribution permission before publishing any binary that bundles them.
+
+MajestyGuard is **not currently eligible** for free SignPath Foundation open-source code signing: a prior application (June 2026) was declined pending stronger external adoption and reputation signals (contributors, stars, independent references, and sustained public release history). Do not reapply until those external signals and verified public releases are in place. See [CODE_SIGNING_POLICY.md](../../CODE_SIGNING_POLICY.md) for the policy that will govern any future signed release.
 
 Generated bundles, installers, smoke state, certificates, keys, and local logs are build outputs and must not be committed to the source repository. Publish a binary only through a reviewed GitHub Release with matching source, checksums, license notices, and safety notes.

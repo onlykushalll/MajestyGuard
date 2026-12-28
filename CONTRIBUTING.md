@@ -6,7 +6,8 @@ Thank you for considering a contribution. MajestyGuard handles camera input, bio
 
 - Open an issue to discuss substantial changes, especially changes to recognition, liveness, enrollment, IPC, overlay input, installation, or Windows lock behavior.
 - Do not include face images, embeddings, local logs, personal paths, credentials, signing keys, or model files in commits or issue attachments.
-- The repository license is proprietary and reserves rights. Ask the maintainer to confirm the licensing terms for a proposed contribution before submitting code; do not assume that public access or a pull request grants reuse rights.
+- Original source code in this repository is licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** — see [LICENSE.md](LICENSE.md). Contributions submitted as pull requests are accepted under the same license unless explicitly stated otherwise.
+- This repository is maintained on a non-commercial open-source basis. Do not add proprietary closed-source components or third-party binaries.
 - Model weights and dependency artifacts may have separate licenses. Do not add them without verifying redistribution permission.
 
 ## Development Setup

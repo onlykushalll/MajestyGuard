@@ -74,7 +74,17 @@ def test_per_user_install_upgrade_uninstall_and_reinstall(tmp_path):
     current = build_fixture(compiler, tmp_path, "current")
     def digest(s):
         return hashlib.sha256(s.encode("ascii")).hexdigest()
+    manifest = tmp_path / "reuse.sha256"
+    manifest.write_text(
+        "".join(
+            f"{digest(worker)} {worker}\\{worker}.exe\n"
+            for worker in ("MajestyGuardDaemon", "MajestyGuardUI")
+        ),
+        encoding="utf-8-sig",
+        newline="\r\n",
+    )
     upgrade = build_fixture(compiler, tmp_path, "upgrade", patch_args=(
+        f"/DReuseManifest={manifest}",
         "/DPatchFromVersion=0.0.0", f"/DPatchCenterSHA256={digest('previous')}",
         f"/DPatchDaemonSHA256={digest('MajestyGuardDaemon')}", f"/DPatchUI_SHA256={digest('MajestyGuardUI')}",
     ))

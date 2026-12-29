@@ -39,7 +39,7 @@ def _write_fake_artifacts(tmp_path, specs):
 def test_default_target_aligns_with_app_and_installer_recipe():
     from app import __version__
 
-    assert harness.DEFAULT_TARGET == "0.1.23"
+    assert harness.DEFAULT_TARGET == "0.1.24"
     assert __version__ == harness.DEFAULT_TARGET
     recipe = (ROOT / "packaging" / "MajestyGuard.iss").read_text(encoding="utf-8")
     assert f"AppVersion={harness.DEFAULT_TARGET}" in recipe.splitlines()
@@ -61,7 +61,14 @@ def test_default_target_aligns_with_app_and_installer_recipe():
 
 
 def test_artifact_selection_supports_0117_to_0118_and_preserves_legacy_chains():
-    assert harness.select_target({}) == "0.1.23"
+    assert harness.select_target({}) == "0.1.24"
+    assert harness._prerequisites("0.1.24") == ("0.1.23",)
+    assert harness.artifact_specs("0.1.24") == (
+        ("MG_SETUP_0123", "d65d582e00b0e40a45122f5c9b8b7f1ccfc928db2d19d42f7df1d3f43affbece"),
+        ("MG_UPDATE_0123_TO_0124", "545eef51cd0afb91baa506eca0566b12d6019d4e2dca04c6828267097e6aead6"),
+        ("MG_SETUP_0124", "84110e87665b8bee30f7168670315ebab9ad5b87dbcc489c8eefeaf660aa6991"),
+    )
+    assert harness.select_target({"MG_TEST_SIGNED_TARGET": "0.1.23"}) == "0.1.23"
     assert harness._prerequisites("0.1.23") == ("0.1.21",)
     assert harness.artifact_specs("0.1.23") == (
         ("MG_SETUP_0121", "af46e0a97f32791f4e95a56b2aff4b9e5e57f6a6e8ef155d8b8218afc4f58c6a"),
@@ -131,7 +138,7 @@ def test_artifact_selection_supports_0117_to_0118_and_preserves_legacy_chains():
         )
 
 
-@pytest.mark.parametrize("target", ["0.1.10", "0.1.11", "0.1.12", "0.1.13", "0.1.16", "0.1.18", "0.1.19", "0.1.20", "0.1.21", "0.1.22", "0.1.23"])
+@pytest.mark.parametrize("target", ["0.1.10", "0.1.11", "0.1.12", "0.1.13", "0.1.16", "0.1.18", "0.1.19", "0.1.20", "0.1.21", "0.1.22", "0.1.23", "0.1.24"])
 def test_checked_artifacts_resolves_and_verifies_offline_without_executing_binaries(tmp_path, target):
     original_specs = harness.artifact_specs(target)
     env, expected, digests = _write_fake_artifacts(tmp_path, original_specs)
@@ -164,7 +171,7 @@ def test_checked_artifacts_resolves_and_verifies_offline_without_executing_binar
     assert inspected == list(expected)
 
 
-@pytest.mark.parametrize("bad_target", ["", " ", "0.1.9", "0.1.14", "0.1.15", "0.1.17", "0.1.24", "0.1.18-rc1", "v0.1.18", "0.1", "0.1.018"])
+@pytest.mark.parametrize("bad_target", ["", " ", "0.1.9", "0.1.14", "0.1.15", "0.1.17", "0.1.25", "0.1.18-rc1", "v0.1.18", "0.1", "0.1.018"])
 def test_invalid_targets_are_rejected(bad_target):
     with pytest.raises(ValueError):
         harness.validate_target_version(bad_target)

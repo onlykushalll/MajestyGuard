@@ -127,6 +127,7 @@ class Supervisor:
         self._enrollment_process: Optional[subprocess.Popen] = None
         self._resume_after_enrollment: bool = False
         self._resume_retry_pending = False
+        self._adopted_seen = False
         self._clock = clock
         self._identity_probe = identity_probe  # None: the real OS probe
         self._started_at: Optional[float] = None
@@ -318,6 +319,16 @@ class Supervisor:
                     self._control_event("control_blocked", "manual_lock", "worker_exited")
             return ""
         if process is None and not self._resume_retry_pending:
+            state = self._orphan_state()
+            if state == process_identity.LIVE:
+                self._adopted_seen = True
+            elif state == process_identity.STALE and self._adopted_seen:
+                # A daemon we adopted rather than spawned has died: recover it too.
+                self._adopted_seen = False
+                if not load_settings(self._settings_path).paused:
+                    self._resume_retry_pending = True
+                    self._schedule_recovery(self._clock())
+                    return "waiting"
             return ""
         now = self._clock()
         if process is not None and process.poll() is None:
@@ -662,6 +673,7 @@ class Supervisor:
         self._waiting_for_children = False
         self._resume_after_enrollment = False
         self._resume_retry_pending = False
+        self._adopted_seen = False
         self._crashes.clear()
         self._gave_up = False
         self._noted_dead = None

@@ -50,7 +50,9 @@ def analyze_pose_coverage(
     version = int(metadata.get("version") or 0)
     continuous = policy == COVERAGE_SELECTION_POLICY and version >= 6
     thresholds = (metadata.get("thresholds") or {}) if continuous else metadata
-    quotas = CoverageConfig().minimums(metadata.get("pitch_reliable", True)) if continuous else {}
+    guided = CoverageConfig.guided_webcam()  # what the shipped enrollment window uses
+    config = guided if metadata.get("max_templates") == guided.max_templates else CoverageConfig()
+    quotas = config.minimums(metadata.get("pitch_reliable", True)) if continuous else {}
     if min_quality is None:
         min_quality = float(thresholds.get("min_quality", 0.62))
     if min_cohesion is None:

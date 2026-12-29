@@ -126,7 +126,8 @@ def parse_liveness_text(text: str) -> LivenessMetrics:
 
 def evaluate_phase1(inputs: PhaseGateInputs) -> PhaseGateResult:
     checks: dict[str, bool] = {
-        "selected_templates": 40 <= inputs.selected_templates <= 60,
+        # Guided enrollment keeps 24-36 templates; the older flow kept 40-60.
+        "selected_templates": 24 <= inputs.selected_templates <= 60,
         "mean_pairwise": 0.65 <= inputs.mean_pairwise <= 0.85,
         "min_pairwise": inputs.min_pairwise > 0.45,
         "outlier_count": inputs.outlier_count == 0,

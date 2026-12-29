@@ -33,7 +33,7 @@ def main():
     import cv2
     import numpy as np
     import onnxruntime as ort
-    from face_engine import FaceEngine, _PureOnnxBuffaloApp
+    from face_engine import BuffaloModels, FaceEngine
 
     cv2.setNumThreads(1)
     # The 320px detector input is dynamic; export-time output-shape warnings
@@ -42,17 +42,15 @@ def main():
     # Only borrow the preprocessing method. No capture, enrollment or daemon hooks.
     from types import SimpleNamespace
     context = SimpleNamespace(_clahe=cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)))
-    detector = _PureOnnxBuffaloApp(root=str(args.resources / "models_insightface"))
-    detector.prepare()
-    if detector._det_model is None or detector._rec_model is None:
-        raise RuntimeError("Could not load the pinned detector and embedding models")
+    detector = BuffaloModels(str(args.resources / "models_insightface"), ["CPUExecutionProvider"])
+    detector.prepare(ctx_id=0, det_size=(320, 320))
     frame = np.full((480, 640, 3), 85, dtype=np.uint8)
     chip = np.full((112, 112, 3), 128, dtype=np.uint8)
     gallery = np.random.default_rng(7).random((60, 512), dtype=np.float32)
     embedding = gallery[0].copy()
     measure("Low-light preprocessing", lambda: FaceEngine._enhance_frame(context, frame), args.samples)
     measure("Detector on no-face frame", lambda: detector.get(frame), args.samples)
-    measure("Embedding on synthetic chip", lambda: detector._rec_model.get_feat(chip), args.samples)
+    measure("Embedding on synthetic chip", lambda: detector.models["recognition"].get_feat(chip), args.samples)
     measure("60-template matrix match", lambda: gallery @ embedding, args.samples)
     print("Camera reads, liveness on real faces, and the lock decision are not measured here.")
 
